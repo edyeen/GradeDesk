@@ -24,6 +24,20 @@ def reading(id, transcription, chars=None, **extra):
 
 
 class StrictSpellingTests(unittest.TestCase):
+    def test_chinese_and_tone_marked_pinyin_are_not_english_spelling_tasks(self):
+        for kind, answer in (
+            ('选词填空（关联词）', '因为'),
+            ('选词填空（关联词）', '虽然 / 尽管'),
+            ('选词填空（关联词）', '因为 / because'),
+            ('拼音拼写', 'qiāo'),
+            ('拼音拼写', 'qia\u0304o'),
+        ):
+            with self.subTest(kind=kind, answer=answer):
+                self.assertIsNone(spelling_spec(question('q', answer, kind)))
+
+    def test_ascii_english_spelling_tasks_remain_enabled(self):
+        self.assertEqual(spelling_spec(question('q', 'bridge')), (['bridge'], False))
+
     def test_literal_wrong_correct_alternatives_and_open(self):
         for expected, raw, verdict in [('bridge','bridg','incorrect'), ('pushed','puched','incorrect'),
                                         ('pushed','push','incorrect'),('colour / color','COLOR','correct'),

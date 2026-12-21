@@ -30,6 +30,12 @@ def spelling_spec(q):
     if not (table or _FIXED.search(kind) or _TASK_CUE.search(q.get('prompt','')) or _FIXED.search(rubric)):
         return None
     answer=_clean(q.get('answer',''))
+    # This engine validates ASCII English letters one by one. Han characters
+    # and tone-marked pinyin must stay with the ordinary subject grader.
+    if not re.search(r'[A-Za-z]',answer) or any(
+        not c.isascii() and unicodedata.category(c)[0] in 'LM' for c in answer
+    ):
+        return None
     possibilities=[re.sub(r"""^(['"])(.+)\1$""",r'\2',s.strip())
                    for s in re.split(r'\s*(?:/|；|;|、|或)\s*',answer)]
     # A long answer or an unparsed explanation is not a safe exact key.

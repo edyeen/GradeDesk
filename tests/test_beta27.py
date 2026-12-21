@@ -15,6 +15,9 @@ class ReviewTests(TestCase):
     def test_status(self):
         self.assertEqual(read_status(dict(verdict='incorrect',is_blank=True)),'未作答')
         self.assertEqual(read_status(dict(verdict='incorrect',uncertain=True)),'无法识别')
+        self.assertEqual(read_status(dict(verdict='needs_review',uncertain=False)),'待核对')
+        self.assertEqual(read_status(dict(verdict='needs_review',uncertain=True)),'无法识别')
+        self.assertEqual(read_status(dict(verdict='needs_review',is_blank=True)),'待核对')
     def test_local(self):
         with TemporaryDirectory() as d:
             app=SimpleNamespace(project={},local_preferences=SimpleNamespace(path=Path(d)/'prefs'))
