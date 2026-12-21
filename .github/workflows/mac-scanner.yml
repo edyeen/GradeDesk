@@ -25,7 +25,7 @@ jobs:
           bash -n Build_Desktop_Mac.sh
           for cpu in arm64 x86_64; do
             xcrun swiftc -O -target "$cpu-apple-macosx12.0" tools/mac_scanner_probe.swift -o "$RUNNER_TEMP/scan-$cpu"
-            lipo -verify_arch "$cpu" "$RUNNER_TEMP/scan-$cpu"
+            lipo "$RUNNER_TEMP/scan-$cpu" -verify_arch "$cpu"
           done
       - name: 验证参数报错，不调用硬件
         run: |
