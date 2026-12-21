@@ -4,6 +4,7 @@ import copy
 from contextlib import contextmanager
 from pathlib import Path
 import sys
+import tempfile
 from threading import RLock
 import uuid
 import unicodedata
@@ -142,6 +143,7 @@ class WorkspaceSession:
         self._review_file_baseline = None
         self._review_sidecar_baseline = None
         self._active_project_tasks: set[str] = set()
+        self._mobile_upload_dirs: set[str] = set()
         self._model_error: str | None = None
         self.model_profile = self._load_model_profile()
         self.equipment = equipment_preferences(self.local_preferences)
@@ -304,9 +306,27 @@ class WorkspaceSession:
         except Exception:
             return False
 
+    def _scan_capabilities(self, profile):
+        from core.hanvon_stack import HANVON_PROFILE
+        from core.hanvon_webscan import DRIVER_UI, PROFILE
+        if profile in (HANVON_PROFILE, PROFILE, DRIVER_UI):
+            return {'flatbed': False, 'feeder': True, 'feeder_duplex': True}
+        with self._lock:
+            scanner = next((s for s in getattr(self, '_detected_scanners', []) if s['name'] == profile), None)
+        if scanner:
+            note = scanner.get('note', '')
+            flatbed = '平板' in note
+            feeder = '输稿器' in note
+            duplex = '双面' in note
+            if flatbed or feeder:
+                return {'flatbed': flatbed, 'feeder': feeder, 'feeder_duplex': feeder and duplex}
+        return {'flatbed': True, 'feeder': True, 'feeder_duplex': True}
+
     def system_info(self):
+        profile = str(self.local_preferences.devices.get('scanner_profile', '') or '')
         return {
             'platform': 'macos' if is_macos() else 'windows' if is_windows() else 'linux',
+            'scan_capabilities': self._scan_capabilities(profile),
             'app_name': APP_DISPLAY_NAME,
             'version': APP_VERSION,
             'steps': list(STEPS),
@@ -922,6 +942,176 @@ class WorkspaceSession:
             vendor_id=vid, url=url, key=key, protocol=protocol, current_model=current_model,
         )
 
+    def start_mobile_receiver(self):
+        from core.mobile import Receiver
+        from core.platform_utils import lan_ipv4
+        import threading, base64, io, cv2
+        from PIL import Image
+        self.stop_mobile_receiver()
+        for folder in list(self._mobile_upload_dirs):
+            self._remove_upload_dir(folder)
+        self._mobile_upload_dirs.clear()
+        receiver = Receiver(lan_ipv4(), tempfile.mkdtemp(prefix='gradedesk_upload_'))
+        thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+        thread.start()
+        with self._lock:
+            self._mobile_receiver = receiver
+        matrix = cv2.QRCodeEncoder_create().encode(receiver.url)
+        buf = io.BytesIO()
+        Image.fromarray(matrix).resize((256, 256), Image.Resampling.NEAREST).save(buf, format='PNG')
+        qr = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+        return {'url': receiver.url, 'qr': qr, 'count': 0}
+
+    def mobile_receiver_status(self):
+        with self._lock:
+            receiver = getattr(self, '_mobile_receiver', None)
+        if not receiver:
+            return {'active': False, 'count': 0}
+        return {'active': True, 'count': len(receiver.files)}
+
+    @staticmethod
+    def _remove_upload_dir(folder):
+        import shutil
+        from pathlib import Path
+        try:
+            root = Path(folder).resolve()
+            if root.parent.name == 'gradedesk_upload_tmp' or root.name.startswith('gradedesk_upload_'):
+                shutil.rmtree(root, ignore_errors=True)
+        except OSError:
+            pass
+
+    def stop_mobile_receiver(self):
+        with self._lock:
+            receiver = getattr(self, '_mobile_receiver', None)
+            self._mobile_receiver = None
+        if receiver:
+            receiver.shutdown()
+            receiver.server_close()
+            self._remove_upload_dir(receiver.folder)
+        return receiver
+
+    def collect_mobile_receiver(self):
+        with self._lock:
+            receiver = getattr(self, '_mobile_receiver', None)
+            self._mobile_receiver = None
+        if not receiver:
+            return []
+        receiver.shutdown()
+        receiver.server_close()
+        paths = [str(p) for p in receiver.files]
+        if paths:
+            with self._lock:
+                self._mobile_upload_dirs.add(str(receiver.folder))
+        else:
+            self._remove_upload_dir(receiver.folder)
+        return paths
+
+    def cleanup_mobile_uploads(self, paths):
+        import os
+        with self._lock:
+            dirs = list(self._mobile_upload_dirs)
+        for folder in dirs:
+            try:
+                if any(os.path.dirname(str(p)) == folder for p in paths or []):
+                    self._remove_upload_dir(folder)
+                    with self._lock:
+                        self._mobile_upload_dirs.discard(folder)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _write_subject_prefs(path, prefs):
+        import json, os, tempfile
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix='.subjects-', suffix='.json')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(prefs, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def get_subject_settings(self):
+        from core.subjects import BUILTINS, title
+        from core.local_preferences import _read_dict
+        with self._lock:
+            prefs = _read_dict(self.local_preferences.path)
+            packs = list(BUILTINS)
+            seen = {title(p) for p in packs}
+            for item in prefs.get('subject_packs', []) if isinstance(prefs.get('subject_packs'), list) else []:
+                try:
+                    from core.subjects import validate
+                    pack = validate(item)
+                    key = title(pack)
+                    if key not in seen:
+                        packs.append(pack); seen.add(key)
+                except ValueError:
+                    continue
+            default = prefs.get('default_subject')
+            current = self.project.get('subject_pack')
+            return {
+                'packs': [{'title': title(p), 'name': p['name'], 'version': p['version'], 'rule': p['rule']} for p in packs],
+                'default': default if isinstance(default, str) and default in seen else title(BUILTINS[0]),
+                'current': title(current) if isinstance(current, dict) and current.get('name') else None,
+            }
+
+    def import_subject_pack(self, path: str):
+        from core.subjects import validate, load, title
+        from core.local_preferences import _read_dict
+        pack = load(path)
+        key = title(pack)
+        with self._lock:
+            self._ensure_no_active_project_task('导入学科规则')
+            if self.project.get('questions') or self.project.get('records') or self.project.get('runs'):
+                raise ValueError('已有题目或批改结果，不能再修改本次学科。')
+            prefs = _read_dict(self.local_preferences.path)
+            packs = prefs.get('subject_packs', [])
+            if not isinstance(packs, list): packs = []
+            known = {title(p): p for p in self._builtin_subjects()}
+            for item in packs:
+                try:
+                    existing = validate(item)
+                except ValueError:
+                    continue
+                known.setdefault(title(existing), existing)
+            if key in known and known[key] != pack:
+                raise ValueError('同名同版本已有不同规则，请提高版本号。')
+            if key not in known:
+                packs.append(pack)
+                prefs['subject_packs'] = packs
+                self._write_subject_prefs(self.local_preferences.path, prefs)
+            self.project['subject_pack'] = pack
+        self.checkpoint()
+        return self.get_subject_settings()
+
+    def _builtin_subjects(self):
+        from core.subjects import BUILTINS
+        return BUILTINS
+
+    def select_subject(self, title_value: str):
+        from core.subjects import BUILTINS, title, validate
+        from core.local_preferences import _read_dict
+        packs = {title(p): p for p in BUILTINS}
+        prefs = _read_dict(self.local_preferences.path)
+        for item in prefs.get('subject_packs', []) if isinstance(prefs.get('subject_packs'), list) else []:
+            try:
+                p = validate(item); packs.setdefault(title(p), p)
+            except ValueError:
+                continue
+        if title_value not in packs:
+            raise ValueError('找不到该学科规则包。')
+        with self._lock:
+            self._ensure_no_active_project_task('修改本次学科')
+            if self.project.get('questions') or self.project.get('records') or self.project.get('runs'):
+                raise ValueError('已有题目或批改结果，不能再修改本次学科。')
+            self.project['subject_pack'] = packs[title_value]
+            prefs['default_subject'] = title_value
+            self._write_subject_prefs(self.local_preferences.path, prefs)
+        self.checkpoint()
+        return self.get_subject_settings()
+
     def get_equipment_settings(self):
         with self._lock:
             return {
@@ -963,10 +1153,13 @@ class WorkspaceSession:
         with self._lock:
             exe = self.local_preferences.devices.get('scanner_exe', '')
         scanners, printers = detect_local_devices(exe)
-        return {
+        detected = {
             'scanners': [{'name': n, 'note': note} for n, note in scanners],
             'printers': [{'name': n, 'note': note} for n, note in printers],
         }
+        with self._lock:
+            self._detected_scanners = detected['scanners']
+        return detected
 
     def get_mark_settings(self):
         with self._lock:

@@ -78,6 +78,10 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const refreshInfo = useCallback(async () => {
+    setInfo(await api.systemInfo());
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const [nextState, nextClasses, nextRecent, nextDraft] = await Promise.all([
       api.projectState(),
@@ -614,7 +618,7 @@ export default function App() {
         open={equipmentOpen}
         info={info}
         onClose={() => setEquipmentOpen(false)}
-        onSaved={refreshAll}
+        onSaved={async () => { await refreshAll(); await refreshInfo(); }}
         onNotify={notify}
       />
       <LogsModal

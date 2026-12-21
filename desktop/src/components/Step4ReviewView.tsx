@@ -508,7 +508,7 @@ export function Step4ReviewView({
               type="button"
               disabled={saving} onClick={() => setMode('whole')}
               className={`rounded-md px-3 py-1 font-medium transition ${
-                mode === 'whole' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500 hover:text-slate-800'
+                mode === 'whole' ? 'bg-[#0D9488] text-white shadow-2xs' : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               整卷画布

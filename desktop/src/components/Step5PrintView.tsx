@@ -352,11 +352,11 @@ export function Step5PrintView({
   const activeBatch = data?.batches.find((b) => b.id === batchId);
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 px-7 py-6">
+    <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-xl font-bold text-slate-900">5 · 打印、导出与讲评</h1>
+          <h1 className="text-base font-bold text-slate-900">5 · 打印、导出与讲评</h1>
           {data && data.batches.length > 0 && (
             <select
               value={batchId}
@@ -401,6 +401,8 @@ export function Step5PrintView({
         </div>
       </div>
 
+      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-auto px-7 py-6">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-5">
       {error && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
@@ -972,6 +974,8 @@ export function Step5PrintView({
           </div>
         </div>
       </Modal>
+    </div>
+      </div>
     </div>
   );
 }

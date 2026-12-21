@@ -10,6 +10,7 @@ import type {
   EquipmentConfig,
   LogsSnapshot,
   MarkOptions,
+  MarkPreviewGeometry,
   ModelDiscoverResult,
   ModelFields,
   ModelHubConfig,
@@ -25,6 +26,7 @@ import type {
   RouteSummary,
   SetupState,
   Student,
+  SubjectSettings,
   SystemInfo,
   TaskSnapshot,
   WorkspaceState,
@@ -322,8 +324,20 @@ export const api = {
 
   getMarkSettings: () => request<MarkOptions>('/api/settings/marks'),
   saveMarkSettings: (options: MarkOptions) => request<MarkOptions>('/api/settings/marks', { method: 'PUT', body: JSON.stringify(options) }),
+  markPreview: (options: MarkOptions) => request<{ geometry: MarkPreviewGeometry }>('/api/settings/marks/preview', { method: 'POST', body: JSON.stringify(options) }),
 
   cancelTask: (taskId: string) => request<TaskSnapshot>(`/api/tasks/${taskId}/cancel`, { method: 'POST' }),
+
+  // Mobile upload
+  mobileStart: () => request<{ url: string; qr: string; count: number }>('/api/mobile/start', { method: 'POST' }),
+  mobileStatus: () => request<{ active: boolean; count: number }>('/api/mobile/status'),
+  mobileCollect: () => request<{ paths: string[] }>('/api/mobile/collect', { method: 'POST' }),
+  mobileCleanup: (paths: string[]) => request<{ ok: boolean }>('/api/mobile/cleanup', { method: 'POST', body: JSON.stringify({ paths }) }),
+
+  // Subjects
+  getSubjects: () => request<SubjectSettings>('/api/subjects'),
+  importSubject: (path: string) => request<SubjectSettings>('/api/subjects/import', { method: 'POST', body: JSON.stringify({ path }) }),
+  selectSubject: (title: string) => request<SubjectSettings>('/api/subjects/select', { method: 'POST', body: JSON.stringify({ title }) }),
 
   // Step 1
   getSetupState: () => request<SetupState>('/api/setup/state'),
@@ -339,6 +353,15 @@ export const api = {
     physical?: boolean;
     answer_key?: boolean; teacher_demo?: boolean;
   }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+  importStack: (body: {
+    source: 'scan' | 'pdf' | 'photos' | 'mobile';
+    paths?: string[];
+    scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex';
+    duplex?: boolean;
+    answer_source?: 'teacher' | 'electronic' | 'ai';
+    name?: string; class_id?: string;
+  }) => request<{ teacher_pages: number; count: number; feed_warnings: number[]; setup: SetupState; state: WorkspaceState }>(
+    '/api/setup/import-stack', { method: 'POST', body: JSON.stringify(body) }),
   deleteSetupPage: (kind: 'blank' | 'context', index: number) =>
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
   rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
@@ -508,9 +531,10 @@ export const api = {
     path?:string|null,
     measured=false,
     shifts?:[number,number,number,number]|null,
+    scan_mode?:'flatbed'|'feeder',
   ) =>
     request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
-      method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts}),
+      method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
   paperSetup: (action: string, side: number, batch_id: string, path?: string | null) =>
     request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {

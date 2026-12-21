@@ -1780,6 +1780,8 @@ def run_classic():
  if sys.platform=='darwin':
   try:root.createcommand('::tk::mac::Quit',application.close)
   except tk.TclError:pass
+  if not root.tk.call('info','commands','::tk::unsupported::MacWindowStyle'):
+   root.createcommand('::tk::unsupported::MacWindowStyle',lambda *args:None)
   root.after_idle(lambda:(root.lift(),root.focus_force()))
  root.mainloop()
 

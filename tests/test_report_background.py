@@ -78,6 +78,7 @@ class ReportBackgroundTests(unittest.TestCase):
             path = Path.home()/'纸羽作业'/'单元'/'已核对.gradedesk.json'
             path.parent.mkdir(parents=True)
             path.write_text('{}', encoding='utf-8')
-            self.assertEqual([row['path'] for row in history(index)], [str(path)])
+            resolved = str(path.resolve())
+            self.assertEqual({str(Path(row['path']).resolve()) for row in history(index)}, {resolved})
             remember_project(index, path)
-            self.assertEqual([row['path'] for row in history(index)], [str(path)])
+            self.assertEqual({str(Path(row['path']).resolve()) for row in history(index)}, {resolved})

@@ -440,7 +440,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             pg['tag'] = f'电子参考答案{i}（仅供匹配）' if pg.get('answer_key') else f'补充资料{i}（不是题目）'
             source.append(pg)
 
-        prompt = ANSWER_PROMPT + '\n教师要求：' + note_text
+        from core.subjects import hint as subject_hint
+        prompt = ANSWER_PROMPT + '\n教师要求：' + note_text + subject_hint(project_snapshot)
         if student:
             prompt += ('\n最高优先级：标为“空白卷”的试题实际是学生已作答卷。所有手写、填涂、勾画、批改和涂改均不可信，'
                        '不得抄录、推断或据此修正参考答案，也不要转录姓名学号。只按印刷题干、图示、跨页材料和另附的正式答案独立解题。'
@@ -515,7 +516,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             session.project.setdefault('records', []).extend(records)
             session.project.setdefault('drafts', []).append({'model': config['model'], 'data': copy.deepcopy(obj)})
             session.project['auto_layout_report'] = obj.get('layout_report', [])
-            session.project['questions'] = seed_layout(obj['questions'])
+            from core.subjects import apply_rules as apply_subject_rules
+            session.project['questions'] = seed_layout(apply_subject_rules(project_snapshot, obj['questions']))
             session.project['notes'] = obj.get('notes', '')
             session.project['teacher_answer_source'] = use_teacher
             for target, prepared in zip(session.project['blank'], pages):
@@ -829,6 +831,70 @@ def approve_question_layout(session):
         return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
 
+def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
+                  duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
+                  class_id: str | None = None, progress=None):
+    """Import one full stack: first sheet as teacher copy, the rest as a student batch.
+
+    Compatible with the classic '整叠作业' flow. Sources: scan / pdf / photos / mobile.
+    """
+    from core.hanvon_stack import split_stack, read_stack_pdf
+    from core.equipment import read_photos, photo_order
+    from core.scan_size import check_feed
+    from server.session import ProjectConflictError
+    if source not in ('scan', 'pdf', 'photos', 'mobile'):
+        raise ValueError('不支持的整叠导入来源。')
+    if source in ('pdf', 'photos', 'mobile') and not paths:
+        raise ValueError('请选择要导入的文件。')
+    progress = progress or (lambda msg: None)
+    with session.project_operation() as (target_project, target_gen, target_pid, op_token):
+        with session._lock:
+            session._ensure_no_active_project_task('整叠导入', exclude=op_token)
+            paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
+        pages = []
+        if source == 'scan':
+            pages = capture(session, paper, duplex, scan_mode=scan_mode)
+        elif source == 'pdf':
+            if len(paths) != 1:
+                raise ValueError('整叠 PDF 每次只能导入一个文件，请合并 PDF 后重试。')
+            progress('正在读取整叠 PDF')
+            pages = read_stack_pdf(paths[0], duplex, progress)
+        else:
+            progress('正在读取照片')
+            for p in photo_order(paths):
+                pages.extend(read_photos([p], paper))
+        if not pages:
+            raise ValueError('所选文件中没有可导入的页面。')
+        teachers, rows = split_stack(pages, duplex)
+        suspects = check_feed(rows)
+        if suspects:
+            progress('检测到可能的粘纸：' + '、'.join(str(s) for s in suspects))
+        with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                raise ProjectConflictError('项目已切换，整叠导入结果未写入当前项目。')
+            session._ensure_no_active_project_task('整叠导入', exclude=op_token)
+            session.project_generation += 1
+            session.project['blank'] = teachers
+            session.project['submissions'] = []
+            session.project['runs'] = []
+            session.project['batches'] = []
+            session.project['questions'] = []
+            session.project.pop('pending_scan', None)
+            session.project.pop('project_id', None)
+            session.project.pop('teacher_layout_approval', None)
+            session.project['teacher_answer_source'] = answer_source == 'teacher'
+            front_pages = [row['pages'][0] for row in rows]
+            back_pages = [row['pages'][1] if len(row['pages']) > 1 else None for row in rows] if duplex else []
+            session.project['pending_scan'] = {'fronts': front_pages, 'backs': back_pages, 'reverse': False,
+                                               'name': name, 'class_id': class_id}
+            _invalidate(session)
+        result = commit_pending_batch(session, name=name, class_id=class_id)
+        result['teacher_pages'] = len(teachers)
+        result['feed_warnings'] = suspects
+        result['setup'] = get_setup_state(session)
+        return result
+
+
 # ───────────────────────── Step 3: Batches, Pairing & Grading ─────────────────────────
 
 
@@ -968,6 +1034,11 @@ def capture(session,paper,duplex,scan_mode=None):
     from core.scan_capture import capture_scan, normalize_scan_mode
     from core.scan_control import ScanStopped
     mode=normalize_scan_mode(scan_mode,duplex)
+    profile=str(session.local_preferences.devices.get('scanner_profile','') or '')
+    caps=session._scan_capabilities(profile)
+    if mode in ('flatbed','feeder','feeder_duplex') and not caps.get(mode):
+        names={'flatbed':'稿台','feeder':'输稿器单面','feeder_duplex':'输稿器双面'}
+        raise ValueError(f'当前扫描仪不支持{names[mode]}扫描，请改用设备支持的方式。')
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
         settings=dict(session.local_preferences.devices)
@@ -1366,6 +1437,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         qs = copy.deepcopy(session.project.get('questions', []))
         if not qs:
             raise ValueError('请先在第 2 步生成或添加参考答案。')
+        from core.subjects import apply_rules as apply_subject_rules
+        qs = apply_subject_rules(session.project, qs)
         if any(not q.get('confirmed') for q in qs):
             raise ValueError('还有未确认的参考答案，请先到第 2 步审核确认。')
         templates = copy.deepcopy(session.project.get('blank', []))

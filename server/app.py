@@ -104,6 +104,20 @@ class SetupImportBody(BaseModel):
     teacher_demo: bool = False
 
 
+class StackImportBody(BaseModel):
+    source: str = 'scan'
+    paths: list[str] | None = None
+    scan_mode: str | None = None
+    duplex: bool = False
+    answer_source: str = 'teacher'
+    name: str | None = None
+    class_id: str | None = None
+
+
+class MobileCleanupBody(BaseModel):
+    paths: list[str] = []
+
+
 class SetupOptionsBody(BaseModel):
     card_mode: bool|None=None
     pasted: str|None=None
@@ -242,6 +256,7 @@ class DeviceSheetBody(BaseModel):
     path: str | None = None
     measured: bool = False
     shifts: list[float] | None = None
+    scan_mode: str | None = None
 
 
 class PaperSetupBody(BaseModel):
@@ -531,7 +546,19 @@ def create_app(
 
     @app.post('/api/settings/device-sheet')
     def device_sheet(body: DeviceSheetBody):
-        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts))
+        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts,body.scan_mode))
+
+    @app.get('/api/subjects')
+    def get_subjects():
+        return session.get_subject_settings()
+
+    @app.post('/api/subjects/import')
+    def import_subject(body: dict[str, str]):
+        return _run(lambda: session.import_subject_pack(body.get('path', '')))
+
+    @app.post('/api/subjects/select')
+    def select_subject(body: dict[str, str]):
+        return _run(lambda: session.select_subject(body.get('title', '')))
 
     @app.get('/api/settings/equipment')
     def get_equipment_settings():
@@ -548,6 +575,11 @@ def create_app(
     @app.put('/api/settings/marks')
     def save_mark_settings(payload: dict[str, Any]):
         return _run(lambda: session.save_mark_settings(payload))
+
+    @app.post('/api/settings/marks/preview')
+    def mark_preview(payload: dict[str, Any]):
+        from core.marks import preview_geometry
+        return {'geometry': preview_geometry(payload)}
 
     @app.get('/api/tasks/{task_id}')
     def get_task(task_id: str):
@@ -614,6 +646,31 @@ def create_app(
             student_answer_source=body.student_answer_source,
             physical=body.physical,
             teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
+        ))
+
+    @app.post('/api/mobile/start')
+    def mobile_start():
+        return _run(lambda: session.start_mobile_receiver())
+
+    @app.get('/api/mobile/status')
+    def mobile_status():
+        return session.mobile_receiver_status()
+
+    @app.post('/api/mobile/collect')
+    def mobile_collect():
+        return {'paths': session.collect_mobile_receiver()}
+
+    @app.post('/api/mobile/cleanup')
+    def mobile_cleanup(body: MobileCleanupBody):
+        session.cleanup_mobile_uploads(body.paths)
+        return {'ok': True}
+
+    @app.post('/api/setup/import-stack')
+    def setup_import_stack(body: StackImportBody):
+        return _run(lambda: wf.import_stack(
+            session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
+            duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
+            progress=lambda msg: session.events.put(('progress', msg)) if hasattr(session, 'events') else None,
         ))
 
     @app.delete('/api/setup/pages/{kind}/{index}')

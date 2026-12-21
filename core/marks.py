@@ -80,6 +80,34 @@ def partial_slash_points(style,box):
  stroke=curve([(.46,.22+shift),(.62,.34+shift),(.78,.48+shift)])
  return [(x0+x*(x1-x0),y0+y*(y1-y0)) for x,y in stroke]
 
+def preview_geometry(options):
+    """SVG preview geometry for the three verdicts, using the same strokes as PDF export."""
+    opts=mark_options(options)
+    tick=opts.get('tick','沿用原勾形')
+    result={}
+    for i,verdict in enumerate(DECIDED):
+        cx=60+i*120
+        if verdict=='incorrect' and opts['wrong']=='cross':
+            raw=[cx-32,17,cx+32,43]
+        else:
+            raw=[cx-32,17,cx+32,43] if verdict=='incorrect' else [cx-14,20,cx+14,44]
+        outline=None
+        box=symbol_box(raw,verdict,opts)
+        strokes=[]
+        if verdict=='incorrect':
+            if opts['wrong']=='circle':
+                strokes.append(['ellipse',(box[0]+box[2])/2,(box[1]+box[3])/2,(box[2]-box[0])/2,(box[3]-box[1])/2])
+            else:
+                strokes.extend(['line',*a,*b] for a,b in cross_lines(box))
+        elif verdict=='partial':
+            strokes.append(['polyline',check_points(tick,box)])
+            strokes.append(['polyline',partial_slash_points(tick,box)])
+        else:
+            strokes.append(['polyline',check_points(tick,box)])
+        result[verdict]={'center':cx,'outline':outline,'strokes':strokes,
+                         'hide':verdict=='correct' and opts['hide_correct']}
+    return result
+
 def valid_box(b):return isinstance(b,list) and len(b)==4 and all(isinstance(x,(int,float)) and math.isfinite(x) and 0<=x<=1 for x in b) and b[0]<b[2] and b[1]<b[3]
 
 def model_normalized_box(box):

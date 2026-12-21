@@ -1116,7 +1116,7 @@ def paper_setup(session,action,side,path,batch_id):
         return {'message':message,'print':get_print_state(session,batch_id or None),'state':session.state_summary()}
 
 
-def device_sheet(session, action, size, printer, path=None, measured=False, shifts=None):
+def device_sheet(session, action, size, printer, path=None, measured=False, shifts=None, scan_mode=None):
     from core.equipment import paper_mm
     from core.paper_setup import make_sheet, read_calibration_detail, profile, ruler_mm
     from core.engine import load_pages
@@ -1156,7 +1156,15 @@ def device_sheet(session, action, size, printer, path=None, measured=False, shif
         with fitz.open(path) as pdf:
             if any('GradeDesk   TOP' in page.get_text() and not page.get_images() for page in pdf):
                 raise ValueError('这是未扫描的测试纸。请先打印并扫描或拍照，再导入。')
-    pages = capture(session,paper,False) if action == 'scan' else load_pages(path)
+    if action == 'scan':
+        import sys
+        mode = scan_mode if scan_mode in ('flatbed','feeder') else None
+        if mode:
+            pages = capture(session,paper,False,scan_mode=mode)
+        else:
+            pages = capture(session,paper,False,scan_mode='flatbed') if sys.platform == 'darwin' else capture(session,paper,False)
+    else:
+        pages = load_pages(path)
     values, info = read_calibration_detail(pages,paper)
     with session._lock:
         if dev.get('scanner_profile') != session.local_preferences.devices.get('scanner_profile'):
