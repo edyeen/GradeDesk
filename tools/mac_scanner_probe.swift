@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import ImageCaptureCore
 
 var jsonMode = false
@@ -46,8 +47,8 @@ struct Options {
     var waitSeconds = 3.0
     var settleSeconds = 3.0
     var jsonOutput = false
-    var paperWidth = 210
-    var paperHeight = 297
+    var paperWidth = 210.0
+    var paperHeight = 297.0
 
     static func usage() -> String {
         """
@@ -85,10 +86,10 @@ struct Options {
             case "--name":
                 options.scannerName = value
             case "--width":
-                guard let n = Int(value), n > 0 else { throw ParseError.message("--width 必须是正整数") }
+                guard let n = Double(value), n.isFinite, n > 0 else { throw ParseError.message("--width 必须是正数") }
                 options.paperWidth = n
             case "--height":
-                guard let n = Int(value), n > 0 else { throw ParseError.message("--height 必须是正整数") }
+                guard let n = Double(value), n.isFinite, n > 0 else { throw ParseError.message("--height 必须是正数") }
                 options.paperHeight = n
             case "--output":
                 options.outputDir = value
@@ -174,6 +175,8 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
     var scanFinished = false
     var scanError: Error?
     var scannedFiles: [String] = []
+    var lastPageTime: TimeInterval = 0
+    var cancelled = false
 
     init(options: Options) {
         self.options = options
@@ -391,13 +394,47 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
         return ok ? 0 : 1
     }
 
+    func setPaperArea(_ unit: ICScannerFunctionalUnit) -> Bool {
+        // ICScannerMeasurementUnit uses TWAIN units. The requested size is in mm.
+        let unitsPerInch: Double
+        switch unit.measurementUnit.rawValue {
+        case 0: unitsPerInch = 1
+        case 1: unitsPerInch = 2.54
+        case 2: unitsPerInch = 6
+        case 3: unitsPerInch = 72
+        case 4: unitsPerInch = 1440
+        case 5: unitsPerInch = Double(unit.resolution)
+        case 6: unitsPerInch = 25.4
+        default: return false
+        }
+        guard unitsPerInch > 0 else { return false }
+        let scale = unitsPerInch / 25.4
+        let width = options.paperWidth * scale
+        let height = options.paperHeight * scale
+        guard width.isFinite, height.isFinite else { return false }
+        unit.scanArea = NSRect(x: 0, y: 0, width: width, height: height)
+        let area = unit.scanArea
+        // Drivers may round to the nearest pixel or silently clamp to a preset.
+        return abs(Double(area.width) - width) <= 0.5 * scale
+            && abs(Double(area.height) - height) <= 0.5 * scale
+    }
+
     func runScan() -> Int32 {
         guard let scanner = selectedScanner() else { return 1 }
+        signal(SIGTERM, SIG_IGN)
+        let stop = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        stop.setEventHandler { self.cancelled = true }
+        stop.resume()
+        defer { stop.cancel() }
         guard openSession(scanner) else {
             return fail("无法打开扫描仪会话，请确认扫描仪未被其他程序占用。")
         }
 
+        var actualDuplex = false
         if options.unit == .flatbed {
+            guard options.duplex != .on else {
+                return fail("稿台仅支持单面扫描。", scanner: scanner)
+            }
             guard selectFlatbed(scanner) else {
                 return fail("无法选择稿台，请检查扫描仪是否支持稿台扫描。", scanner: scanner)
             }
@@ -413,20 +450,10 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
                 flatbed.resolution = options.dpi
             }
 
-            let docTypes = indexValues(flatbed.supportedDocumentTypes)
-            if docTypes.contains(1) {
-                flatbed.documentType = ICScannerDocumentType(rawValue: 1)!
-                log("设置纸张: A4")
-            }
             flatbed.pixelDataType = .RGB
-
-            let size = flatbed.documentSize
-            if size.width > 0 && size.height > 0 {
-                flatbed.scanArea = NSRect(x: 0, y: 0, width: size.width, height: size.height)
-                log("设置扫描区域: \(size.width) x \(size.height) \(flatbed.measurementUnit.rawValue)")
+            guard setPaperArea(flatbed) else {
+                return fail("稿台无法按所选纸型扫描，请核对纸张尺寸或导入扫描件。", scanner: scanner)
             }
-            _ = options.paperWidth
-            _ = options.paperHeight
         } else {
             guard selectDocumentFeeder(scanner) else {
                 return fail("无法选择输稿器，请检查扫描仪是否支持输稿器扫描。", scanner: scanner)
@@ -461,7 +488,14 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
                 log("警告：设备未报告支持分辨率，仍请求 \(options.dpi) dpi")
                 feeder.resolution = options.dpi
             }
-            log("双面扫描: \(shouldDuplex ? "开启" : "关闭")")
+            guard setPaperArea(feeder) else {
+                return fail("输稿器无法按所选纸型扫描，请核对纸张尺寸或导入扫描件。", scanner: scanner)
+            }
+            actualDuplex = feeder.duplexScanningEnabled
+            guard actualDuplex == shouldDuplex else {
+                return fail("扫描仪未接受所选的单双面设置。", scanner: scanner)
+            }
+            log("双面扫描: \(actualDuplex ? "开启" : "关闭")")
         }
 
         let outputURL = URL(fileURLWithPath: options.outputDir, isDirectory: true)
@@ -480,17 +514,30 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
         scannedFiles = []
         scanFinished = false
         scanError = nil
+        guard !cancelled else { return fail("扫描已取消。", scanner: scanner) }
+        lastPageTime = ProcessInfo.processInfo.systemUptime
         scanner.requestScan()
 
-        guard pump(until: { self.scanFinished }, timeout: 180) else {
+        while !scanFinished && !cancelled && currentScanner === scanner
+            && ProcessInfo.processInfo.systemUptime - lastPageTime < 180 {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        guard currentScanner === scanner else { return fail("扫描仪已断开，未导入本批次。") }
+        guard scanFinished && !cancelled else {
             scanner.cancelScan()
-            return fail("等待扫描完成超时，请检查进纸或扫描仪状态。", scanner: scanner)
+            return fail(cancelled ? "扫描已取消。" : "长时间未收到新页面，请检查进纸或扫描仪状态。", scanner: scanner)
         }
         if let error = scanError {
             return fail("扫描失败：\(errorDetail(error))", scanner: scanner)
         }
 
         closeSession(scanner)
+        guard !scannedFiles.isEmpty, Set(scannedFiles).count == scannedFiles.count else {
+            return fail("扫描页面为空或重复，请核对原稿后重扫。")
+        }
+        guard !actualDuplex || scannedFiles.count.isMultiple(of: 2) else {
+            return fail("双面扫描缺少正面或背面，请核对原稿后重扫。")
+        }
         if options.jsonOutput {
             emitJSON([
                 "ok": true,
@@ -498,7 +545,7 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
                 "pages": scannedFiles.count,
                 "dpi": options.dpi,
                 "unit": options.unit.rawValue,
-                "duplex": options.duplex.rawValue,
+                "duplex": actualDuplex ? "on" : "off",
             ])
         } else {
             log("扫描完成，共 \(scannedFiles.count) 页：")
@@ -559,8 +606,10 @@ final class ScannerProbe: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate, I
     }
 
     func scannerDevice(_ scannerDevice: ICScannerDevice, didScanTo url: URL) {
+        guard scannerDevice === currentScanner, !cancelled else { return }
+        lastPageTime = ProcessInfo.processInfo.systemUptime
         scannedFiles.append(url.path)
-        log("收到页面: \(url.path)")
+        log("收到第 \(scannedFiles.count) 面")
     }
 
     func scannerDevice(_ scannerDevice: ICScannerDevice, didCompleteScanWithError error: Error?) {
