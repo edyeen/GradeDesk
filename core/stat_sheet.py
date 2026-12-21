@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 
+import re
 import cv2
 import fitz
 import numpy as np
@@ -79,7 +80,7 @@ class Canvas:
                 band=fitz.Rect(self.bounds.x0,self.bounds.y1-footer_height,self.bounds.x1,self.bounds.y1)
                 bottom_limit=band.y0-16
                 footer_clearance=fitz.Rect(band.x0,bottom_limit,band.x1,band.y1)
-                if not self.open(footer_clearance):
+                if frame.y0>0 or not self.open(footer_clearance):
                     # Leave independent room for the page footer and attendance.
                     scale=(bottom_limit-frame.y0)/frame.height
                     x=frame.x0+(frame.width-frame.width*scale)/2
@@ -128,6 +129,10 @@ class Canvas:
             if margin:
                 for shift in (7,12,18,25,33,42):
                     trials.extend(((anchor.x1+shift,y),(anchor.x0-w-shift,y)))
+            if margin:
+                edges=[self.bounds.x0,self.bounds.x1-w]
+                if anchor.x0+anchor.x1>self.width:edges.reverse()
+                trials.extend((edge,y) for edge in edges)
             for x,y in trials:
                 x=max(self.bounds.x0,min(self.bounds.x1-w,x))
                 r=fitz.Rect(x,y,x+w,y+h)
@@ -208,9 +213,10 @@ def anchor(c,q,keys):
 def printed_line(c,box):
     """Find the printed rule inside the saved answer slot, not a nearby gap."""
     height,width=c.ink.shape
-    sx,sy=width/c.width,height/c.height
-    x0=max(0,round((box.x0-2)*sx));x1=min(width,round((box.x1+2)*sx))
-    y0=max(0,round((box.y0-2)*sy));y1=min(height,round((box.y1+3)*sy))
+    frame=c.frame
+    sx,sy=width/frame.width,height/frame.height
+    x0=max(0,round((box.x0-frame.x0-2)*sx));x1=min(width,round((box.x1-frame.x0+2)*sx))
+    y0=max(0,round((box.y0-frame.y0-2)*sy));y1=min(height,round((box.y1-frame.y0+3)*sy))
     region=c.ink[y0:y1,x0:x1]
     if min(region.shape)<3 or region.shape[1]<17:return None
     # An underline may be slightly tilted in a scan. Bridge small gaps
@@ -223,7 +229,7 @@ def printed_line(c,box):
         x,y,w,h=cv2.boundingRect(shape)
         if w<max(13,.58*box.width*sx) or h>max(6,.090*w):continue
         if x<=1 and x+w>=region.shape[1]-1:continue  # bordering a table across the entire search
-        baseline=(y0+y+h/2)/sy
+        baseline=frame.y0+(y0+y+h/2)/sy
         candidates.append((w-.30*abs(baseline-box.y1)*sx,baseline))
     return max(candidates)[1] if candidates else None
 
@@ -251,7 +257,8 @@ def place_answer(c,text,box,q,color,avoid=()):
             bases=[rule-2.5,rule-3.5,rule-4.5,rule-5.5]
         else:
             center=(slot.y0+slot.y1)/2+size*.25
-            bases=[center,center+2,center-2,center+4,slot.y1-2.5,slot.y0+size*.78]
+            bases=[center,center+2,center-2]
+            if not is_choice:bases.extend((center+4,slot.y1-2.5,slot.y0+size*.78))
         for base in bases:
             if not box.y0+1<=base<=box.y1+1:continue
             placed=[]
@@ -297,14 +304,15 @@ def fill_card_answer(c,q,solution,color):
 def mapped_question(q,registration):
     if not registration:return q
     from core.print_geometry import physical_box
-    return {**q,'omr_boxes':[physical_box(b,registration) for b in q.get('omr_boxes') or []],
+    return {**q,'option_boxes':{k:physical_box(b,registration) for k,b in (q.get('option_boxes') or {}).items() if valid_box(b)},
+            'omr_boxes':[physical_box(b,registration) for b in q.get('omr_boxes') or []],
             **{key:physical_box(q.get(key),registration)
                    for key in ('choice_slot_box','write_box','bbox','number_bbox','prompt_bbox')}}
 
 
 def item_name(q):
     group,label=q.get('group',''),q.get('label',q['id'])
-    label=group if group.endswith(' '+label) else (group+' · ' if group else '')+label
+    label=group if group.endswith(' '+label) else label if label.startswith(group) else group+' · '+label
     slot=q.get('slot_name','')
     return label+(' · '+slot if slot else '')
 
@@ -327,7 +335,13 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
             footer_height=6+sum(size+3 for _,size,_ in lines) if lines else 0
             if footer_height>h*.48:
                 raise ValueError('未交名单无法在纸张正面底部清晰排完，请按班级分别导出讲评卷。')
-            c=Canvas(page,fonts,source,page.rect,footer_height)
+            frame=page.rect
+            if opts.summary and side==1 and (lines or source.get("report_only")) and any(summaries.values()):
+                rows=min(max(len(groups) for groups in summaries.values()),max(1,int(h*.26)//68))
+                top=SAFE+68*rows
+                inset=w*top/h/2
+                frame=fitz.Rect(inset,top,w-inset,h)
+            c=Canvas(page,fonts,source,frame,footer_height)
             if opts.summary and side==1:
                 max_rows=max(1,int(h*.26)//68)
                 for corner in ('left','right'):
@@ -344,10 +358,27 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                 eligible=q.get('confirmed') and not q.get('needs_context') and (q.get('answer') or '').strip()
                 solution=q['answer'] if eligible else '未确认'
                 if opts.answers:
+                    if eligible:
+                        from core.spelling import printed_initial_suffix
+                        solution=printed_initial_suffix(q,solution) or solution
                     exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
                     if eligible and (fill_card_answer(c,q,solution,answer_color) or
                                      place_answer(c,solution,box,q,answer_color,exclude)):
                         total_inline+=1
+                    elif box and eligible and len(solution)<=48:
+                        # A faint rule or a speck inside the answer slot can reject all placements.
+                        # Reserve a short answer before attempting rates so they never cover it.
+                        baseline=printed_line(c,box) if len(solution)>1 else None
+                        size=min(9,(box.width-1)/max(.1,fonts.text_length(solution,1)))
+                        width=fonts.text_length(solution,size)
+                        x=box.x0+max(.5,(box.width-width)/2)
+                        y=baseline-1.5 if baseline else (box.y0+box.y1)/2+size*.29
+                        area=fitz.Rect(x,y-size*.8,x+width,y+size*.22)
+                        if size>=6 and c.bounds.contains(area) and not any(r.intersects(area) for r in c.reserved):
+                            c.text(x,y,solution,size,answer_color)
+                            c.reserved.append(area)
+                            total_inline+=1
+                        else:left.setdefault(key,{})['answer']=solution
                     else:left.setdefault(key,{})['answer']=solution
             for i in samples:
                 q=i['question']; key=i['ordinal']; box=slots[key]
@@ -357,7 +388,7 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                     label=rate+('*' if i['pending'] and i['rate'] is not None else '')
                     if c.place_rate(label,box,rate_color,avoid=exclude,same_row=True) or (not q.get('answer_slot') and
                             c.place_rate(label,anchor(c,q,('number_bbox','prompt_bbox')) or box,rate_color,
-                                         avoid=exclude,margin=True,same_row=True)) or c.place_rate(label,box,rate_color,avoid=exclude):
+                                         avoid=exclude,margin=True,same_row=True)) or c.place_rate(label,box,rate_color,avoid=exclude,margin=True):
                         total_inline+=1
                     else:left.setdefault(key,{})['rate']=rate
             # Keep coloured text on the question even if the original ink occupies its slot.
@@ -366,24 +397,48 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                 if key not in left:continue
                 target=slots[key] or anchor(c,item['question'],('number_bbox','prompt_bbox'))
                 if not target:continue
-                for kind,value in left.pop(key).items():
-                    size=9 if kind=='answer' else 7
+                for kind,value in list(left[key].items()):
+                    if kind=='rate':
+                        # On dense originals prefer a line beside the slot, clear of other annotations.
+                        width=c.font.text_length(value,7)
+                        rects=[fitz.Rect(x,target.y0,x+width,target.y0+9)
+                               for x in (target.x1+3,target.x0-width-3)]
+                        free=next((r for r in rects if c.bounds.contains(r)
+                                   and not any(b.intersects(r) for b in c.reserved)
+                                   and not any(b and b.intersects(r) for b in slots.values())),None)
+                        if not free:continue
+                        c.reserved.append(free)
+                        c.text(free.x0,free.y0+7,value,7,rate_color)
+                        total_inline+=1
+                        del left[key][kind]
+                        if not left[key]:del left[key]
+                        continue
+                    del left[key][kind]
+                    if not left[key]:del left[key]
+                    size=9
                     width=c.font.text_length(value,fontsize=size)
-                    x=max(4,min(target.x0 if kind=='answer' else target.x1+2,w-width-4))
-                    y=target.y1-1 if kind=='answer' else target.y0-2
+                    x=max(4,min(target.x0,w-width-4))
+                    y=target.y1-1
                     for n,line in enumerate(wrap(value,c.font,size,w-8)):
-                        c.text(max(4,min(x,w-c.font.text_length(line,fontsize=size)-4)),max(size,min(h-5,y+n*(size+1))),line,size,answer_color if kind=='answer' else rate_color)
+                        c.text(max(4,min(x,w-c.font.text_length(line,fontsize=size)-4)),max(size,min(h-5,y+n*(size+1))),line,size,answer_color)
                     total_inline+=1
             overflow.extend((i,left[i['ordinal']]) for i in samples if i['ordinal'] in left)
             if opts.choices:
-                from core.choice_stats import locate_options
-                from core.print_geometry import physical_box
-                positions=locate_options(template,[i for i in stats['items'] if i['question']['page']==side])
+                from core.choice_stats import locate_options,shared_picture_bank
+                previous=[i for i in stats['items'] if i['question']['page']==side-1]
+                bank,shared=shared_picture_bank(source,previous,samples)
+                notes=[]
+                if bank and draw_picture_counts(c,bank,shared,rate_color):
+                    ids={i['question']['id'] for i in bank}
+                    missing_choices[:]=[i for i in missing_choices if i['question']['id'] not in ids]
+                    notes.extend((i,shared) for i in bank)
+                positions=locate_options(source,samples)
                 for item in samples:
                     if not item.get('choice_counts'):continue
                     boxes=positions.get(item['question']['id'],{})
-                    if registration:boxes={k:physical_box(b,registration) for k,b in boxes.items()}
-                    if not draw_counts(c,item,boxes,rate_color):missing_choices.append(item)
+                    if draw_counts(c,item,boxes,rate_color):notes.append((item,boxes))
+                    else:missing_choices.append(item)
+                draw_choice_notes(c,notes,missing_choices)
             footer=f'第 {side}/{len(templates)} 页'
             if opts.rates and (stats.get('name','全部批次')!='全部批次' or (opts.summary and any(
                     group.get('name','全部批次')!='全部批次' for groups in summaries.values() for group in groups))):
@@ -428,6 +483,49 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                                                          paper=sizes[0] if same else None)
 
 
+def draw_picture_counts(c,bank,boxes,color):
+    rows=[]
+    for item in bank:
+        match=re.search(r'(\d+)$',item['question'].get('label',''))
+        if not match:return False
+        rows.append((match[1],item['choice_counts']))
+    if len({n for n,_ in rows})!=len(rows):return False
+    labels=[]
+    for key,box in boxes.items():
+        r=c.rect(box)
+        for n,(index,counts) in enumerate(rows):
+            label=f'{index}·{counts[key]}人'
+            size=7.5
+            x=r.x0-2-c.font.text_length(label,size)
+            y=r.y0+size+10*n
+            area=fitz.Rect(x,y-size,r.x0-2,y+2)
+            if not c.open(area,[a for a,*_ in labels]):return False
+            labels.append((area,x,y,label,size))
+    for area,x,y,label,size in labels:
+        c.text(x,y,label,size,color)
+        c.reserved.append(area)
+    return True
+
+
+def draw_choice_notes(c,notes,missing):
+    # Keep blank, ambiguous and out-of-range responses visible even on three-option sheets.
+    rows=[]
+    for item,boxes in notes:
+        other=[f'{key} {v}人' for key,v in item['choice_counts'].items() if v and key not in boxes]
+        if other:rows.append((item,item_name(item['question'])+'    '+'    '.join(other)))
+    if not rows:return
+    height=len(rows)*11+4
+    width=max(c.font.text_length(t,8) for _,t in rows)+6
+    for bottom in range(int(c.bounds.y1)-12,int(c.height*.5),-5):
+        r=fitz.Rect(c.bounds.x0,bottom-height,c.bounds.x0+width,bottom)
+        if c.open(r):
+            for n,(_,t) in enumerate(rows):
+                c.text(r.x0+2,r.y0+10+11*n,t,8,MUTED)
+            c.reserved.append(r)
+            return
+    missing.extend(i for i,_ in rows)
+
+
 def draw_counts(c,item,boxes,color):
     from core.marks import valid_box
     if not boxes or not all(valid_box(b) for b in boxes.values()):return False
@@ -449,7 +547,9 @@ def draw_counts(c,item,boxes,color):
                 or any(area.intersects(b) for b in rects.values())
                 or any(area.intersects(label[0]) for label in labels)):return False
         labels.append((area,x,y,text,size))
-    for _,x,y,text,size in labels:c.text(x,y,text,size,color)
+    for area,x,y,text,size in labels:
+        c.text(x,y,text,size,color)
+        c.reserved.append(area)
     return True
 
 
@@ -536,7 +636,7 @@ def render_appendix(pdf,font,paper,items,answer_color,rate_color):
     c.finish()
 
 
-def blank_overrides(templates,path):
+def blank_overrides(templates,path,items=()):
     """Use a separate blank PDF for the report without touching saved results."""
     from core.engine import load_pages
     from core.pdf_reference import fit_reference
@@ -554,15 +654,15 @@ def blank_overrides(templates,path):
     for n,(template,blank) in enumerate(zip(templates,pages),1):
         try:
             _,reg,_=fit_reference(template,blank)
-            check_coverage(template,template,reg,[])
-            result.append((blank,reg))
+            check_coverage(template,template,reg,[i['question'] for i in items if i['question']['page']==n])
+            result.append(({**blank,'report_only':True},reg))
         except (ValueError,cv2.error) as exc:
             raise ValueError(f'第 {n} 页未与本项目试题对齐，请选择同版空白稿。') from exc
     return result
 
 
-def write_report(path,templates,stats,paper,opts,blank_path=None,summaries=None):
-    overrides=blank_overrides(templates,blank_path) if blank_path else None
+def write_report(path,templates,stats,paper,opts,blank_path=None,summaries=None,*,prepared=None):
+    overrides=blank_overrides(templates,blank_path,stats['items']) if blank_path else prepared
     output,details=report_pdf(templates,stats,paper,opts,overrides,summaries)
     Path(path).write_bytes(output)
     return details

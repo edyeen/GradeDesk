@@ -110,16 +110,19 @@ def compute_step_states(project):
     ready_answers=bool(questions) and all(q.get('confirmed') for q in questions)
     grading_done=bool(active) and len(runs)==len(active) and all(_run_requests_finished(run) for run in runs.values())
     review_done=grading_done and all(not output_issue(row) for row in results)
-    active_faces={(s.get('batch_id'),side) for s in active.values() if s.get('batch_id') for side in s.get('mapping',())}
+    active_faces={(s.get('batch_id'),side,s.get('id') or i) for i,s in active.items()
+                  if s.get('batch_id') and not s.get('teacher_scored') for side in s.get('mapping',())}
     finished=set()
     for job in project.get('print_jobs',()):
         if job.get('stale') or job.get('revision')!=revision or job.get('status')!='教师确认完成':
             continue
         bid,side=job.get('batch_id'),job.get('side')
-        if side==0:
-            finished.update((bid,face) for face in (1,2))
-        else:
-            finished.add((bid,side))
+        faces=(1,2) if side==0 else (side,)
+        if 'paper_ids' in job:
+            finished.update((bid,face,paper) for face in faces for paper in job['paper_ids'])
+        elif not job.get('numbers'):
+            # 旧记录没有分张标识，沿用按整批、整面确认的语义。
+            finished.update(item for item in active_faces if item[0]==bid and item[1] in faces)
     states=(
         DONE if project.get('blank') else WORKING if project.get('context') else NOT_STARTED,
         DONE if ready_answers else WORKING if questions else NOT_STARTED,
@@ -154,15 +157,24 @@ def class_names(project):
     return re.sub(r'[<>:"/\\|?*]', '_','、'.join(n if n.endswith('班') else n+'班' for n in names if n))
 
 def history(index):
-    from functools import lru_cache
     rows=read_recent_projects(index)
     folder=Path(index).parent/'作业'
+    delivered=Path.home()/'纸羽作业'
     seen={os.path.normcase(r['path']) for r in rows}
-    try:
-        for p in sorted(folder.glob('*.gradedesk.json'),key=lambda p:p.stat().st_mtime,reverse=True):
-            if os.path.normcase(str(p)) not in seen:
-                rows.append(dict(path=str(p),name=project_name(p),saved_at=datetime.fromtimestamp(p.stat().st_mtime).strftime('%Y-%m-%d %H:%M')))
-    except OSError:pass
+    candidates=[]
+    # Include local deliveries and one assignment subfolder, without traversing project assets.
+    for directory,pattern in ((delivered,'*.gradedesk.json'),(delivered,'*/*.gradedesk.json'),
+                              (folder,'*.gradedesk.json')):
+        try:
+            for p in directory.glob(pattern):
+                key=os.path.normcase(str(p))
+                if key in seen or p.is_symlink() or not p.is_file():continue
+                try:candidates.append((p.stat().st_mtime,p))
+                except OSError:continue
+                seen.add(key)
+        except OSError:continue
+    for stamp,p in sorted(candidates,reverse=True)[:RECENT_LIMIT]:
+        rows.append(dict(path=str(p),name=project_name(p),saved_at=datetime.fromtimestamp(stamp).strftime('%Y-%m-%d %H:%M')))
     for r in rows:
         p=Path(r['path'])
         try:

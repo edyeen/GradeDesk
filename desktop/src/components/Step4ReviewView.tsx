@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -30,6 +30,7 @@ import { Modal } from './Modal';
 
 interface Step4ReviewViewProps {
   backend: BackendConfig;
+  grading?: boolean;
   state: WorkspaceState;
   onStateChange: (next: WorkspaceState) => void;
   onNotify: (msg: string) => void;
@@ -40,6 +41,10 @@ interface UndoEntry {
   runIndex: number;
   questionId: string;
   before: Record<string, unknown>;
+}
+
+function issueKey(issue: ReviewIssueItem) {
+  return `${issue.run_index}:${issue.id}`;
 }
 
 function renderMarkSvg(item: ReviewItem, box: NormBox, isSelected: boolean, wrongStyle: 'circle' | 'cross') {
@@ -154,6 +159,7 @@ function renderMarkSvg(item: ReviewItem, box: NormBox, isSelected: boolean, wron
 
 export function Step4ReviewView({
   backend,
+  grading = false,
   state,
   onStateChange,
   onNotify,
@@ -165,11 +171,18 @@ export function Step4ReviewView({
   const [loadedRun, setRunDetail] = useState<ReviewRunDetail | null>(null);
   const [side, setSide] = useState(1);
   const [selectedQid, setSelectedQid] = useState('');
-  const [fastIdx, setFastIdx] = useState(0);
+  const [batch, setBatch] = useState<string | null>(null);
+  const [fastFocus, setFastFocus] = useState('');
+  const [imageReady, setImageReady] = useState(false);
+  const editing = useRef(false);
+  const requestId = useRef(0);
+  const [refresh, setRefresh] = useState(0);
+  const working = grading || review?.working;
   const [zoom, setZoom] = useState(1);
   const [placeMode, setPlaceMode] = useState(false);
-  const [imgVersion, setImgVersion] = useState(() => Date.now());
-  const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
+  const [imgVersion] = useState(() => Date.now());
+  const runVersion = review?.runs.find(r => r.run_index === runIndex)?.run_version;
+  const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}:${refresh}`;
 
   const [transDraft, setTransDraft] = useState('');
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
@@ -188,25 +201,33 @@ export function Step4ReviewView({
     liveBox: NormBox;
   } | null>(null);
 
-  const loadState = useCallback(async (keepRun?: number | null) => {
+  const loadState = useCallback(async () => {
+    if (editing.current) return;
+    const request = ++requestId.current;
     try {
       const res = await api.getReviewState();
+      if (request !== requestId.current) return;
       setReview(res);
-      setImgVersion(Date.now());
       setRunIndex((prev) => {
-        const wanted = keepRun !== undefined ? keepRun : prev;
-        if (wanted !== null && res.runs.some((r) => r.run_index === wanted)) return wanted;
+        if (prev !== null && res.runs.some((r) => r.run_index === prev)) return prev;
         const firstWithIssues = res.runs.find((r) => r.pending > 0);
         return firstWithIssues?.run_index ?? res.runs[0]?.run_index ?? null;
       });
     } catch (e) {
-      setError((e as Error).message);
+      if (request === requestId.current) setError((e as Error).message);
     }
   }, []);
 
   useEffect(() => {
     void loadState();
-  }, [loadState, state.project.id, state.project.revision]);
+    return () => { requestId.current += 1; };
+  }, [loadState, state.project.id, state.project.revision, grading, refresh]);
+
+  useEffect(() => {
+    if (!working || saving) return;
+    const timer = window.setTimeout(() => void loadState(), 2500);
+    return () => window.clearTimeout(timer);
+  }, [working, saving, review, loadState]);
 
   useEffect(() => {
     if (runIndex === null) {
@@ -214,6 +235,8 @@ export function Step4ReviewView({
       return;
     }
     let stale=false;
+    setDragState(null);
+    setPlaceMode(false);
     setRunDetail(null);
     api
       .getReviewRun(runIndex)
@@ -229,7 +252,7 @@ export function Step4ReviewView({
       })
       .catch((e) => {if(!stale)setError((e as Error).message)});
     return ()=>{stale=true};
-  }, [runIndex]);
+  }, [runIndex, runVersion, refresh]);
 
   const sideItems = useMemo(
     () => (runDetail?.items ?? []).filter((it) => it.page === side),
@@ -241,18 +264,28 @@ export function Step4ReviewView({
     [runDetail, selectedQid],
   );
 
-  useEffect(() => {
-    if (selectedItem) {
-      setTransDraft(selectedItem.transcription);
-      if (runDetail?.sides.includes(selectedItem.page)) setSide(selectedItem.page);
-    }
+  useLayoutEffect(() => {
+    setTransDraft(selectedItem?.transcription ?? '');
+  }, [runIndex, runVersion, selectedItem?.id, selectedItem?.transcription]);
+
+  useLayoutEffect(() => {
+    if (selectedItem && runDetail?.sides.includes(selectedItem.page)) setSide(selectedItem.page);
   }, [selectedItem, runDetail]);
 
-  const currentFastIssue: ReviewIssueItem | null = useMemo(() => {
-    const list = review?.issues ?? [];
-    if (list.length === 0) return null;
-    return list[fastIdx % list.length];
-  }, [review, fastIdx]);
+  const runs = review?.runs ?? [];
+  const byRun = new Map(runs.map(r => [r.run_index, r]));
+  const batchNames = new Map(runs.map(r => [r.batch_id, r.batch_name]));
+  const activeBatch = (mode === 'fast' ? batch : null) ?? byRun.get(runIndex ?? -1)?.batch_id ?? '*';
+  const issues = (review?.issues ?? []).filter(it => activeBatch === '*' || byRun.get(it.run_index)?.batch_id === activeBatch);
+  const fastIdx = Math.max(0, issues.findIndex(it => issueKey(it) === fastFocus));
+  const currentFastIssue = issues[fastIdx];
+  const nextFastIssue = issues[(fastIdx + 1) % Math.max(issues.length, 1)];
+  const nextFastKey = nextFastIssue ? issueKey(nextFastIssue) : '';
+  const shownFastKey = currentFastIssue ? issueKey(currentFastIssue) : '';
+  useEffect(() => { setFastFocus(shownFastKey); }, [shownFastKey]);
+  const imageKey = mode === 'fast' ? `${currentFastIssue?.review_token}:${refresh}` : `${runIndex}:${side}:${runVersion}:${refresh}`;
+  useLayoutEffect(() => { setImageReady(false); }, [imageKey, mode]);
+  const imageLoaded = useCallback(() => setImageReady(true), []);
 
   const applyEdit = useCallback(
     async (
@@ -261,10 +294,18 @@ export function Step4ReviewView({
       patch: Parameters<typeof api.updateReviewItem>[2],
       advanceAfter = false,
     ) => {
+      if (editing.current || !imageReady) return;
+      const item = mode === 'fast' ? currentFastIssue : selectedItem;
+      if (!item || item.id !== qid || (mode === 'whole' && item.page !== side)) return;
+      if (mode === 'whole' && patch.verdict && !patch.is_blank && transDraft !== item.transcription) {
+        patch = { ...patch, transcription: transDraft };
+      }
+      editing.current = true;
+      requestId.current += 1;
       setSaving(true);
       setError(null);
       try {
-        const res = await api.updateReviewItem(targetRunIdx, qid, patch);
+        const res = await api.updateReviewItem(targetRunIdx, qid, { ...patch, review_token: item.review_token });
         setUndoStack((stack) => [...stack.slice(-39), { runIndex: targetRunIdx, questionId: qid, before: res.before }]);
         setReview(res.review);
         if (targetRunIdx === runIndex) setRunDetail(res.run);
@@ -277,42 +318,51 @@ export function Step4ReviewView({
               setSide(nextIssue.page);
             }
           } else {
-            setFastIdx((i) => (res.review.issues.length ? i % res.review.issues.length : 0));
+            setFastFocus(nextFastKey);
           }
         }
       } catch (e) {
         setError((e as Error).message);
       } finally {
+        editing.current = false;
         setSaving(false);
       }
     },
-    [mode, onStateChange, runIndex],
+    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastKey],
   );
 
   const handleUndo = useCallback(async () => {
     const last = undoStack[undoStack.length - 1];
-    if (!last || saving) return;
+    if (!last || editing.current) return;
+    editing.current = true;
+    requestId.current += 1;
     setSaving(true);
     setError(null);
     try {
       const res = await api.restoreReviewItem(last.runIndex, last.questionId, last.before);
       setUndoStack((stack) => stack.slice(0, -1));
       setReview(res.review);
-      if (last.runIndex === runIndex) {
-        setRunDetail(res.run);
-        setSelectedQid(last.questionId);
-      }
+      setRunIndex(last.runIndex);
+      setRunDetail(res.run);
+      setSelectedQid(last.questionId);
+      const restored = res.run.items.find(it => it.id === last.questionId);
+      if (restored) setSide(restored.page);
+      if (mode === 'fast' && restored?.issue) {
+        if (activeBatch !== '*') setBatch(res.run.batch_id);
+        setFastFocus(`${last.runIndex}:${last.questionId}`);
+      } else setMode('whole');
       onStateChange(res.state);
       onNotify('已撤销上一次复核操作');
     } catch (e) {
       setError((e as Error).message);
     } finally {
+      editing.current = false;
       setSaving(false);
     }
-  }, [onNotify, onStateChange, runIndex, saving, undoStack]);
+  }, [onNotify, onStateChange, mode, activeBatch, undoStack]);
 
   // Global keyboard shortcuts: 1=correct, 2=incorrect, 3=blank, 4=partial, Space=next, Cmd/Ctrl+Z=undo
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (saving || e.repeat || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -343,7 +393,7 @@ export function Step4ReviewView({
       } else if (e.key === ' ') {
         e.preventDefault();
         if (mode === 'fast') {
-          setFastIdx((i) => i + 1);
+          setFastFocus(nextFastKey);
         } else if (runDetail) {
           const issues = runDetail.items.filter((it) => it.issue);
           if (issues.length > 0) {
@@ -357,7 +407,7 @@ export function Step4ReviewView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [saving, applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid]);
+  }, [saving, applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid, nextFastKey]);
 
   function stageNorm(e: MouseEvent<HTMLDivElement>): { x: number; y: number } | null {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -369,7 +419,7 @@ export function Step4ReviewView({
   }
 
   function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
-    if (e.button !== 0 || !runDetail || runIndex === null) return;
+    if (saving || !imageReady || e.button !== 0 || !runDetail || runIndex === null) return;
     const pt = stageNorm(e);
     if (!pt) return;
 
@@ -443,7 +493,6 @@ export function Step4ReviewView({
     }
   }
 
-  const runs = review?.runs ?? [];
   const currentRunIdxInList = runs.findIndex((r) => r.run_index === runIndex);
   const wrongStyle = review?.marks.wrong ?? 'circle';
 
@@ -457,7 +506,7 @@ export function Step4ReviewView({
           <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
             <button
               type="button"
-              onClick={() => setMode('whole')}
+              disabled={saving} onClick={() => setMode('whole')}
               className={`rounded-md px-3 py-1 font-medium transition ${
                 mode === 'whole' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500 hover:text-slate-800'
               }`}
@@ -466,16 +515,27 @@ export function Step4ReviewView({
             </button>
             <button
               type="button"
-              onClick={() => setMode('fast')}
+              disabled={saving} onClick={() => {
+                if (mode !== 'fast') setBatch(byRun.get(runIndex ?? -1)?.batch_id ?? null);
+                setMode('fast');
+              }}
               className={`inline-flex items-center gap-1 rounded-md px-3 py-1 font-medium transition ${
                 mode === 'fast' ? 'bg-[#0D9488] text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Zap className="h-3.5 w-3.5" />
-              疑点快刷（{review?.total_issues ?? 0}）
+              疑点快刷（{issues.length}）
             </button>
           </div>
 
+          {mode === 'fast' && batchNames.size > 1 && (
+            <select aria-label="快刷批次" value={activeBatch} disabled={saving}
+              className="max-w-52 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs"
+              onChange={e => { setBatch(e.target.value); setFastFocus(''); }}>
+              <option value="*">全部批次（{review?.total_issues}）</option>
+              {Array.from(batchNames, ([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          )}
           {mode === 'whole' && runs.length > 0 && (
             <div className="flex items-center gap-1">
               <button
@@ -493,7 +553,7 @@ export function Step4ReviewView({
               >
                 {runs.map((r) => (
                   <option key={r.run_index} value={r.run_index}>
-                    {String(r.sheet_no).padStart(3, '0')} · {r.student_name || r.name}（{r.score}/{r.total}，疑点 {r.pending}）
+                    {r.batch_name} · {String(r.sheet_no).padStart(3, '0')} · {r.student_name || r.name}（{r.score}/{r.total}，疑点 {r.pending}）
                   </option>
                 ))}
               </select>
@@ -540,14 +600,20 @@ export function Step4ReviewView({
       </div>
 
       {error && (
-        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
+        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">
+          {error}
+          <button type="button" disabled={saving} className="ml-3 underline"
+            onClick={() => { setError(null); setRefresh(n => n + 1); }}>
+            重新加载复核结果
+          </button>
+        </div>
       )}
 
       {runs.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center text-slate-500">
           <AlertCircle className="h-9 w-9 text-slate-300" />
           <p className="text-sm font-medium text-slate-700">当前没有可核对的批改结果</p>
-          <p className="text-xs text-slate-400">请先在第 3 步导入学生卷并运行批改。</p>
+          <p className="text-xs text-slate-400">{working ? '正在批改，完成首份后会自动显示。' : '请先在第 3 步导入学生卷并运行批改。'}</p>
           <button
             type="button"
             onClick={() => onGoStep(2)}
@@ -564,8 +630,8 @@ export function Step4ReviewView({
               <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
                 <Check className="h-7 w-7" />
               </div>
-              <h2 className="text-lg font-bold text-slate-900">本批次全部疑点已核对完毕</h2>
-              <p className="text-sm text-slate-500">可以切回整卷抽查，或直接进入第 5 步导出 PDF / 套印原纸与生成讲评卷。</p>
+              <h2 className="text-lg font-bold text-slate-900">{working ? '当前结果已核对，正在等待后续试卷' : '所选批次暂无待核对疑点'}</h2>
+              <p className="text-sm text-slate-500">{working ? '新疑点会自动加入。' : review?.total_issues ? '其他批次仍有疑点，请在上方切换批次。' : '可以切回整卷抽查，或进入第 5 步导出 PDF。'}</p>
               <div className="mt-2 flex gap-2.5">
                 <button
                   type="button"
@@ -589,11 +655,11 @@ export function Step4ReviewView({
               <div className="col-span-7 flex min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
                 <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 text-xs">
                   <span className="font-semibold text-slate-800">
-                    原纸 {String(currentFastIssue.sheet_no).padStart(3, '0')} · {currentFastIssue.student_name || currentFastIssue.paper_name} · {currentFastIssue.label}（第 {currentFastIssue.page} 面）
+                    {byRun.get(currentFastIssue.run_index)?.batch_name} · 原纸 {String(currentFastIssue.sheet_no).padStart(3, '0')} · {currentFastIssue.student_name || currentFastIssue.paper_name} · {currentFastIssue.label}（第 {currentFastIssue.page} 面）
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
+                    disabled={saving} onClick={() => {
                       setRunIndex(currentFastIssue.run_index);
                       setSide(currentFastIssue.page);
                       setSelectedQid(currentFastIssue.id);
@@ -608,7 +674,9 @@ export function Step4ReviewView({
 
                 <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#DCE3E8]/60 p-4">
                   <FastCropPreview
-                    src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer)}
+                    key={imageKey}
+                    onReady={imageLoaded}
+                    src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer + ':' + byRun.get(currentFastIssue.run_index)?.run_version)}
                     crop={currentFastIssue.crop_rect}
                     markBox={currentFastIssue.mark_box}
                     targetBox={currentFastIssue.target_box}
@@ -617,13 +685,15 @@ export function Step4ReviewView({
               </div>
 
               {/* Right: Fast Verdict Decision Card */}
-              <div className="col-span-5 flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+              <div className="col-span-5 flex min-h-0 flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
                 <div className="space-y-4 overflow-y-auto">
                   <div className="flex items-center justify-between">
                     <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
-                      剩余 {review?.total_issues ?? 0} 道疑点
+                      剩余 {issues.length} 道疑点
                     </span>
-                    <span className="text-xs text-slate-400">快捷键：1对 · 2错 · 3空 · 4半对 · Space跳 · ⌘Z撤</span>
+                    <button type="button" disabled={saving || issues.length < 2}
+                      onClick={() => setFastFocus(nextFastKey)}
+                      className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 disabled:opacity-40">跳过（空格）</button>
                   </div>
 
                   <div>
@@ -649,7 +719,7 @@ export function Step4ReviewView({
                   )}
                 </div>
 
-                <div className="mt-5 grid grid-cols-2 gap-2.5 pt-4 border-t border-slate-100">
+                <fieldset disabled={saving || !imageReady} className="mt-3 grid shrink-0 grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 disabled:opacity-50">
                   <button
                     type="button"
                     disabled={saving}
@@ -713,7 +783,15 @@ export function Step4ReviewView({
                     <Slash className="h-3.5 w-3.5" />
                     4 · 半对
                   </button>
-                </div>
+                  {(currentFastIssue.geometry_review || currentFastIssue.position_pending) &&
+                    currentFastIssue.verdict !== 'needs_review' && currentFastIssue.mark_box && (
+                    <button type="button" className="col-span-2 rounded-lg border border-teal-300 py-2 text-sm text-teal-800"
+                      onClick={() => void applyEdit(currentFastIssue.run_index, currentFastIssue.id,
+                        { confirm_position: true, action: 'position' }, true)}>
+                      确认当前位置，保留判分
+                    </button>
+                  )}
+                </fieldset>
               </div>
             </div>
           )}
@@ -729,7 +807,14 @@ export function Step4ReviewView({
                   <button
                     key={s}
                     type="button"
-                    onClick={() => setSide(s)}
+                    disabled={saving}
+                    onClick={() => {
+                      const items = runDetail?.items.filter(it => it.page === s) ?? [];
+                      setSelectedQid((items.find(it => it.issue) ?? items[0])?.id ?? '');
+                      setSide(s);
+                      setPlaceMode(false);
+                      setDragState(null);
+                    }}
                     className={`rounded-md px-2.5 py-1 font-medium ${
                       side === s ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
@@ -851,7 +936,10 @@ export function Step4ReviewView({
                     }`}
                   >
                     <img
-                      src={reviewMediaUrl(backend, runIndex, side, mediaVer)}
+                      key={imageKey}
+                      src={reviewMediaUrl(backend, runIndex, side, mediaVer + ':' + runVersion)}
+                      onLoad={imageLoaded}
+                      onError={() => { setImageReady(false); setError('原卷加载失败，请重新选择这份试卷。'); }}
                       alt={`第 ${side} 面`}
                       draggable={false}
                       className="block h-auto w-full"
@@ -875,9 +963,9 @@ export function Step4ReviewView({
 
           {/* Right: Selected Item Inspector & Quick Verdict */}
           <div className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white p-4">
-            {!selectedItem || runIndex === null ? (
+            {!selectedItem || selectedItem.page !== side || runIndex === null || !imageReady ? (
               <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
-                点击左侧或画布中的题目查看详情与判分
+                {imageReady ? '点击左侧或画布中的题目查看详情与判分' : '等待原卷加载'}
               </div>
             ) : (
               <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto">
@@ -1045,23 +1133,25 @@ export function Step4ReviewView({
 }
 
 function FastCropPreview({
+  onReady,
   src,
   crop,
   markBox,
   targetBox,
 }: {
+  onReady: () => void;
   src: string;
   crop: NormBox | null;
   markBox: NormBox | null;
   targetBox: NormBox | null;
 }) {
-  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const [status, setStatus] = useState<'loading' | 'error' | 'ready'>('loading');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     const img = new Image();
+    img.onerror = () => setStatus('error');
     img.onload = () => {
-      setNatural({ w: img.naturalWidth, h: img.naturalHeight });
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect: NormBox = crop ?? [0, 0, 1, 1];
@@ -1090,15 +1180,21 @@ function FastCropPreview({
       };
       drawBox(targetBox, '#0D9488', true);
       drawBox(markBox, '#DD8500', false);
+      setStatus('ready');
+      onReady();
     };
     img.src = src;
-  }, [src, crop, markBox, targetBox]);
+    return () => { img.onload = null; img.onerror = null; };
+  }, [src, crop, markBox, targetBox, onReady]);
 
   return (
+    <>
+    {status !== 'ready' && <p className="text-sm text-slate-600">{status === 'error' ? '裁图加载失败，请展开整卷查看。' : '正在加载作答原图…'}</p>}
     <canvas
       ref={canvasRef}
-      className="max-h-full max-w-full rounded-lg bg-white shadow-md"
-      aria-label={natural ? '局部裁图特写' : '加载中'}
+      className={status === 'ready' ? 'max-h-full max-w-full rounded-lg bg-white shadow-md' : 'hidden'}
+      aria-label="局部裁图特写"
     />
+    </>
   );
 }

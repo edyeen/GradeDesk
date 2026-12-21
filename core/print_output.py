@@ -82,7 +82,7 @@ def build_print_signature(plan, side, paper, offset, calibration):
 
 def _load_index(path):
     try:
-        entries = json.loads(path.read_text(encoding='utf-8'))
+        entries = json.loads(path.read_text(encoding='utf-8-sig'))
         return entries if isinstance(entries, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -118,7 +118,7 @@ def remember_print_pdf(side, signature, output):
 
 
 def _face_manifest(plan, side):
-    return [{'输出序号': order, '纸张编号': item['student'], '面': '正面' if side == 1 else '背面'}
+    return [{'输出序号': order, '纸张编号': item['student'], '面': '正面' if side == 1 else '背面' if side == 2 else f'第{side}页'}
             for order, item in enumerate(plan, 1)]
 
 
@@ -198,17 +198,14 @@ def driver_order_path():
 
 
 def driver_order(printer):
-    try:
-        data=json.loads(driver_order_path().read_text('utf-8-sig'))
-    except FileNotFoundError:return False
+    data=_load_index(driver_order_path())
     return data.get(printer.strip().casefold()) is True
 
 
 def remember_driver_order(printer,enabled):
     from core.project_store import write_json_atomic
     path=driver_order_path()
-    try:data=json.loads(path.read_text('utf-8-sig'))
-    except FileNotFoundError:data={}
+    data=_load_index(path)
     key=printer.strip().casefold()
     if data.get(key,False)==enabled:return
     data[key]=bool(enabled)

@@ -189,12 +189,35 @@ export async function subscribeTask<T = Record<string, unknown>>(
         reject(err);
       }
     };
-    es.onerror = () => {
+    es.onerror = async () => {
       es.close();
+      es.onerror = null;
       if (last && (last.status === 'done' || last.status === 'error' || last.status === 'cancelled')) {
         resolve(last);
-      } else {
-        request<TaskSnapshot<T>>(`/api/tasks/${taskId}`).then(resolve).catch(reject);
+        return;
+      }
+      // 进度流断开后只查询原任务，等待终态，不能重复发起批改。
+      try {
+        let failures = 0;
+        for (;;) {
+          let snap: TaskSnapshot<T>;
+          try {
+            snap = await request<TaskSnapshot<T>>(`/api/tasks/${encodeURIComponent(taskId)}`);
+            failures = 0;
+          } catch (e) {
+            if (e instanceof ApiError || ++failures >= 3) throw e;
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
+          onUpdate(snap);
+          if (snap.status !== 'pending' && snap.status !== 'running') {
+            resolve(snap);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      } catch (e) {
+        reject(e);
       }
     };
   });
@@ -294,9 +317,11 @@ export const api = {
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
     scan?:boolean; duplex?:boolean;
+    append?: boolean;
     kind: 'blank' | 'context';
     paths: string[];
     teacher_reference?: boolean;
+    student_answer_source?: boolean;
     physical?: boolean;
     answer_key?: boolean; teacher_demo?: boolean;
   }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
@@ -304,9 +329,9 @@ export const api = {
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
   rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}/rotate`, { method: 'POST' }),
-  updateSetupOptions: (body: { card_mode?:boolean; pasted?:string; teacher_answers?: boolean; instructions?: string; paper?: [number, number] | string }) =>
+  updateSetupOptions: (body: { card_mode?:boolean; pasted?:string; teacher_answers?: boolean; student_answer_source?: boolean; instructions?: string; paper?: [number, number] | string }) =>
     request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/options', { method: 'PUT', body: JSON.stringify(body) }),
-  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean }) =>
+  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean; student_answer_source?: boolean }) =>
     request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 2
@@ -325,6 +350,7 @@ export const api = {
       rubric?: string;
       needs_context?: boolean;
       confirm?: boolean;
+      sync_marks_only?: boolean;
       write_box?: NormBox | null;
       number_bbox?: NormBox | null;
       bbox?: NormBox | null;
@@ -348,8 +374,8 @@ export const api = {
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
-  importPendingPages: (body: { scan?:boolean; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean }) =>
-    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/import', {
+  importPendingPages: (body: { scan?:boolean; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }) =>
+    request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -399,6 +425,7 @@ export const api = {
     runIndex: number,
     questionId: string,
     body: {
+      review_token?: string;
       verdict?: 'correct' | 'incorrect' | 'partial' | 'needs_review';
       is_blank?: boolean;
       transcription?: string;
@@ -425,11 +452,16 @@ export const api = {
     }),
 
   // Step 5
+  digitalExportProgress: (id: string) => request<TaskSnapshot>(`/api/tasks/${encodeURIComponent(id)}`),
   getPrintState: (batchId?: string) =>
     request<PrintState>(`/api/print/state${batchId ? `?batch_id=${encodeURIComponent(batchId)}` : ''}`),
   exportDigitalPdf: (body: { batch_id: string; path: string; annotated: boolean; numbers?: string; open_after?: boolean }) =>
     request<{ path: string }>('/api/print/export-digital', { method: 'POST', body: JSON.stringify(body) }),
+  startDigitalExport: (body: { batch_id: string; path: string; annotated: boolean; numbers?: string; open_after?: boolean }) =>
+    request<TaskSnapshot>('/api/print/export-digital/start', { method: 'POST', body: JSON.stringify(body) }),
   facePdfAction: (body: {
+    numbers?: string;
+    compensate?: boolean;
     batch_id: string;
     side: number;
     action: 'preview' | 'export' | 'print';
@@ -442,6 +474,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   duplexPdfAction: (body: {
+    numbers?: string;
     batch_id: string;
     action: 'preview' | 'export' | 'print';
     folder?: string | null;
@@ -477,6 +510,9 @@ export const api = {
       body: JSON.stringify({ side, shifts }),
     }),
   statReport: (body: {
+    blank_path?: string | null;
+    preview_id?: string;
+    batch_ids?: string[];
     batch_id?: string | null;
     action: 'preview' | 'export' | 'print';
     path?: string | null;
@@ -486,8 +522,8 @@ export const api = {
   }) => request<{ path: string; detail: Record<string, unknown> }>('/api/print/report', { method: 'POST', body: JSON.stringify(body) }),
   scorecard: (body: { title: string; batch_id: string; action: 'preview' | 'export' | 'print'; path?: string | null }) =>
     request<{ path: string }>('/api/print/scorecard', { method: 'POST', body: JSON.stringify(body) }),
-  exportStatsCsv: (batch_id: string | null, path: string) =>
-    request<{ path: string }>('/api/print/export-stats-csv', { method: 'POST', body: JSON.stringify({ batch_id, path }) }),
+  exportStatsCsv: (batch_id: string | null, path: string, batch_ids?: string[]) =>
+    request<{ path: string }>('/api/print/export-stats-csv', { method: 'POST', body: JSON.stringify({ batch_id, batch_ids, path }) }),
 
   // Learning
   archiveLearning: (batch_id: string, name?: string, day?: string) =>

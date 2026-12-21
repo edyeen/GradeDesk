@@ -19,6 +19,29 @@ def _clean(text):
     return ' '.join(unicodedata.normalize('NFKC',text or '').replace('’',"'").split())
 
 
+def printed_initial_suffix(q, key):
+    """Accept only a single explicitly printed initial in a confirmed English gap."""
+    if not re.fullmatch(r'[A-Za-z]{3,}',key):
+        return None
+    rubric=q.get('rubric') or ''
+    if '首字母' not in (q.get('type') or '')+rubric:
+        return None
+    if re.search(r'完整(?:的)?单词|完整拼写|必须写全|不得省略|不能省略|大小写必须|不允许|'
+                 r'完整写出|写出完整|首字母(?:也|同样)?(?:需|要|必须)|(?:full|whole) word',rubric,re.I):
+        return None
+    # A standalone article or pronoun before a blank ("A ___", "I ___")
+    # is not part of the answer. A second blank makes attribution ambiguous.
+    prompt=q.get('prompt') or ''
+    gap=re.search(r'(?<![a-zA-Z])([A-Za-z])([ \t]*)[_＿]+',prompt)
+    if not gap or len(re.findall(r'[_＿]+',prompt))!=1:
+        return None
+    if gap[2] and gap[1] in 'aAiI':
+        return None
+    if (gap[1]!=key[0] if _SENSITIVE.search(rubric) else gap[1].casefold()!=key[0].casefold()):
+        return None
+    return key[1:]
+
+
 def spelling_spec(q):
     """Decide from the grading task, not just from a short reference answer."""
     if not q.get('confirmed') or q.get('needs_context') or choice_key(q):
@@ -39,6 +62,10 @@ def spelling_spec(q):
     # A long answer or an unparsed explanation is not a safe exact key.
     keys=possibilities if all(_WORD.fullmatch(s) for s in possibilities) else []
     if not keys and not (_FIXED.search(kind) or table):return None
+    if len(keys)==1:
+        suffix=printed_initial_suffix(q,keys[0])
+        if suffix:
+            keys.append(suffix)
     return keys,bool(_SENSITIVE.search(rubric))
 
 

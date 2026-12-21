@@ -75,6 +75,12 @@ def _text(r,q=None):
     if q and has_choice_rubric(q):return single_letter(raw) or raw.strip().casefold()
     norm=' '.join(unicodedata.normalize('NFKC',raw).split())
     spec=spelling_spec(q) if q else None
+    if spec and len(spec[0])==2:
+        from core.spelling import printed_initial_suffix
+        full,suffix=spec[0]
+        if (printed_initial_suffix(q,full)==suffix and
+                (norm==suffix if spec[1] else norm.casefold()==suffix.casefold())):
+            norm=full
     return norm if spec and spec[1] else norm.casefold()
 
 

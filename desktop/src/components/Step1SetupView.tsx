@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   FileImage,
-  FilePlus2,
   Loader2,
   RotateCw,
   Sparkles,
@@ -11,6 +10,9 @@ import {
   Upload,
 } from 'lucide-react';
 import { api, mediaUrl, pickOpenFiles, pickSaveFile, subscribeTask } from '../api';
+import {
+  answerOptions, canAppend, hasExistingWork, importOptions, pageLabel, paperSource, paperSources, type PaperSource,
+} from '../paperSource';
 import type { BackendConfig, SetupState, SystemInfo, TaskSnapshot, WorkspaceState } from '../types';
 
 interface Step1SetupViewProps {
@@ -34,7 +36,7 @@ export function Step1SetupView({
 }: Step1SetupViewProps) {
   const [setup, setSetup] = useState<SetupState | null>(null);
   const [instructions, setInstructions] = useState('');
-  const [teacherAnswers, setTeacherAnswers] = useState(false);
+  const [savingSource, setSavingSource] = useState(false);
   const [activeTab, setActiveTab] = useState<'blank' | 'context'>('blank');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [imgVersion, setImgVersion] = useState(() => Date.now());
@@ -43,13 +45,17 @@ export function Step1SetupView({
   const [busy, setBusy] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const source = paperSource(setup);
+  const sourceLabel = setup?.card_mode ? '空白卡' : paperSources.find((item) => item.id === source)!.label;
+  const unavailable = !setup || busy || !!task || savingSource;
+  const templateCount = setup?.blank.length ?? 0;
+  const allowAppend = canAppend(setup);
 
   const load = useCallback(async () => {
     try {
       const data = await api.getSetupState();
       setSetup(data);
       setInstructions(data.instructions);
-      setTeacherAnswers(data.teacher_answers);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -59,19 +65,18 @@ export function Step1SetupView({
     void load();
   }, [load, state.project.id, state.project.revision]);
 
-  async function handleImport(kind: 'blank' | 'context', opts?: { demo?:boolean; scan?:boolean; duplex?:boolean; teacher?: boolean; answerKey?: boolean }) {
+  async function handleImport(kind: 'blank' | 'context', opts?: { demo?:boolean; scan?:boolean; duplex?:boolean; append?: boolean; answerKey?: boolean }) {
+    if (!setup || unavailable || (opts?.append && (!allowAppend || kind !== 'blank'))) return;
     const title =
       kind === 'blank'
-        ? opts?.teacher
-          ? '选择教师手写答案卷（PDF 或图片）'
-          : '选择空白试卷（PDF 或图片）'
+        ? `${opts?.append ? '追加背面或续页' : '选择' + sourceLabel}（PDF 或图片）`
         : opts?.answerKey
           ? opts?.demo?'选择教师示范卡（PDF 或图片）':'选择电子参考答案（PDF 或图片）'
           : '选择补充资料（PDF 或图片）';
     const paths = opts?.scan ? [] : await pickOpenFiles(title, ['pdf', 'png', 'jpg', 'jpeg']);
     if (!opts?.scan && paths.length === 0) return;
-    if (kind === 'blank' && (setup?.has_questions || setup?.has_submissions)) {
-      if (!window.confirm('替换试卷将清空当前题目与批改记录，确定继续吗？')) return;
+    if (kind === 'blank' && !opts?.append && (templateCount || hasExistingWork(setup))) {
+      if (!window.confirm('替换试卷将清空当前题目、学生作业和批改记录，确定继续吗？')) return;
     }
     setBusy(true);
     setError(null);
@@ -79,17 +84,19 @@ export function Step1SetupView({
       const res = await api.importSetupFiles({
         kind,
         paths,
+        append: opts?.append,
         scan:opts?.scan, duplex:opts?.duplex, physical:opts?.scan,
-        teacher_reference: Boolean(opts?.teacher),
+        ...importOptions(source, kind),
         teacher_demo:opts?.demo, answer_key: Boolean(opts?.answerKey),
       });
       setSetup(res.setup);
-      setTeacherAnswers(res.setup.teacher_answers);
       onStateChange(res.state);
       setActiveTab(kind);
-      setSelectedIndex(0);
+      setSelectedIndex(opts?.append ? templateCount : 0);
       setImgVersion((v) => v + 1);
-      onNotify(opts?.demo?'已添加教师示范卡，请点击「识别示范卡答案」':kind === 'blank' ? `已导入 ${res.setup.blank.length} 页试卷` : `已添加补充资料，共 ${res.setup.context.length} 页`);
+      if (opts?.append) onNotify(`已追加 ${res.setup.blank.length - templateCount} 面，共 ${res.setup.blank.length} 面，请核对顺序。`);
+      else if (opts?.demo) onNotify('已添加教师示范卡，请点击「识别示范卡答案」');
+      else onNotify(kind === 'blank' ? `已导入 ${res.setup.blank.length} 面试卷` : `已添加补充资料，共 ${res.setup.context.length} 页`);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -97,7 +104,24 @@ export function Step1SetupView({
     }
   }
 
+  function confirmPageEdit(kind: 'blank' | 'context', index: number, rotate: boolean) {
+    if (!setup || unavailable) return false;
+    if (kind === 'blank' && (setup.has_batches || setup.has_submissions)) {
+      setError('已有学生作业或待配对扫描页，请先处理待配对页或新建作业。当前模板已保留。');
+      return false;
+    }
+    const label = (kind === 'blank' ? '试题模板' : '补充资料与答案') + '第 ' + (index + 1) + ' 页';
+    const warnings: string[] = [];
+    if (kind === 'blank') {
+      if (setup.has_questions) warnings.push('整份试卷的原有题框和已录入答案会清除，需要重新核对。');
+      if (setup.context.some(p => p.teacher_demo)) warnings.push('已添加的教师示范卡会一并移除，请按新模板重新添加。');
+    }
+    if (rotate && !warnings.length) return true;
+    return window.confirm([rotate ? `确定将${label}旋转 180° 吗？` : `确定移除${label}吗？`, ...warnings].join('\n'));
+  }
+
   async function handleRotate(kind: 'blank' | 'context', index: number) {
+    if (!confirmPageEdit(kind, index, true)) return;
     setBusy(true);
     setError(null);
     try {
@@ -114,6 +138,7 @@ export function Step1SetupView({
   }
 
   async function handleDelete(kind: 'blank' | 'context', index: number) {
+    if (!confirmPageEdit(kind, index, false)) return;
     setBusy(true);
     setError(null);
     try {
@@ -130,25 +155,31 @@ export function Step1SetupView({
     }
   }
 
-  async function handleSaveOptions(next?: { card_mode?:boolean; pasted?:string; teacher_answers?: boolean; instructions?: string; paper?: [number, number] }) {
+  async function handleSaveOptions(next: { card_mode?:boolean; pasted?:string; source?: PaperSource; instructions?: string; paper?: [number, number] }) {
+    const changingSource = next.card_mode !== undefined || next.source !== undefined;
+    if (changingSource) {
+      setSavingSource(true);
+      setError(null);
+    }
     try {
       const res = await api.updateSetupOptions({
-        teacher_answers: next?.card_mode ? false : next?.teacher_answers ?? teacherAnswers,
-        instructions: next?.instructions ?? instructions,
-        paper: next?.paper, card_mode:next?.card_mode,pasted:next?.pasted,
+        ...(changingSource ? answerOptions(next.card_mode ? 'blank' : next.source ?? source) : {}),
+        instructions: next.instructions ?? instructions,
+        paper: next.paper, card_mode:next.card_mode,pasted:next.pasted,
       });
       setSetup(res.setup);
       onStateChange(res.state);
-      if(next?.card_mode)setTeacherAnswers(false);
-      if(next?.pasted)onGoStep(1);
+      if(next.pasted)onGoStep(1);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      if (changingSource) setSavingSource(false);
     }
   }
 
   async function handleAnalyze() {
     if (!setup || setup.blank.length === 0) {
-      setError('请先导入空白试卷或教师手写答案卷。');
+      setError(`请先导入${sourceLabel}。`);
       return;
     }
     if (!state.model_configured) {
@@ -157,7 +188,7 @@ export function Step1SetupView({
     }
     setError(null);
     try {
-      const started = await api.startAnalyze({ instructions, teacher_answers: teacherAnswers });
+      const started = await api.startAnalyze({ instructions, ...answerOptions(source) });
       setTask(started);
       const finalSnap = await subscribeTask<{ question_count?: number }>(started.id, (snap) => setTask(snap));
       if (finalSnap.status === 'done') {
@@ -179,25 +210,26 @@ export function Step1SetupView({
   }
 
   const pages = setup ? (activeTab === 'blank' ? setup.blank : setup.context) : [];
-  const current = pages[selectedIndex] ?? null;
+  const currentIndex = selectedIndex < pages.length ? selectedIndex : 0;
+  const current = pages[currentIndex] ?? null;
   const paperMatched = setup
     ? Object.entries(info.papers).find(([, dims]) => dims[0] === setup.paper[0] && dims[1] === setup.paper[1])?.[0]
     : undefined;
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-6xl flex-col gap-5 px-7 py-6">
+    <div className="mx-auto flex h-full min-h-[520px] w-full max-w-6xl flex-col gap-4 px-5 py-4 xl:gap-5 xl:px-7 xl:py-6">
       {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900">1 · 导入试题与参考答案</h1>
           <p className="mt-1 text-sm text-slate-500">
-            {setup?.card_mode?'先准备一份未填写的空白卡和一份答案。学生卡留到第 3 步再导入。':'导入空白卷或教师已手写答案的试卷（支持多页），再由 AI 提取题号、参考答案与书写框。'}
+            {setup?.card_mode?'先准备一份未填写的空白卡和一份答案。学生卡留到第 3 步再导入。':'选择试卷类型，导入一份试卷，再用 AI 识别题目与答案。已导入的试卷可直接切换类型。'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex rounded-lg bg-slate-100 p-1 text-sm">
-            {['普通练习','答题卡'].map((v,i)=><button key={v} disabled={busy||!!task||!setup} className={'rounded-md px-3 py-1.5 '+(!!setup?.card_mode===!!i?'bg-teal-700 text-white':'text-slate-600')} onClick={()=>void handleSaveOptions({card_mode:!!i})}>{v}</button>)}
+            {['普通练习','答题卡'].map((v,i)=><button key={v} disabled={unavailable} className={'rounded-md px-3 py-1.5 '+(!!setup?.card_mode===!!i?'bg-teal-700 text-white':'text-slate-600')} onClick={()=>void handleSaveOptions({card_mode:!!i})}>{v}</button>)}
           </div>
           <button
             type="button"
@@ -224,12 +256,12 @@ export function Step1SetupView({
           )}
           <button
             type="button"
-            disabled={busy || Boolean(task) || !setup?.blank.length || (setup.card_mode&&!setup.context.some(p=>p.answer_key))}
+            disabled={unavailable || !setup?.blank.length || (setup.card_mode&&!setup.context.some(p=>p.answer_key))}
             onClick={() => void handleAnalyze()}
             className="inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-[#0F766E] disabled:opacity-50"
           >
             {task ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {task ? '正在识别…' : setup?.card_mode ? (setup.context.some(p=>p.teacher_demo)?'识别示范卡答案':'识别参考答案') : 'AI 识别题目与答案'}
+            {task ? '正在识别…' : setup?.card_mode ? (setup.context.some(p=>p.teacher_demo)?'识别示范卡答案':'识别参考答案') : source === 'student' ? 'AI 忽略学生笔迹并解题' : 'AI 识别题目与答案'}
           </button>
         </div>
       </div>
@@ -295,35 +327,24 @@ export function Step1SetupView({
               <p className="text-xs leading-5">到第 2 步检查答案、确认全部题框。再到第 3 步按顺序扫描或导入整班学生卡，先试批一份。下次用同版卡可打开已保存的模板。</p>
                 <button disabled={busy||!setup.has_questions} onClick={async()=>{try{const path=await pickSaveFile('保存已确认的模板','答题卡模板.gradedesk.json',['json']);if(path){await api.saveCardTemplate(path);onNotify('答题卡模板已保存')}}catch(e){setError((e as Error).message)}}}>保存已确认模板</button>
             </div> : <>
-            <h2 className="text-sm font-semibold text-slate-900">{setup?.card_mode?'先导入空白卡，再添加答案':'导入试题模板'}</h2>
+            <h2 className="text-sm font-semibold text-slate-900">这份试卷来自哪里？</h2>
+            <div className="mt-2 flex flex-wrap gap-1">
+              {paperSources.map(item => <button key={item.id} disabled={unavailable} aria-pressed={source===item.id}
+                onClick={()=>void handleSaveOptions({source:item.id})}
+                className={'rounded-lg px-2.5 py-2 text-sm '+(source===item.id?'bg-teal-700 text-white':'bg-slate-100 text-slate-700')}>{item.label}</button>)}
+            </div>
+            <p className="mt-2 text-xs leading-5 text-slate-600">{source==='student'
+              ? 'AI 按印刷题独立解题，忽略学生答案。原图仍有笔迹，请先遮住姓名等信息，识别后核对答案，缺听力等材料请补充。'
+              : source==='teacher'?'提取教师填写的答案，请核对每一题。':'AI 根据印刷题生成参考答案。双面请按正面、背面顺序导入。'}</p>
             <div className="mt-3 flex flex-wrap gap-2 text-sm [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-3 [&_button]:py-2 [&_button]:text-teal-800">
-              {[false,true].map(duplex=><button key={String(duplex)} disabled={busy||!!task} onClick={()=>void handleImport('blank',{scan:true,duplex,teacher:teacherAnswers})}>{duplex?'双面':'单面'}扫描{teacherAnswers?'教师卷':'空白卷'}</button>)}
+              <button disabled={unavailable} onClick={()=>void handleImport('blank')}><Upload className="mr-1 inline h-4 w-4"/>{templateCount?'替换试卷':'导入 PDF 或图片'}</button>
+              {[false,true].map(duplex=><button key={String(duplex)} disabled={unavailable} onClick={()=>void handleImport('blank',{scan:true,duplex})}>{templateCount?'重新':''}{duplex?'双面':'单面'}扫描</button>)}
               {busy&&<button onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
             </div>
-            <p className="mt-1 text-xs text-slate-500">支持 PDF、JPG、PNG。双面试题请按正面、背面顺序导入（共 2 页）。</p>
-            <div className="mt-4 grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleImport('blank', { teacher: false })}
-                className="flex flex-col items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-4 text-center transition hover:border-teal-400 hover:bg-teal-50/50 disabled:opacity-50"
-              >
-                <Upload className="h-5 w-5 text-teal-600" />
-                <span className="text-sm font-medium text-slate-800">导入空白试卷</span>
-                <span className="text-[11px] text-slate-400">PDF 或照片</span>
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleImport('blank', { teacher: true })}
-                className="flex flex-col items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-4 text-center transition hover:border-teal-400 hover:bg-teal-50/50 disabled:opacity-50"
-              >
-                <FilePlus2 className="h-5 w-5 text-amber-600" />
-                <span className="text-sm font-medium text-slate-800">教师手写答案卷</span>
-                <span className="text-[11px] text-slate-400">提取红笔/手写答案</span>
-              </button>
-            </div>
-
+            {allowAppend && <div className="mt-3 flex flex-wrap gap-3 text-sm font-medium text-teal-700">
+              <button disabled={unavailable} onClick={()=>void handleImport('blank',{append:true})}>＋ 导入背面或续页</button>
+              <button disabled={unavailable} onClick={()=>void handleImport('blank',{append:true,scan:true})}>＋ 扫描下一面</button>
+            </div>}
             <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-100 pt-3.5">
               <button
                 type="button"
@@ -368,19 +389,6 @@ export function Step1SetupView({
                 ))}
               </select>
             </div>
-
-            {!setup?.card_mode&&<label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
-              <input
-                type="checkbox"
-                checked={teacherAnswers}
-                onChange={(e) => {
-                  setTeacherAnswers(e.target.checked);
-                  void handleSaveOptions({ teacher_answers: e.target.checked });
-                }}
-                className="accent-[#0D9488]"
-              />
-              试卷已由教师手写答案（要求模型忠实提取）
-            </label>}
 
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">
@@ -432,7 +440,7 @@ export function Step1SetupView({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={unavailable}
                   onClick={() => void handleRotate(activeTab, current.index)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50"
                 >
@@ -441,7 +449,7 @@ export function Step1SetupView({
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={unavailable}
                   onClick={() => void handleDelete(activeTab, current.index)}
                   className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1 text-xs text-red-600 hover:bg-red-50"
                 >
@@ -452,6 +460,10 @@ export function Step1SetupView({
             )}
           </div>
 
+          {activeTab==='blank' && !setup?.card_mode && templateCount===1 &&
+            <div className="shrink-0 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+              仅收到 1 面。{allowAppend ? <>双面练习请先 <button className="font-semibold underline" disabled={unavailable} onClick={()=>void handleImport('blank',{append:true})}>追加背面</button> 再识题。</> : '如需重新导入双面，请另建作业。'}
+            </div>}
           {pages.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-slate-400">
               <FileImage className="h-10 w-10 text-slate-300" />
@@ -470,19 +482,19 @@ export function Step1SetupView({
                 )}
               </div>
 
-              <div className="flex gap-2 overflow-x-auto border-t border-slate-100 bg-slate-50/70 px-4 py-2.5">
+              <div className="flex shrink-0 gap-2 overflow-x-auto border-t border-slate-100 bg-slate-50/70 px-4 py-2.5">
                 {pages.map((pg, idx) => (
                   <button
                     key={`${activeTab}-${idx}`}
                     type="button"
                     onClick={() => setSelectedIndex(idx)}
                     className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
-                      idx === selectedIndex
+                      idx === currentIndex
                         ? 'border-teal-500 bg-teal-50 font-medium text-teal-900'
                         : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    <span className="font-mono text-[11px] text-slate-400">P{idx + 1}</span>
+                    <span className="font-mono text-[11px] text-slate-400">{pageLabel(activeTab, pages.length, idx)}</span>
                     <span className="max-w-[120px] truncate">{pg.name}</span>
                   </button>
                 ))}

@@ -4,6 +4,8 @@ from contextlib import closing
 import copy
 import csv
 from datetime import date
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
 import uuid
@@ -19,6 +21,9 @@ from core.platform_utils import open_path
 from core.print_calibration import calibration_source, inset, output_calibration, saved_calibration
 from core.print_output import (
     build_print_signature,
+    driver_order,
+    remember_driver_order,
+    spool_plan,
     default_print_dir,
     print_artifact,
     print_position_confirmed,
@@ -32,6 +37,7 @@ from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
 from core.scorecard import render as render_scorecard
 from core.stat_sheet import ReportOptions, write_report
+from core.report_background import aligned_candidates, needs_background, report_templates
 from server.workflow_ops import _checkpoint
 
 
@@ -55,7 +61,18 @@ def _active_runs(session):
     return [by_sub[k] for k in sorted(by_sub)]
 
 
-def _enrich_row(run, row, question, original):
+def _run_version(session, run):
+    key = (getattr(session, 'project_generation', 0), run.get('revision'), id(run), run.get('time'))
+    return hashlib.sha256(repr(key).encode()).hexdigest()[:24]
+
+
+def _review_token(session, run, row):
+    """Identify the exact result shown, even if grading later replaces this run in-place."""
+    data = (_run_version(session, run), row)
+    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _enrich_row(session, run, row, question, original):
     init_mark(row, question)
     side = row.get('page', 1)
     aligned = bool(run.get('review_pages', {}).get(str(side)))
@@ -84,6 +101,7 @@ def _enrich_row(run, row, question, original):
         'crop_rect': crop_rect,
         'target_box': target_box,
         'score': score(row),
+        'review_token': _review_token(session, run, row),
     }
 
 
@@ -144,6 +162,7 @@ def get_review_state(session):
             total_score = sum(score(r) for r in results)
             run_summaries.append({
                 'run_index': run_idx,
+                'run_version': _run_version(session, run),
                 'submission': sub_idx,
                 'sheet_no': sheet_nos.get(sub_idx, sub_idx + 1),
                 'batch_id': bid,
@@ -158,9 +177,9 @@ def get_review_state(session):
                 'pending': pending,
                 'score': round(total_score, 2),
             })
-            for row in sorted(results, key=lambda r: (r.get('page', 1), r['id'])):
+            for row in sorted(results, key=lambda r: r.get('page', 1)):
                 if review_issue(row):
-                    enriched = _enrich_row(run, row, qs.get(row['id']), orig_map.get(row['id']))
+                    enriched = _enrich_row(session, run, row, qs.get(row['id']), orig_map.get(row['id']))
                     issues.append({
                         'run_index': run_idx,
                         'submission': sub_idx,
@@ -174,6 +193,7 @@ def get_review_state(session):
             'runs': run_summaries,
             'issues': issues,
             'total_issues': len(issues),
+            'working': bool(getattr(session, '_active_project_tasks', ())),
             'marks': session.mark_options,
             'journal': _journal_summary(session),
         }
@@ -192,7 +212,7 @@ def get_review_run(session, run_index: int):
         bid = sub.get('batch_id')
         sides = list(sub.get('mapping', [1]))
         offsets = {str(side): list(offset_for(session.project, bid, side)) for side in sides}
-        items = [_enrich_row(run, row, qs.get(row['id']), orig_map.get(row['id'])) for row in run.get('results', [])]
+        items = [_enrich_row(session, run, row, qs.get(row['id']), orig_map.get(row['id'])) for row in run.get('results', [])]
         return {
             'run_index': run_index,
             'submission': sub_idx,
@@ -204,6 +224,18 @@ def get_review_run(session, run_index: int):
             'revision_mismatch': run.get('revision') != session.project.get('revision'),
             'items': items,
         }
+
+
+def _invalidate_review_print(session, run, row):
+    from core.app_state import invalidate_print_jobs
+    sub_idx = run.get('submission')
+    subs = session.project.get('submissions', ())
+    sub_bid = subs[sub_idx].get('batch_id') if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs) else None
+    if sub_bid and row.get('page') is not None:
+        invalidate_print_jobs(
+            session.project, faces={int(row['page'])}, batch_ids={sub_bid},
+            revision=run.get('revision'), reason='教师复核已修改批注或判分，需重新打印',
+        )
 
 
 def update_review_item(session, run_index: int, question_id: str, payload: dict):
@@ -218,6 +250,9 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if row is None:
             raise FileNotFoundError(f'找不到题目复核记录：{question_id}')
 
+        if 'review_token' in payload and (payload['review_token'] != _review_token(session, run, row)
+                                          or run_index not in dict(_active_runs(session))):
+            raise ValueError('本题已重新批改或修改，已保留最新结果。请重新查看原卷后判分。')
         before = copy.deepcopy(row)
         q = next((item for item in session.project.get('questions', []) if item.get('id') == question_id), {})
         q_ver = int(q.get('region_version', 0))
@@ -351,22 +386,12 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         action = str(payload.get('action') or row.get('verdict') or 'edit')
         record_journal(session, run, [row], action=action, before=before)
         if any(row.get(k) != before.get(k) for k in ('verdict', 'is_blank', 'mark_box', 'manual_mark', 'transcription')):
-            from server.workflow_ops import invalidate_print_jobs
-            sub_idx = run.get('submission')
-            subs = session.project.get('submissions', ())
-            sub_bid = subs[sub_idx].get('batch_id') if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs) else None
-            if sub_bid and row.get('page') is not None:
-                invalidate_print_jobs(
-                    session.project,
-                    faces={int(row['page'])},
-                    batch_ids={sub_bid},
-                    revision=run.get('revision'),
-                    reason='教师复核已修改批注或判分，需重新打印',
-                )
+            _invalidate_review_print(session, run, row)
         _checkpoint(session)
+        detail = get_review_run(session, run_index)
         return {
-            'before': before,
-            'run': get_review_run(session, run_index),
+            'before': dict(before, _after_token=_review_token(session, run, row)),
+            'run': detail,
             'review': get_review_state(session),
             'state': session.state_summary(),
         }
@@ -381,9 +406,16 @@ def restore_review_item(session, run_index: int, question_id: str, snapshot: dic
         row = next((r for r in run.get('results', []) if r['id'] == question_id), None)
         if row is None:
             raise FileNotFoundError(f'找不到题目复核记录：{question_id}')
+        snapshot = dict(snapshot)
+        if (run.get('revision') != session.project.get('revision')
+                or run_index not in dict(_active_runs(session))
+                or snapshot.get('id') != question_id or snapshot.get('page') != row.get('page')
+                or snapshot.pop('_after_token', None) != _review_token(session, run, row)):
+            raise ValueError('这道题已发生变化，无法撤销到旧结果。')
         before = copy.deepcopy(row)
         row.clear()
         row.update(snapshot)
+        _invalidate_review_print(session, run, row)
         record_journal(session, run, [row], action='undo', before=before)
         _checkpoint(session)
         return {
@@ -443,14 +475,11 @@ def review_page_image(session, run_index: int, side: int):
 # ───────────────────────── Step 5: Print, Export, Calibration & Reports ─────────────────────────
 
 
-def _face_plan_for_batch(session, batch_id: str, side: int, *, reverse: bool = False):
-    plan = print_plan(session.project, batch_id, side, reverse=reverse, require_calibration=False)
+def _face_plan_for_batch(session, batch_id: str, side: int, *, reverse: bool = False, numbers: str = ''):
+    plan = print_plan(session.project, batch_id, side, reverse=reverse, require_calibration=False,
+                      sheet_numbers=numbers, skip_teacher=True)
     options = mark_options(session.mark_options)
-    printable = [dict(item, marks=options) for item in plan
-                 if not session.project['submissions'][item['submission']].get('teacher_scored')]
-    if not printable:
-        raise ValueError(f'当前批次没有可输出的{"正面" if side == 1 else "背面"}作业。')
-    return printable
+    return [dict(item, marks=options) for item in plan]
 
 
 def get_print_state(session, batch_id: str | None = None):
@@ -464,8 +493,20 @@ def get_print_state(session, batch_id: str | None = None):
 
         faces = []
         chosen_batch = next((b for b in batches if b['id'] == chosen_id), None)
+        sheets = [sub for sub in session.project['submissions'] if sub.get('batch_id') == chosen_id]
+        omitted, printable, swapped = [], [], []
+        for n, sub in enumerate(sheets, 1):
+            if sub.get('excluded') or sub.get('teacher_scored'):
+                omitted.append(n)
+                continue
+            printable.append(n)
+            if any(isinstance(pg, dict) and pg.get('duplex_swapped') for pg in sub.get('pages', [])):
+                swapped.append(n)
         if chosen_batch:
             side_list = [1, 2] if chosen_batch.get('duplex') else [1]
+            if chosen_batch.get('booklet'):
+                side_list = chosen_batch.get('booklet_mapping') or next(
+                    (s['mapping'] for s in sheets if s.get('mapping')), side_list)
             for side in side_list:
                 ready = False
                 reason = ''
@@ -479,7 +520,7 @@ def get_print_state(session, batch_id: str | None = None):
                 cal_src, cal_val = calibration_source(dev, side, paper)
                 faces.append({
                     'side': side,
-                    'label': '正面' if side == 1 else '背面',
+                    'label': f'第 {side} 页' if chosen_batch.get('booklet') else '正面' if side == 1 else '背面',
                     'ready': ready,
                     'reason': reason,
                     'count': count,
@@ -528,6 +569,11 @@ def get_print_state(session, batch_id: str | None = None):
             'inset_mm': inset(paper[1]),
             'printer_name': printer_name,
             'printer_ready': printer_ready,
+            'driver_reversed': driver_order(printer_name) if printer_name else False,
+            'printable': printable,
+            'omitted': omitted,
+            'swapped': swapped,
+            'needs_report_background': any(needs_background(t) for t in session.project.get('blank', [])),
             'position_confirmed': print_position_confirmed(printer_name, paper) if printer_name else False,
             'faces': faces,
             'stats': stats,
@@ -535,24 +581,87 @@ def get_print_state(session, batch_id: str | None = None):
         }
 
 
-def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = True, numbers: str = '', open_after: bool = False):
-    with session._lock:
-        project_copy = copy.deepcopy(session.project)
-        paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        marks = mark_options(session.mark_options)
+def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = True, numbers: str = '',
+                       open_after: bool = False, tasks=None):
+    from tempfile import TemporaryDirectory
+    from threading import Event
+    from core.digital import sheets
+    from core.project_store import project_id
+    from server.session import ProjectConflictError
+    from server.workflow_ops import _submit_project_task
+
     target = Path(path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    export_digital_pdf(project_copy, batch_id, paper, target, marks=marks, annotated=annotated, numbers=numbers)
-    if open_after:
-        try:
-            open_path(target)
-        except OSError:
-            pass
-    return {'path': str(target)}
+    if not path.strip() or target.is_dir():
+        raise ValueError('请选择导出 PDF 的文件名。')
+
+    def check_source():
+        if not session.same_project_target(*source) or session.project.get('revision') != revision:
+            raise ProjectConflictError('项目或试题已经变化，请重新导出。')
+
+    def render(report, cancel):
+        report('正在准备导出页面…', 0)
+        with session._lock:
+            check_source()
+            if cancel.is_set():
+                return None
+            project = session.project
+            paper = list(project.get('settings', {}).get('paper') or session.equipment['paper'])
+            marks = mark_options(session.mark_options)
+            selected = {item['index'] for item in sheets(project, batch_id, numbers)}
+            # 原纸编号依赖未筛选的顺序。只复制选中页和批注，不复制全校作业、缓存及调用记录。
+            subs = []
+            for index, sub in enumerate(project['submissions']):
+                item = {'batch_id': sub.get('batch_id'), 'excluded': sub.get('excluded', False)}
+                if index in selected:
+                    item['mapping'] = list(sub.get('mapping') or ())
+                    if not annotated:
+                        item['pages'] = copy.deepcopy(sub.get('pages', []))
+                subs.append(item)
+            runs = []
+            if annotated:
+                for index, run in latest_runs(project, batch_id).items():
+                    if index in selected:
+                        runs.append(copy.deepcopy({k: run[k] for k in
+                            ('submission', 'revision', 'coordinate_space', 'review_pages', 'results') if k in run}))
+            snapshot = dict(submissions=subs, runs=runs, revision=revision)
+
+        started = 0
+        def progress(message):
+            nonlocal started
+            if cancel.is_set():
+                raise InterruptedError('已取消导出')
+            report(message, started / len(selected))
+            started += 1
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 在目标所在文件系统中生成。取消、项目切换或写入失败均保留已有文件。
+        with TemporaryDirectory(dir=target.parent, prefix='.gradedesk-') as folder:
+            staged = Path(folder) / 'output.pdf'
+            export_digital_pdf(snapshot, batch_id, paper, staged, marks=marks, progress=progress,
+                               annotated=annotated, numbers=numbers)
+            with session._lock:
+                check_source()
+                if cancel.is_set():
+                    return None
+                staged.replace(target)
+        if open_after:
+            try:
+                open_path(target)
+            except OSError:
+                pass
+        return {'path': str(target)}
+
+    with session._lock:
+        source = session.project, session.project_generation, project_id(session.project)
+        revision = session.project.get('revision')
+        if tasks is not None:
+            return _submit_project_task(session, tasks, 'export_digital', render)
+    with session.project_operation():
+        return render(lambda *_: None, Event())
 
 
 def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str | None = None,
-                 mode: str = 'simplex', reverse: bool = False):
+                 mode: str = 'simplex', reverse: bool = False, numbers: str = '', compensate: bool | None = None):
     from server.session import ProjectConflictError
     if action not in ('preview', 'export', 'print'):
         raise ValueError('不支持的输出操作。')
@@ -560,10 +669,13 @@ def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str 
         raise ValueError('单面批注 PDF 只能以单面模式打印。如需双面套印，请使用「双面交错套印」生成正背交替 PDF。')
     with session.project_operation() as (target_project, target_gen, target_pid, _op_token):
         with session._lock:
-            plan = _face_plan_for_batch(session, batch_id, side, reverse=reverse)
+            plan = _face_plan_for_batch(session, batch_id, side, reverse=reverse, numbers=numbers)
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
             xy = offset_for(session.project, batch_id, side)
             dev = _device_settings(session)
+            printer = dev.get('printer_name', '')
+            invert = action == 'print' and (driver_order(printer) if compensate is None else compensate)
+            plan = spool_plan(plan, mode, invert)
             correction = saved_calibration(dev, side, paper)
             rev = session.project.get('revision', 0)
             start_sig = build_print_signature(plan, side, paper, xy, correction)
@@ -584,13 +696,15 @@ def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str 
 
         def _current_face_matches() -> bool:
             try:
-                now_plan = _face_plan_for_batch(session, batch_id, side, reverse=reverse)
+                now_plan = _face_plan_for_batch(session, batch_id, side, reverse=reverse, numbers=numbers)
+                now_plan = spool_plan(now_plan, mode, invert)
                 now_paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
                 now_xy = offset_for(session.project, batch_id, side)
                 now_dev = _device_settings(session)
                 now_cal = saved_calibration(now_dev, side, now_paper)
                 now_rev = session.project.get('revision', 0)
-                return now_rev == rev and build_print_signature(now_plan, side, now_paper, now_xy, now_cal) == start_sig
+                return (now_rev == rev and now_dev.get('printer_name', '') == printer
+                        and build_print_signature(now_plan, side, now_paper, now_xy, now_cal) == start_sig)
             except ValueError:
                 return False
 
@@ -600,13 +714,18 @@ def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str 
                     raise ProjectConflictError('项目已切换，已阻止发送旧 PDF。', code='project_switched')
                 if not _current_face_matches():
                     raise ProjectConflictError('导出期间判分、批注位置或打印参数已变化，已阻止发送旧 PDF，请重新打印。', code='print_content_stale')
-            print_pdf(dev.get('print_exe', ''), dev.get('printer_name', ''), path, paper, mode='simplex')
+            if printer and compensate is not None:
+                remember_driver_order(printer, compensate)
+            print_pdf(dev.get('print_exe', ''), printer, path, paper, mode='simplex')
 
         job_rec = {
             'id': uuid.uuid4().hex,
             'batch_id': batch_id,
             'side': side,
             'mode': 'simplex',
+            'numbers': numbers.strip(),
+            'compensated': invert,
+            'paper_ids': [item['paper_id'] for item in plan],
             'path': str(path),
             'order': manifest,
             'status': '已提交打印' if action == 'print' else '已导出未确认打印',
@@ -625,7 +744,7 @@ def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str 
 
 
 def run_duplex_pdf(session, *, batch_id: str, action: str, folder: str | None = None,
-                   mode: str = 'duplexlong', reverse: bool = False):
+                   mode: str = 'duplexlong', reverse: bool = False, numbers: str = ''):
     """Build interleaved Front1, Back1, Front2, Back2... PDF for true duplex printing."""
     from core.paper_setup import combine
     from server.session import ProjectConflictError
@@ -640,8 +759,8 @@ def run_duplex_pdf(session, *, batch_id: str, action: str, folder: str | None = 
                 raise ValueError('找不到对应的作业批次。')
             if not batch.get('duplex'):
                 raise ValueError('当前批次为单面作业，请使用「正面」单面套印。')
-            front_plan = _face_plan_for_batch(session, batch_id, 1, reverse=reverse)
-            back_plan = _face_plan_for_batch(session, batch_id, 2, reverse=False)
+            front_plan = _face_plan_for_batch(session, batch_id, 1, reverse=reverse, numbers=numbers)
+            back_plan = _face_plan_for_batch(session, batch_id, 2, numbers=numbers)
             front_ids = {p['submission'] for p in front_plan}
             back_ids = {p['submission'] for p in back_plan}
             if front_ids != back_ids:
@@ -670,8 +789,8 @@ def run_duplex_pdf(session, *, batch_id: str, action: str, folder: str | None = 
 
         def _current_duplex_matches() -> bool:
             try:
-                now_front = _face_plan_for_batch(session, batch_id, 1, reverse=reverse)
-                now_back = _face_plan_for_batch(session, batch_id, 2, reverse=False)
+                now_front = _face_plan_for_batch(session, batch_id, 1, reverse=reverse, numbers=numbers)
+                now_back = _face_plan_for_batch(session, batch_id, 2, numbers=numbers)
                 now_paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
                 now_xy_f = offset_for(session.project, batch_id, 1)
                 now_xy_b = offset_for(session.project, batch_id, 2)
@@ -679,7 +798,7 @@ def run_duplex_pdf(session, *, batch_id: str, action: str, folder: str | None = 
                 now_cal_f = saved_calibration(now_dev, 1, now_paper)
                 now_cal_b = saved_calibration(now_dev, 2, now_paper)
                 now_rev = session.project.get('revision', 0)
-                return now_rev == rev and (
+                return now_rev == rev and now_dev.get('printer_name') == dev.get('printer_name') and (
                     build_print_signature(now_front, 1, now_paper, now_xy_f, now_cal_f),
                     build_print_signature(now_back, 2, now_paper, now_xy_b, now_cal_b),
                 ) == start_sigs
@@ -699,6 +818,8 @@ def run_duplex_pdf(session, *, batch_id: str, action: str, folder: str | None = 
             'batch_id': batch_id,
             'side': 0,
             'mode': mode,
+            'numbers': numbers.strip(),
+            'paper_ids': [item['paper_id'] for item in front_plan],
             'path': str(path),
             'order': manifest,
             'status': '已提交打印' if action == 'print' else '已导出未确认打印',
@@ -727,10 +848,10 @@ def confirm_print_job(session, job_id: str):
             raise ValueError('该打印记录属于旧修订版本，请重新导出或打印后再确认完成。')
         job_bid = job.get('batch_id')
         job_side = job.get('side')
-        check_sides = (1, 2) if job_side == 0 else ((job_side,) if job_side in (1, 2) else ())
+        check_sides = (1, 2) if job_side == 0 else ((job_side,) if isinstance(job_side, int) and job_side > 0 else ())
         for check_side in check_sides:
             try:
-                _face_plan_for_batch(session, job_bid, check_side)
+                _face_plan_for_batch(session, job_bid, check_side, numbers=job.get('numbers', ''))
             except ValueError as exc:
                 job['stale'] = True
                 job['stale_reason'] = str(exc) or '当前批次仍存在待复核疑点或未完成批改'
@@ -772,21 +893,39 @@ def save_calibration(session, *, side: int, shifts: list[float]):
         return {'shifts': validated, 'print': get_print_state(session), 'state': session.state_summary()}
 
 
-def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None,
-                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False,attendance=False):
+def _report_scope(project, batch_id, batch_ids):
+    if batch_ids is None and not batch_id:
+        return None, ALL_BATCHES
+    requested = list(dict.fromkeys(batch_ids if batch_ids is not None else [batch_id]))
+    labels = {b['id']: b.get('name') or b['id'] for b in project.get('batches', [])}
+    if not requested or any(bid not in labels for bid in requested):
+        raise ValueError('请选择有效的讲评统计批次。')
+    return requested, '、'.join(labels[bid] for bid in requested)
+
+
+def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None, batch_ids=None,
+                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False, attendance=False, blank_path=None, preview_id=None):
     if action not in ('preview', 'export', 'print'):
         raise ValueError('不支持的讲评卷操作。')
     options = ReportOptions(answers=answers, rates=rates, summary=summary,choices=choices,attendance=attendance)
     with session._lock:
-        batches = session.project.get('batches', [])
-        chosen = next((b for b in batches if b['id'] == batch_id), None) if batch_id else None
-        stats = project_statistics(session.project, [chosen['id']] if chosen else None, chosen['name'] if chosen else ALL_BATCHES)
+        scope, name = _report_scope(session.project, batch_id, batch_ids)
+        stats = project_statistics(session.project, scope, name)
         if attendance:
             from core.project_stats import attendance_summary
-            stats['attendance']=attendance_summary(session.project,session.class_register.list(include_archived=True),[chosen['id']] if chosen else None)
+            stats['attendance']=attendance_summary(session.project,session.class_register.list(include_archived=True),scope)
         templates = copy.deepcopy(session.project.get('blank', []))
         if not templates:
             raise ValueError('当前项目还没有空白试题页。')
+        needs_check = any(needs_background(t) for t in templates)
+        version = (session.project_generation, session.project.get('revision'), blank_path)
+        checked = needs_check or bool(blank_path)
+        if checked and action != 'preview':
+            cached = getattr(session, '_report_preview', None)
+            if not cached or cached[:2] != (version, preview_id):
+                raise ValueError('请先预览讲评卷，确认底图没有残留学生姓名或笔迹。')
+            templates = cached[2]
+        samples = aligned_candidates(session.project) if needs_check and not blank_path and action == 'preview' else None
         paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
         dev = _device_settings(session)
 
@@ -800,8 +939,23 @@ def run_stat_report(session, *, batch_id: str | None, action: str, path: str | N
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f'GradeDesk_讲评卷_{uuid.uuid4().hex[:8]}.pdf'
 
-    detail = write_report(target, templates, stats, paper, options, None, {})
+    if blank_path and Path(blank_path).resolve() == target.resolve():
+        raise ValueError('请选择其他导出文件名，不能覆盖空白稿。')
+    if samples is not None:
+        templates = report_templates(templates, samples)
+    overrides = None
+    if blank_path:
+        from core.stat_sheet import blank_overrides
+        overrides = blank_overrides(templates, blank_path, stats['items']) if action == 'preview' else cached[3]
+    detail = write_report(target, templates, stats, paper, options, prepared=overrides)
+    detail['background'] = 'file' if blank_path else 'consensus' if needs_check else 'original'
     if action == 'preview':
+        if checked:
+            with session._lock:
+                if version[:2] != (session.project_generation, session.project.get('revision')):
+                    raise ValueError('作业已经更换，请重新预览。')
+                detail['preview_id'] = uuid.uuid4().hex
+                session._report_preview = (version, detail['preview_id'], templates, overrides)
         open_path(target)
     elif action == 'print':
         size = detail.get('paper') or paper
@@ -840,11 +994,10 @@ def run_scorecard(session, *, title='', batch_id: str, action: str, path: str | 
     return {'path': str(target)}
 
 
-def export_stats_csv(session, *, batch_id: str | None, path: str):
+def export_stats_csv(session, *, batch_id: str | None, path: str, batch_ids=None):
     with session._lock:
-        batches = session.project.get('batches', [])
-        chosen = next((b for b in batches if b['id'] == batch_id), None) if batch_id else None
-        stats = project_statistics(session.project, [chosen['id']] if chosen else None, chosen['name'] if chosen else ALL_BATCHES)
+        scope, name = _report_scope(session.project, batch_id, batch_ids)
+        stats = project_statistics(session.project, scope, name)
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open('w', encoding='utf-8-sig', newline='') as fp:

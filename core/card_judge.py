@@ -35,7 +35,11 @@ def ask(config,inputs,record):
     from core.engine import call_model,parse_json
     raw,rec=call_model(dict(config,**({'_system_prompt':'只审一题。只输出一个扁平JSON对象，禁止数组、items、题号或邻题。严格使用字段 verdict,confidence,answer,reason,blank。'} if config.get('model')=='qwen4-max' else {})),*inputs)
     record(dict(rec,stage='疑点终审',model_role='review'))
-    return parse_json(raw,rec)
+    reply=parse_json(raw,rec)
+    if isinstance(reply,dict):
+        # Only the transport record knows whether a different model answered.
+        reply['_fallback_model']=rec.get('fallback_model')
+    return reply
 
 
 def adjudicate(row,q,reply,paper):
@@ -49,7 +53,8 @@ def adjudicate(row,q,reply,paper):
     if (not isinstance(verdict,str) or verdict not in DECIDED or not isinstance(answer,str)
         or not answer.strip() or reply.get('blank') is not False or not isinstance(reason,str)
         or not reason.strip() or row.get('teacher_verdict') or row.get('manual_mark')
-        or row.get('reviewed') or row.get('tf_status') or row.get('other_choice_box')
+        or row.get('reviewed') or row.get('teacher_transcription') or row.get('model_request_failed')
+        or row.get('tf_status') or row.get('other_choice_box')
         or row.get('revision_state') in ('ambiguous','cancelled') or row.get('source_location_conflict')
         or row.get('final_source_conflict') or row.get('is_blank') or row.get('rejected_read')
         or row.get('crop_suspect') or row.get('revision_expert')=='ambiguous'
@@ -75,17 +80,42 @@ def adjudicate(row,q,reply,paper):
     return True
 
 
+def independent_card_review(run, qid, model):
+    from core.model_registry import canonical_model_key
+    dual=run.get('dual_review') or {}
+    item=(dual.get('items') or {}).get(qid) or {}
+    judge=canonical_model_key(model)
+    if not judge:
+        return False
+    if not dual:
+        # Older single-pass runs have no pair to arbitrate.
+        return judge!=canonical_model_key((run.get('grading_connection') or {}).get('model') or run.get('model'))
+    if item.get('state') not in ('agreed','resolved','conflict','uncertain'):
+        return False
+    seen={judge}
+    for role,default in [('first',(run.get('grading_connection') or {}).get('model') or run.get('model')),
+                         ('second',(dual.get('reviewer') or {}).get('model') or run.get('auto_review_model'))]:
+        read=item.get(role) or {}
+        other=canonical_model_key(read.get('fallback_model') or read.get('read_model') or default)
+        if not read or read.get('model_request_failed') or not other or other in seen:
+            return False
+        seen.add(other)
+    return True
+
+
 def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targets=None):
-    from core.dual_review import shared_reviewer
+    from core.dual_review import shared_reviewer,compact,model_info,locked_choice_conflicts
     from core.spending import SpendingStop,request_stopped
     from core.layout import review_issue
     byid={q['id']:q for q in questions}
+    locked=locked_choice_conflicts(run,questions)
     client=shared_reviewer(config,config['_tie_breaker'])
     client['max_output_tokens']=640
     summary=dict(attempted=0,resolved=0) if reset else run.setdefault('auto_review_summary',dict(attempted=0,resolved=0))
     run['auto_review_summary']=summary
     for row in run['results']:
-        if 'omr_levels' in row:continue
+        if ('omr_levels' in row or row['id'] in locked or row.get('region_stale')
+            or row.get('teacher_transcription') or row.get('model_request_failed')):continue
         if targets is not None and row['id'] not in targets:continue
         q=byid.get(row['id'])
         if (not q or not review_issue(row) or row.get('teacher_verdict') or row.get('reviewed')
@@ -93,6 +123,8 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
             or row.get('tf_status') or row.get('other_choice_box') or row.get('revision_state') in ('ambiguous','cancelled')
             or row.get('revision_expert')=='ambiguous' or row.get('is_blank') or row.get('crop_suspect')
             or row.get('source_location_conflict') or row.get('final_source_conflict') or row.get('rejected_read')):continue
+        if not independent_card_review(run,row['id'],client['model']):
+            continue
         if request_stopped(config):break
         try:
             inputs=card(run,row,q)
@@ -101,11 +133,25 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
             summary['attempted']+=1
             reply=ask(client,inputs,record)
             if not isinstance(reply,dict):continue
-            accepted=adjudicate(row,q,reply,paper)
-            row['card_judge']=dict(model=client['model'],accepted=accepted,
+            actual=reply.get('_fallback_model') or client['model']
+            # Reopened conflicts carry a hold until an independent decision succeeds.
+            candidate=dict(row)
+            if (run.get('dual_review') or {}).get('items',{}).get(row['id']):
+                candidate.pop('incomplete_review_hold',None)
+            accepted=independent_card_review(run,row['id'],actual) and adjudicate(candidate,q,reply,paper)
+            row['card_judge']=dict(model=actual,accepted=accepted,
                 **{k:str(reply.get(k,''))[:220] for k in ('verdict','answer','confidence','reason')})
             if accepted:
-                row.update(reviewed=True,auto_review='resolved')
+                # Persist the actual third read for the same reload checks as precision_verify.
+                audit=run.setdefault('precision_review',{})
+                audit.setdefault('model',model_info(client))
+                # Never attribute the first model's literal characters to the arbiter.
+                third=compact({k:candidate[k] for k in ('id','page','transcription','verdict','reason',
+                               'score_ratio','mark_box','is_blank','uncertain') if k in candidate},default_model=actual)
+                audit.setdefault('items',{})[row['id']]={'state':'resolved','third':third}
+                candidate.update(card_judge=row['card_judge'],reviewed=True,auto_review='resolved')
+                row.clear()
+                row.update(candidate)
                 summary['resolved']+=1
         except SpendingStop as exc:
             summary['error']=str(exc)

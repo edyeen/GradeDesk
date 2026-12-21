@@ -82,7 +82,7 @@ def offset_for(project, batch_id, page):
     local=settings.get('batch_offsets',{}).get(batch_id,{}).get(str(page),[0,0])
     return [float(global_xy[i])+float(local[i]) for i in (0,1)]
 
-def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
+def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sheet_numbers='',skip_teacher=False):
     from core.print_reframe import print_frames,validate_frame,projection_for,page_key
     frames=print_frames(project,batch_id,side)
     blank=project.get('blank',[])
@@ -90,8 +90,14 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
     batch=[i for i,s in enumerate(project['submissions']) if s.get('batch_id')==batch_id]
     numbers={i:n for n,i in enumerate(batch,1)}
     indices=[i for i in batch if not project['submissions'][i].get('excluded')]
+    if skip_teacher:
+        indices=[i for i in indices if not project['submissions'][i].get('teacher_scored')]
     runs=latest_runs(project,batch_id)
     if not indices:raise ValueError('该批次没有提交')
+    if sheet_numbers.strip():
+        from core.paper_setup import select_sheets
+        selected=select_sheets([dict(sheet_no=numbers[i],index=i) for i in indices],sheet_numbers)
+        indices=[p['index'] for p in selected]
     plans=[]
     for i in indices:
         s=project['submissions'][i];run=runs.get(i)

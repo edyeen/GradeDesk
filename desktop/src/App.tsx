@@ -49,6 +49,8 @@ export default function App() {
   const [draft, setDraft] = useState<DraftInfo | null>(null);
 
   const [view, setView] = useState<ActiveView>('home');
+  const [grading, setGrading] = useState(false);
+  const [openSequence, setOpenSequence] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -110,6 +112,18 @@ export default function App() {
     };
   }, [refreshAll]);
 
+  useEffect(() => {
+    if (!backend || view !== 'home') return;
+    let active = true;
+    const reloadRecent = () => {
+      void api.recentProjects().then(({ items }) => {
+        if (active) setRecent(items);
+      }).catch(() => undefined);
+    };
+    window.addEventListener('focus', reloadRecent);
+    return () => { active = false; window.removeEventListener('focus', reloadRecent); };
+  }, [backend, view]);
+
   async function withBusy(fn: () => Promise<void>) {
     setBusy(true);
     try {
@@ -154,6 +168,7 @@ export default function App() {
     setBusy(true);
     try {
       const next = await api.openProject(path, discardUnsaved);
+      setOpenSequence((seq) => seq + 1);
       setConflict(null);
       setState(next);
       const [rec, nextDraft] = await Promise.all([api.recentProjects(), api.draftInfo().catch(() => null)]);
@@ -334,7 +349,9 @@ export default function App() {
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
-                  {stepStatus === '已完成' ? (
+                  {idx === 2 && grading ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-teal-400" />
+                  ) : stepStatus === '已完成' ? (
                     <Check className="h-3.5 w-3.5 shrink-0 text-teal-400" />
                   ) : stepStatus === '进行中' ? (
                     <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#D99B4E]" />
@@ -495,6 +512,20 @@ export default function App() {
 
         {/* Scrollable Workspace */}
         <main className="min-h-0 flex-1 overflow-y-auto">
+          {/* 首批会升级题框版本，切步或升级都不能中断批改订阅。重开同一文件才重置草稿。 */}
+          <Step3GradingView
+            key={`grade:${state.project.id}:${openSequence}`}
+            visible={view === 2}
+            onGrading={setGrading}
+            backend={backend}
+            info={info}
+            state={state}
+            classes={classes}
+            onStateChange={setState}
+            onNotify={notify}
+            onOpenModels={() => setModelsOpen(true)}
+            onGoStep={(idx) => setView(idx)}
+          />
           {view === 'home' ? (
             <HomeView
               state={state}
@@ -529,19 +560,10 @@ export default function App() {
               onNotify={notify}
               onGoStep={(idx) => setView(idx)}
             />
-          ) : view === 2 ? (
-            <Step3GradingView
-              backend={backend}
-              info={info}
-              state={state}
-              classes={classes}
-              onStateChange={setState}
-              onNotify={notify}
-              onOpenModels={() => setModelsOpen(true)}
-              onGoStep={(idx) => setView(idx)}
-            />
-          ) : view === 3 ? (
+          ) : view === 2 ? null : view === 3 ? (
             <Step4ReviewView
+              key={`review:${state.project.id}:${state.project.revision}`}
+              grading={grading}
               backend={backend}
               state={state}
               onStateChange={setState}

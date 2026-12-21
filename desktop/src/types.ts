@@ -314,11 +314,13 @@ export interface SetupState { card_mode?:boolean;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
   teacher_answers: boolean;
+  student_answer_source?: boolean;
   instructions: string;
   notes: string;
   paper: [number, number];
   has_questions: boolean;
   has_submissions: boolean;
+  has_batches?: boolean;
 }
 
 // ── Step 2 ──
@@ -327,6 +329,7 @@ export type NormBox = [number, number, number, number];
 
 export interface QuestionItem {
   id: string;
+  omr_boxes?: NormBox[];
   group?: string;
   page: number;
   label: string;
@@ -417,6 +420,7 @@ export interface BatchesState {
 // ── Step 4: Review & Fast Queue ──
 
 export interface ReviewRunSummary {
+  run_version: string;
   run_index: number;
   submission: number;
   sheet_no: number;
@@ -434,6 +438,7 @@ export interface ReviewRunSummary {
 }
 
 export interface ReviewItem {
+  review_token: string;
   id: string;
   page: number;
   label: string;
@@ -478,6 +483,7 @@ export interface JournalCategoryStat {
 }
 
 export interface ReviewState {
+  working: boolean;
   runs: ReviewRunSummary[];
   issues: ReviewIssueItem[];
   total_issues: number;
@@ -535,6 +541,8 @@ export interface ProjectStatsSummary {
 }
 
 export interface PrintJobRecord {
+  numbers?: string;
+  compensated?: boolean;
   id: string;
   batch_id: string;
   side: number;
@@ -548,6 +556,11 @@ export interface PrintJobRecord {
 }
 
 export interface PrintState {
+  needs_report_background?: boolean;
+  printable: number[];
+  omitted: number[];
+  swapped: number[];
+  driver_reversed: boolean;
   batch_id: string;
   batches: { id: string; name: string; duplex: boolean; classroom: { id: string; name: string } | null }[];
   paper: [number, number];

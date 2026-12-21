@@ -67,8 +67,10 @@ def prepare_print_pdf(doc,paper):
 
 
 def verified_scan_trim(template,reg,paper):
-    """Accept minor edge trimming only on registered, same-scale teacher scans."""
-    if (not template.get('report_teacher_sheet') or template.get('native_fields')
+    """Accept minor edge trimming only on registered, same-scale scans."""
+    student=(template.get('answer_mode')=='student' and reg.get('mode') in ('clean_affine','clean_homography')
+             and bool(reg.get('matrix') or reg.get('homography')))
+    if (not (student or template.get('report_teacher_sheet')) or template.get('native_fields')
             or not reg.get('alignment_checked') or not reg.get('accepted')
             or reg.get('mode')=='ai_local' or reg.get('print_frame')):
         return False
@@ -78,6 +80,21 @@ def verified_scan_trim(template,reg,paper):
     if not all(isinstance(v,(list,tuple)) and len(v)==2 and all(
             isinstance(x,(float,int)) and math.isfinite(x) and x>0 for x in v)
             for v in (paper,size,source,target)):return False
+    if student:
+        from core.scan_size import measurement
+        scan=measurement(source,paper)
+        if scan['scan_policy']!='normal' or any(abs(x-y)>.15 for x,y in zip(size,scan['scan_mm'])):
+            return False
+        if any(abs(px*25.4/scan['scan_dpi']-mm)>min(4,mm*.015) for px,mm in zip(target,paper)):
+            return False
+        # 同尺寸的扫描图片也可能经过缩印，核对印刷内容的位置后再共用模板。
+        inset=[.1,.1,.9,.9]
+        try:
+            mapped=physical_box(inset,reg)
+        except (IndexError,KeyError,TypeError,ValueError,OverflowError):
+            return False
+        return bool(mapped and all(abs(x-y)*mm<=min(4,mm*.015)
+                                   for x,y,mm in zip(mapped,inset,(*paper,*paper))))
     # One dimension must still match. Do not silently scale a different paper format.
     def close(actual):
         delta=[abs(a-b) for a,b in zip(actual,paper)]

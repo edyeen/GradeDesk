@@ -118,7 +118,9 @@ def batch_frame(project,bid,side,paper):
                 or not reg.get('alignment_checked') or not reg.get('accepted')
                 or reg.get('mode')=='ai_local' or reg.get('print_frame')):
             continue
-        if not ((reg.get('homography') or reg.get('matrix')) and reg.get('template_size') and reg.get('scan_size')):
+        if not ((reg.get('homography') or reg.get('matrix')) and
+                (reg.get('source_size') or reg.get('template_size')) and
+                (reg.get('target_size') or reg.get('scan_size'))):
             continue
         m=_matrix(reg)
         if not np.isfinite(m).all() or m[0,0]<=0 or m[1,1]<=0:

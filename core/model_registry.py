@@ -1027,6 +1027,12 @@ def build_hub_answer_config(hub: dict, base: dict) -> dict:
 
     resolved = resolve_hub_stages(hub, base)
     analyze = copy.deepcopy(resolved['analyze'])
+    from core.vision_layout import uses_dashscope_official
+    if uses_dashscope_official(analyze.get('url')) and analyze.get('protocol') == 'openai':
+        # Full-page answers may take longer than a grading call. Keep user limits.
+        analyze.update(stream=True, timeout_seconds=int(base.get('timeout_seconds') or 600))
+        if hub.get('preset') != 'custom_stages':
+            analyze['thinking_mode'] = 'off'
     if not endpoint_supports_vision(analyze):
         raise ValueError(f'试卷拆题槽位所选模型（{analyze["model"]}）不支持图片识别，请选择视觉模型。')
     validate_connection(analyze, '试卷拆题与参考答案模型')

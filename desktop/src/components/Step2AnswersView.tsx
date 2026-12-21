@@ -40,6 +40,8 @@ export function Step2AnswersView({
   const [filter, setFilter] = useState<'all' | 'pending' | 'context'>('all');
   const [search, setSearch] = useState('');
   const [tool, setTool] = useState<ToolMode>('select');
+  const [syncOnly, setSyncOnly] = useState(false);
+  useEffect(() => setSyncOnly(false), [state.project.id, state.project.revision]);
   const [zoom, setZoom] = useState(1);
   const [imgVersion, setImgVersion] = useState(() => Date.now());
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
@@ -133,7 +135,7 @@ export function Step2AnswersView({
 
   async function handleAddQuestion() {
     if (!data || data.blank_count === 0) {
-      setError('请先在第 1 步导入空白试卷。');
+      setError('请先在第 1 步导入试题。');
       return;
     }
     setSaving(true);
@@ -252,10 +254,11 @@ export function Step2AnswersView({
     const field = tool === 'draw_number' ? 'number_bbox' : 'write_box';
     setError(null);
     try {
-      const res = await api.updateQuestion(selected.id, { page, [field]: box });
+      const sync = field === 'write_box' && syncOnly && state.project.counts.runs > 0;
+      const res = await api.updateQuestion(selected.id, { page, [field]: box, sync_marks_only: sync });
       setData(res.questions);
       onStateChange(res.state);
-      onNotify(`已更新「${selected.label || selected.id}」的${field === 'write_box' ? '书写框' : '题号框'}`);
+      onNotify(sync ? `已同步「${selected.label || selected.id}」的批注位置，原判分保留，请重新导出 PDF` : `已更新「${selected.label || selected.id}」的${field === 'write_box' ? '书写框' : '题号框'}`);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -342,7 +345,7 @@ export function Step2AnswersView({
       {/* 3-Column Workbench */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left: Question List */}
-        <div className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-white">
+        <div className="flex w-40 shrink-0 flex-col border-r border-slate-200 bg-white xl:w-64">
           <div className="space-y-2 border-b border-slate-100 p-3">
             <input
               type="text"
@@ -418,8 +421,8 @@ export function Step2AnswersView({
         {/* Center: Interactive Canvas */}
         <div className="flex min-w-0 flex-1 flex-col bg-[#DCE3E8]/70">
           {/* Canvas Sub-toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs">
-            <div className="flex items-center gap-1.5">
+          <div className="flex max-h-[40%] shrink-0 flex-wrap items-center justify-between gap-2 overflow-y-auto border-b border-slate-200 bg-slate-50 px-2 py-2 text-xs xl:px-4">
+            <div className="flex max-w-full items-center gap-1.5 overflow-x-auto whitespace-nowrap">
               {Array.from({ length: Math.max(1, data?.blank_count ?? 0) }).map((_, i) => (
                 <button
                   key={i}
@@ -434,7 +437,7 @@ export function Step2AnswersView({
               ))}
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {[
                 ['select', '点选题目', MousePointer2],
                 ['draw_write', '重画书写框（绿）', SquareDashedMousePointer],
@@ -459,6 +462,15 @@ export function Step2AnswersView({
               })}
             </div>
 
+            {!!selected?.omr_boxes?.length && (
+              <span className="text-xs text-teal-800">重画绿框时请框住整组选项，蓝色小框将同步调整。</span>
+            )}
+            {state.project.counts.runs > 0 && (
+              <label className="flex cursor-pointer items-center gap-1 text-xs text-teal-800" title="已逐卷手动调整的批注保持原位。改动答案或需要重新识别时请取消勾选。">
+                <input type="checkbox" checked={syncOnly} onChange={(e) => setSyncOnly(e.target.checked)} />
+                重画书写框时只同步各批批注，保留判分
+              </label>
+            )}
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -501,7 +513,7 @@ export function Step2AnswersView({
           >
             {!data || data.blank_count === 0 ? (
               <div className="flex h-full items-center justify-center text-sm text-slate-500">
-                请先在第 1 步导入空白试卷或教师手写答案卷
+                请先在第 1 步导入试题并识别答案
               </div>
             ) : (
               <div className="mx-auto flex justify-center">
@@ -550,6 +562,12 @@ export function Step2AnswersView({
                               onClick={() => setSelectedId(q.id)}
                             />
                           )}
+                          {Array.isArray(q.omr_boxes) && q.omr_boxes.map((cell, i) => Array.isArray(cell) && cell.length === 4 && (
+                            <rect key={i} x={cell[0] * 1000} y={cell[1] * 1000}
+                              width={(cell[2] - cell[0]) * 1000} height={(cell[3] - cell[1]) * 1000}
+                              fill="none" stroke={isSel ? '#2563EB' : '#2563EB99'}
+                              strokeWidth={isSel ? 1.8 : 1} vectorEffect="non-scaling-stroke" pointerEvents="none" />
+                          ))}
                           {q.number_bbox && (
                             <rect
                               x={q.number_bbox[0] * 1000}
@@ -614,13 +632,13 @@ export function Step2AnswersView({
         </div>
 
         {/* Right: Question Editor */}
-        <div className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white">
+        <div className="flex w-60 shrink-0 flex-col border-l border-slate-200 bg-white xl:w-80">
           {!draft ? (
             <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-slate-400">
               在左侧或画布中选中一道题以编辑参考答案与评分规则
             </div>
           ) : (
-            <div className="flex flex-1 flex-col overflow-y-auto p-4 space-y-3.5">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-3 space-y-3.5 xl:px-4">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-xs text-slate-400">ID: {draft.id}</span>
                 <button
@@ -727,7 +745,7 @@ export function Step2AnswersView({
                 仍缺少必要资料（勾选时不可确认）
               </label>
 
-              <div className="mt-auto flex flex-col gap-2 pt-2">
+              <div className="sticky bottom-0 mt-auto flex shrink-0 flex-col gap-2 border-t border-slate-100 bg-white py-2">
                 <button
                   type="button"
                   disabled={saving}

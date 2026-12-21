@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -28,6 +30,8 @@ import type {
 import { Modal } from './Modal';
 
 interface Step3GradingViewProps {
+  visible: boolean;
+  onGrading: (running: boolean) => void;
   backend: BackendConfig;
   info: SystemInfo;
   state: WorkspaceState;
@@ -39,6 +43,8 @@ interface Step3GradingViewProps {
 }
 
 export function Step3GradingView({
+  visible,
+  onGrading,
   backend,
   info,
   state,
@@ -56,40 +62,80 @@ export function Step3GradingView({
   // Pairing drafts for active batch
   const [assignments, setAssignments] = useState<Record<string, string>>({});
   const [absentIds, setAbsentIds] = useState<string[]>([]);
+  const [headerIndex, setHeaderIndex] = useState<number | null>(null);
+  const [headerPage, setHeaderPage] = useState(0);
+  const [zoom, setZoom] = useState(100);
+  const [chosenStudent, setChosenStudent] = useState('');
+  const [headerError, setHeaderError] = useState('');
+  const [headerLoaded, setHeaderLoaded] = useState(false);
   const [pairingDirty, setPairingDirty] = useState(false);
 
   // Modals & Preview
   const [wizardOpen, setWizardOpen] = useState(false);
   const [pendingName, setPendingName] = useState('');
   const [pendingClassId, setPendingClassId] = useState('');
-  const [previewSub, setPreviewSub] = useState<{ index: number; name: string; pages: number } | null>(null);
+  const [bookletPages, setBookletPages] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [expandedRow, setExpandedRow] = useState<number | null>(null);
+  const booklet = (data?.blank_count ?? 0) > 2;
+  const incomplete = data?.pending.duplex && data.pending.rows.some((r) => Boolean(r.front) !== Boolean(r.back));
+  const [previewSub, setPreviewSub] = useState<{ index: number; name: string; mapping: number[] } | null>(null);
   const [previewPage, setPreviewPage] = useState(0);
   const [imgVersion, setImgVersion] = useState(() => Date.now());
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
 
   const [busy, setBusy] = useState(false);
+  const [launching, setLaunching] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mounted = useRef(false);
+  const loadVersion = useRef(0);
+  const grading = task?.kind === 'grade';
+  const locked = busy || launching || Boolean(task);
+  const pairingLocked = busy || launching || task?.kind === 'auto_pair';
 
-  const load = useCallback(async (preferBatchId?: string) => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      onGrading(false);
+    };
+  }, [onGrading]);
+
+  const load = useCallback(async () => {
+    const version = ++loadVersion.current;
     try {
       const res = await api.getBatches();
+      if (!mounted.current || version !== loadVersion.current) return;
       setData(res);
-      setPendingName(res.pending.name);
-      setPendingClassId(res.pending.class_id);
       setSelectedBatchId((prev) => {
-        const wanted = preferBatchId ?? prev;
-        if (wanted && res.batches.some((b) => b.id === wanted)) return wanted;
+        if (prev && res.batches.some((b) => b.id === prev)) return prev;
         return res.batches[res.batches.length - 1]?.id ?? '';
       });
     } catch (e) {
-      setError((e as Error).message);
+      if (version === loadVersion.current) setError((e as Error).message);
     }
   }, []);
 
   useEffect(() => {
+    if (!visible || busy || wizardOpen) return;
     void load();
-  }, [load, state.project.id, state.project.revision]);
+    const timer = grading ? window.setInterval(() => void load(), 3000) : undefined;
+    return () => {
+      window.clearInterval(timer);
+      loadVersion.current++;
+    };
+  }, [load, visible, grading, busy, wizardOpen, state.project.revision]);
+
+  function openWizard() {
+    if (locked || pairingDirty || !data) return;
+    setError(null);
+    setExpandedRow(null);
+    setBookletPages(booklet ? '1-' + data.blank_count : '');
+    setPendingName(data.pending.name);
+    setPendingClassId(data.pending.class_id);
+    setWizardOpen(true);
+  }
 
   const activeBatch = useMemo(
     () => data?.batches.find((b) => b.id === selectedBatchId) ?? null,
@@ -102,6 +148,8 @@ export function Step3GradingView({
   );
 
   useEffect(() => {
+    // 进度刷新或批改完成时不能覆盖老师还没保存的配对。
+    if (pairingDirty && activeBatch) return;
     if (!activeBatch) {
       setAssignments({});
       setAbsentIds([]);
@@ -121,10 +169,32 @@ export function Step3GradingView({
         ? prev
         : (activeBatch.submissions.find((s) => !s.excluded)?.index ?? null),
     );
-  }, [activeBatch]);
+  }, [activeBatch, pairingDirty]);
+
+  async function updateDraft(reverse?: boolean, close = false) {
+    if (busy) return;
+    if (close && (!data?.pending.active || booklet ||
+      (pendingName === data.pending.name && pendingClassId === data.pending.class_id))) {
+      setWizardOpen(false);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.updatePendingOptions({ reverse, name: pendingName, class_id: pendingClassId });
+      setData(res.batches);
+      onStateChange(res.state);
+      setImgVersion((v) => v + 1);
+      if (close) setWizardOpen(false);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false) {
-    const title =
+    const title = booklet ? '选择按学生连续排列的多页作业' :
       side === 'duplex'
         ? '选择双面交替 PDF（正1、背1、正2、背2…）'
         : isPhotos
@@ -133,19 +203,44 @@ export function Step3GradingView({
             ? '选择学生卷正面 PDF 或图片'
             : '选择学生卷背面 PDF 或图片';
     const exts = side === 'duplex' ? ['pdf'] : isPhotos ? ['jpg', 'jpeg', 'png'] : ['pdf', 'png', 'jpg', 'jpeg'];
-    const booklet=(data?.blank_count??0)>2;
-    if(booklet&&!window.confirm('将按每份 '+data?.blank_count+' 页连续分组并直接建立批次。请确保每份页数和顺序一致。'))return;
-    const paths = scan?[]:await pickOpenFiles(title, exts);
-    if (!scan && paths.length === 0) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await api.importPendingPages({ scan, side, paths, is_photos: isPhotos });
+      const paths = scan ? [] : await pickOpenFiles(title, exts);
+      if (!scan && paths.length === 0) return;
+      if (booklet && !window.confirm('每份按模板页码 ' + (bookletPages.trim() || '1-' + data?.blank_count) +
+        ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
+      setScanning(scan);
+      const res = await api.importPendingPages({
+        scan, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
+        booklet_pages: booklet ? bookletPages : undefined,
+      });
       setData(res.batches);
       onStateChange(res.state);
       setImgVersion((v) => v + 1);
-      if(booklet){setWizardOpen(false);onNotify("已按模板页数建立多页批次");return}
+      if (booklet) {
+        if (res.batch_id) setSelectedBatchId(res.batch_id);
+        setWizardOpen(false);
+        onNotify('已导入 ' + res.count + ' 份多页作业，请预览核对页序。');
+        return;
+      }
       onNotify(`已导入待配对页（正面 ${res.batches.pending.front_count} 张${res.batches.pending.duplex ? ` · 背面 ${res.batches.pending.back_count} 张` : ''}）`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setScanning(false);
+      setBusy(false);
+    }
+  }
+
+  async function handlePendingEdit(side: 'fronts' | 'backs', row: number, action: 'rotate' | 'remove' | 'move', target_row?: number) {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.editPendingItem({ side, row, action, target_row });
+      setData(res.batches);
+      onStateChange(res.state);
+      setImgVersion((v) => v + 1);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -153,19 +248,44 @@ export function Step3GradingView({
     }
   }
 
-  async function handlePendingEdit(side: 'fronts' | 'backs', row: number, action: 'rotate' | 'remove') {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.editPendingItem({ side, row, action });
-      setData(res.batches);
-      onStateChange(res.state);
-      setImgVersion((v) => v + 1);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
+  function pendingCell(side: 'fronts' | 'backs', row: number, page: { name: string } | null) {
+    const front = side === 'fronts';
+    const label = '第 ' + (row + 1) + ' 份' + (front ? '正面' : '背面');
+    const expanded = expandedRow === row;
+    if (!page) return <td className="px-3 py-2 text-amber-600">待导入</td>;
+    return (
+      <td className="px-3 py-2 align-top">
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <button type="button" title={expanded ? '收起' : '放大查看'} aria-expanded={expanded}
+            className={expanded ? 'w-full cursor-zoom-out' : 'flex min-w-0 flex-1 cursor-zoom-in items-center gap-2'}
+            onClick={() => setExpandedRow(expanded ? null : row)}>
+            <img src={mediaUrl(backend, front ? 'pending_front' : 'pending_back', row, mediaVer)}
+              alt={label} loading="lazy" className={'rounded border border-slate-200 object-contain ' + (expanded ? 'w-full' : 'h-12 w-9')}/>
+            <span className="block truncate text-slate-700">{page.name}</span>
+          </button>
+          <div className="flex shrink-0 gap-1 text-slate-600">
+            {[-1, 1].map((delta) => {
+              const action = delta < 0 ? '上移' : '下移';
+              const Icon = delta < 0 ? ArrowUp : ArrowDown;
+              return <button key={delta} type="button" title={action} aria-label={label + action}
+                disabled={busy || row + delta < 0 || row + delta >= (data?.pending.rows.length ?? 0)}
+                onClick={() => void handlePendingEdit(side, row, 'move', row + delta)}
+                className="rounded p-1 hover:bg-slate-100 disabled:opacity-25">
+                <Icon className="h-4 w-4"/>
+              </button>;
+            })}
+            <button type="button" title="旋转 180°" aria-label={label + '旋转 180°'} disabled={busy}
+              onClick={() => void handlePendingEdit(side, row, 'rotate')} className="rounded p-1 hover:bg-slate-100">
+              <RotateCw className="h-4 w-4"/>
+            </button>
+            <button type="button" title="移除" aria-label={label + '移除'} disabled={busy}
+              onClick={() => void handlePendingEdit(side, row, 'remove')} className="rounded p-1 hover:bg-red-50 hover:text-red-600">
+              <Trash2 className="h-4 w-4"/>
+            </button>
+          </div>
+        </div>
+      </td>
+    );
   }
 
   async function handleCommitPending() {
@@ -186,7 +306,7 @@ export function Step3GradingView({
   }
 
   async function handleSwitchBatchClass(classId: string) {
-    if (!activeBatch) return;
+    if (!activeBatch || locked || pairingDirty) return;
     setBusy(true);
     setError(null);
     try {
@@ -201,17 +321,20 @@ export function Step3GradingView({
     }
   }
 
-  async function handleSavePairing() {
-    if (!activeBatch) return;
+  async function handleSavePairing(next = assignments, absent = absentIds) {
+    if (!activeBatch || pairingLocked) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await api.saveBatchPairing(activeBatch.id, assignments, absentIds);
+      const res = await api.saveBatchPairing(activeBatch.id, next, absent);
+      if (!mounted.current) return;
       setData(res.batches);
       onStateChange(res.state);
       setPairingDirty(false);
       onNotify('已保存学生名单配对');
+      return true;
     } catch (e) {
+      setHeaderError((e as Error).message);
       setError((e as Error).message);
     } finally {
       setBusy(false);
@@ -219,19 +342,24 @@ export function Step3GradingView({
   }
 
   async function handleAutoPair(online: boolean) {
-    if (!activeBatch) return;
+    if (!activeBatch || locked || pairingDirty) return;
     if (online && !state.model_configured) {
       onOpenModels();
       return;
     }
+    setLaunching(true);
     setError(null);
     try {
       const started = await api.startAutoPair(activeBatch.id, { online });
       setTask(started);
+      setLaunching(false);
       const done = await subscribeTask<{ matched?: number; total?: number }>(started.id, (s) => setTask(s));
+      if (!mounted.current) return;
       if (done.status === 'done') {
-        await load(activeBatch.id);
-        onStateChange(await api.projectState());
+        await load();
+        const nextState = await api.projectState();
+        if (!mounted.current) return;
+        onStateChange(nextState);
         onNotify(`卷头识别完成：已自动配对 ${done.result?.matched ?? 0} / ${done.result?.total ?? 0} 份`);
       } else if (done.status === 'error') {
         setError(done.error || '卷头识别失败');
@@ -239,11 +367,13 @@ export function Step3GradingView({
     } catch (e) {
       setError((e as Error).message);
     } finally {
+      setLaunching(false);
       setTask(null);
     }
   }
 
   async function handleGrade(singleOnly: boolean) {
+    if (locked) return;
     if(!data?.layout_approved){onNotify('批改前，请先核对并确认所有题框');onGoStep(1);return}
     if (!activeBatch) return;
     if (!state.model_configured) {
@@ -254,16 +384,22 @@ export function Step3GradingView({
       setError('请先在列表中点击选择一份学生作业。');
       return;
     }
+    setLaunching(true);
     setError(null);
     try {
       const started = await api.startGradeBatch(activeBatch.id, {
         mode: gradeMode,
         submission_index: singleOnly ? selectedSubIdx : null,
       });
+      if (!mounted.current) return;
       setTask(started);
+      onGrading(true);
+      setLaunching(false);
       const done = await subscribeTask<GradeResult>(started.id, (s) => setTask(s));
-      await load(activeBatch.id);
-      onStateChange(await api.projectState());
+      if (!mounted.current) return;
+      const nextState = await api.projectState();
+      if (!mounted.current) return;
+      onStateChange(nextState);
       if (done.status === 'done') {
         onNotify(gradeNotification(done.result));
         const errNotes = [
@@ -281,12 +417,14 @@ export function Step3GradingView({
     } catch (e) {
       setError((e as Error).message);
     } finally {
+      if (mounted.current) onGrading(false);
+      setLaunching(false);
       setTask(null);
     }
   }
 
   async function handleExclude(subIndex: number, excluded: boolean) {
-    if (!activeBatch) return;
+    if (!activeBatch || locked || pairingDirty) return;
     setBusy(true);
     try {
       const res = await api.excludeSubmission(activeBatch.id, subIndex, excluded);
@@ -306,6 +444,36 @@ export function Step3GradingView({
     [activeRoom, assignedSet],
   );
 
+  const sheets = activeBatch?.submissions.filter(s => !s.excluded) ?? [];
+  const unmatched = sheets.filter(s => !assignments[s.index]);
+  const currentSheet = sheets.find(s => s.index === headerIndex);
+  const remaining = unmatched.filter(s => s.index !== headerIndex);
+
+  useEffect(() => { setHeaderIndex(null); }, [selectedBatchId, state.project.id]);
+
+  function showHeader(index: number) {
+    const sheet = sheets.find(s => s.index === index);
+    if (index !== headerIndex || headerPage !== Math.max(0, sheet?.mapping.indexOf(1) ?? 0)) setHeaderLoaded(false);
+    setHeaderError('');
+    setHeaderIndex(index);
+    setHeaderPage(Math.max(0, sheet?.mapping.indexOf(1) ?? 0));
+    setZoom(100);
+    setChosenStudent(assignments[index] ?? '');
+    setSelectedSubIdx(index);
+  }
+
+  async function confirmHeader() {
+    if (!currentSheet || !chosenStudent) return;
+    const next = { ...assignments, [currentSheet.index]: chosenStudent };
+    if (await handleSavePairing(next, absentIds.filter(id => id !== chosenStudent))) {
+      if (remaining.length) showHeader(remaining[0].index);
+      else setHeaderIndex(null);
+    }
+  }
+
+  if (!visible) return null;
+  const pageName = (side: number) => booklet ? `模板第 ${side} 页` : side === 1 ? '正面' : side === 2 ? '背面' : `第 ${side} 面`;
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Top Toolbar */}
@@ -315,6 +483,8 @@ export function Step3GradingView({
           {data && data.batches.length > 0 && (
             <select
               value={selectedBatchId}
+              disabled={locked || pairingDirty}
+              title={pairingDirty ? '切换批次前请保存名单配对' : undefined}
               onChange={(e) => setSelectedBatchId(e.target.value)}
               className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-teal-500"
             >
@@ -327,8 +497,8 @@ export function Step3GradingView({
           )}
           <button
             type="button"
-            disabled={!data || data.blank_count === 0}
-            onClick={() => setWizardOpen(true)}
+            disabled={locked || pairingDirty || !data || data.blank_count === 0}
+            onClick={openWizard}
             className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50/70 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100/70 disabled:opacity-50"
           >
             <FilePlus2 className="h-3.5 w-3.5" />
@@ -367,6 +537,7 @@ export function Step3GradingView({
               <button
                 key={m}
                 type="button"
+                disabled={locked}
                 onClick={() => setGradeMode(m)}
                 title={info.mode_help[m]}
                 className={`rounded-md px-2.5 py-1 font-medium transition ${
@@ -380,7 +551,7 @@ export function Step3GradingView({
 
           <button
             type="button"
-            disabled={busy || Boolean(task) || !activeBatch || selectedSubIdx === null}
+            disabled={locked || !activeBatch || selectedSubIdx === null}
             onClick={() => void handleGrade(true)}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -389,14 +560,14 @@ export function Step3GradingView({
           </button>
           <button
             type="button"
-            disabled={busy || Boolean(task) || !activeBatch}
+            disabled={locked || !activeBatch}
             onClick={() => void handleGrade(false)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-[#0F766E] disabled:opacity-50"
           >
             {task?.kind === 'grade' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
             批改当前批次
           </button>
-          {state.project.counts.runs > 0 && (
+          {(state.project.counts.runs > 0 || sheets.some(s => s.graded)) && (
             <button
               type="button"
               onClick={() => onGoStep(3)}
@@ -429,6 +600,7 @@ export function Step3GradingView({
             <div className="flex items-center gap-2 font-medium">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
               <span className="truncate">{task.message}</span>
+              {grading && <span className="shrink-0 text-teal-700">可核对名单和已批作业</span>}
             </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-teal-200/70">
               <div
@@ -462,12 +634,13 @@ export function Step3GradingView({
           <p className="max-w-md text-sm text-slate-500">
             {data?.blank_count
               ? `当前试题模板为 ${data.blank_count} 页（${data.blank_count > 2 ? '按册分组' : data.blank_count === 2 ? '双面' : '单面'}）。点击下方按钮导入整班 PDF 或照片并自动配对。`
-              : '请先在第 1 步导入空白试卷或教师手写答案卷。'}
+              : '请先在第 1 步导入试题，再到第 2 步核对答案。'}
           </p>
           {data && data.blank_count > 0 && (
             <button
               type="button"
-              onClick={() => setWizardOpen(true)}
+              disabled={locked || pairingDirty}
+              onClick={openWizard}
               className="mt-1 inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
             >
               <FilePlus2 className="h-4 w-4" />
@@ -511,12 +684,18 @@ export function Step3GradingView({
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="truncate font-medium text-slate-800">{sub.name}</div>
-                          <div className="text-[11px] text-slate-400">{sub.page_count} 面</div>
+                          <div className="text-[11px] text-slate-400">{sub.page_count} 面
+                            {activeRoom && !sub.excluded && <button type="button" disabled={pairingLocked} onClick={()=>showHeader(sub.index)}
+                              className={'ml-2 text-xs font-medium underline '+(chosenSid?'text-teal-700':'text-amber-800')}>
+                              {chosenSid?'看卷头 / 改配':'未配对 · 看卷头选姓名'}
+                            </button>}
+                          </div>
                         </td>
                         <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                           {activeRoom && !sub.excluded ? (
                             <select
                               value={chosenSid}
+                              disabled={pairingLocked}
                               onChange={(e) => {
                                 const val = e.target.value;
                                 setAssignments((prev) => {
@@ -566,8 +745,8 @@ export function Step3GradingView({
                             <button
                               type="button"
                               onClick={() => {
-                                setPreviewSub({ index: sub.index, name: sub.name, pages: sub.page_count });
-                                setPreviewPage(0);
+                                setPreviewSub({ index: sub.index, name: sub.name, mapping: sub.mapping });
+                                setPreviewPage(Math.max(0, sub.mapping.indexOf(1)));
                               }}
                               className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
                               title="预览原卷"
@@ -576,8 +755,9 @@ export function Step3GradingView({
                             </button>
                             <button
                               type="button"
+                              disabled={locked || pairingDirty}
                               onClick={() => void handleExclude(sub.index, !sub.excluded)}
-                              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40"
                               title={sub.excluded ? '恢复此份' : '暂时移除此份'}
                             >
                               <EyeOff className="h-3.5 w-3.5" />
@@ -593,7 +773,7 @@ export function Step3GradingView({
           </div>
 
           {/* Right: Classroom & Pairing Panel */}
-          <div className="flex w-76 shrink-0 flex-col border-l border-slate-200 bg-slate-50/60 p-4">
+          <div className="flex w-64 shrink-0 flex-col overflow-y-auto border-l border-slate-200 bg-slate-50/60 p-3 xl:w-76 xl:p-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
               <Users className="h-4 w-4 text-teal-600" />
               班级与名单配对
@@ -604,7 +784,7 @@ export function Step3GradingView({
               <select
                 value={activeBatch.classroom?.id ?? ''}
                 onChange={(e) => void handleSwitchBatchClass(e.target.value)}
-                disabled={busy}
+                disabled={locked || pairingDirty}
                 className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none focus:border-teal-500"
               >
                 <option value="">不选班级</option>
@@ -621,7 +801,7 @@ export function Step3GradingView({
                 <div className="mt-3 grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    disabled={busy || Boolean(task)}
+                    disabled={locked || pairingDirty}
                     onClick={() => void handleAutoPair(false)}
                     className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
@@ -630,7 +810,7 @@ export function Step3GradingView({
                   </button>
                   <button
                     type="button"
-                    disabled={busy || Boolean(task)}
+                    disabled={locked || pairingDirty}
                     onClick={() => void handleAutoPair(true)}
                     className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
@@ -639,12 +819,17 @@ export function Step3GradingView({
                   </button>
                 </div>
 
+                <button type="button" disabled={!sheets.length || pairingLocked}
+                  className="mt-3 shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-2 py-2 text-sm font-semibold text-amber-900 disabled:opacity-50"
+                  onClick={()=>showHeader((unmatched[0] ?? sheets[0]).index)}>
+                  {unmatched.length ? '看卷头配姓名 · '+unmatched.length+' 份未配对' : '查看卷头与姓名'}
+                </button>
                 <div className="mt-4 flex items-center justify-between text-xs text-slate-500">
                   <span>未配对名单（{unassignedStudents.length} 人）</span>
                   <span>勾选标记缺交</span>
                 </div>
 
-                <div className="mt-2 flex-1 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-2">
+                <div className="mt-2 min-h-16 flex-1 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-2">
                   {unassignedStudents.length === 0 ? (
                     <div className="py-6 text-center text-xs text-emerald-600">全班名单已全部配对</div>
                   ) : (
@@ -661,6 +846,7 @@ export function Step3GradingView({
                           <input
                             type="checkbox"
                             checked={absent}
+                            disabled={pairingLocked}
                             onChange={(e) => {
                               setAbsentIds((prev) =>
                                 e.target.checked ? [...prev, st.id] : prev.filter((id) => id !== st.id),
@@ -678,9 +864,9 @@ export function Step3GradingView({
                 {pairingDirty && (
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={pairingLocked}
                     onClick={() => void handleSavePairing()}
-                    className="mt-3 w-full rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+                    className="sticky bottom-0 mt-3 w-full shrink-0 rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
                   >
                     保存名单配对
                   </button>
@@ -694,14 +880,14 @@ export function Step3GradingView({
       {/* Import & Pairing Wizard Modal */}
       <Modal
         open={wizardOpen}
-        title="导入学生作业与正反面配对"
+        title={booklet ? "导入多页学生作业" : "导入学生作业与正反面配对"}
         subtitle={
-          data?.pending.duplex
-            ? '双面作业可直接导入正背交替 PDF（正1、背1、正2、背2…），也可分两次导入正面与背面。'
+          booklet ? '每个 PDF 内按学生顺序连续排列，散页图片按所选顺序排列。页数不同请分批导入。' : data?.pending.duplex
+            ? '单面机先扫整叠正面，再翻面续扫背面。若最后一份的背面先进纸，请勾选背面倒序。双面机请保留空白页。'
             : '单面作业可直接导入整叠 PDF 或按文件名排序的照片。'
         }
         widthClass="max-w-4xl"
-        onClose={() => !busy && setWizardOpen(false)}
+        onClose={() => void updateDraft(undefined, true)}
         footer={
           <>
             {data?.pending.active && (
@@ -709,9 +895,20 @@ export function Step3GradingView({
                 type="button"
                 disabled={busy}
                 onClick={async () => {
-                  const res = await api.clearPending();
-                  setData(res.batches);
-                  onStateChange(res.state);
+                  if (!window.confirm('清空当前未完成配对的所有页面？已导入的批次会保留。')) return;
+                  setBusy(true);
+                  setError(null);
+                  try {
+                    const res = await api.clearPending();
+                    setData(res.batches);
+                    setExpandedRow(null);
+                    setImgVersion((v) => v + 1);
+                    onStateChange(res.state);
+                  } catch (e) {
+                    setError((e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
                 className="mr-auto rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
               >
@@ -720,23 +917,25 @@ export function Step3GradingView({
             )}
             <button
               type="button"
-              onClick={() => setWizardOpen(false)}
+              disabled={busy}
+              onClick={() => void updateDraft(undefined, true)}
               className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               关闭
             </button>
-            <button
+            {!booklet && <button
               type="button"
-              disabled={busy || !data?.pending.front_count}
+              disabled={busy || !data?.pending.front_count || incomplete}
               onClick={() => void handleCommitPending()}
               className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
             >
               已核对，完成配对并导入
-            </button>
+            </button>}
           </>
         }
       >
         <div className="space-y-4">
+          {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>
@@ -744,7 +943,7 @@ export function Step3GradingView({
                 type="text"
                 value={pendingName}
                 onChange={(e) => setPendingName(e.target.value)}
-                onBlur={() => void api.updatePendingOptions({ name: pendingName })}
+                disabled={busy}
                 className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-teal-500"
               />
             </div>
@@ -752,10 +951,8 @@ export function Step3GradingView({
               <label className="mb-1 block text-xs font-medium text-slate-600">关联班级（可选）</label>
               <select
                 value={pendingClassId}
-                onChange={(e) => {
-                  setPendingClassId(e.target.value);
-                  void api.updatePendingOptions({ class_id: e.target.value });
-                }}
+                disabled={busy}
+                onChange={(e) => setPendingClassId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
               >
                 <option value="">不选班级</option>
@@ -768,10 +965,20 @@ export function Step3GradingView({
             </div>
           </div>
 
+          {booklet && <label className="block text-sm text-slate-700">
+            每份作业的模板页码（共 {data?.blank_count} 页）
+            <input value={bookletPages} disabled={busy} onChange={(e)=>setBookletPages(e.target.value)}
+              placeholder={'1-' + data?.blank_count} className="mx-2 rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
+            <span className="text-xs text-slate-500">按进纸顺序填写，如 1-3,5。双面连续扫描每份需偶数面。</span>
+          </label>}
           <div className="flex flex-wrap items-center gap-2">
-            <button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true)}>单面扫描</button>
-            {data?.pending.duplex&&<button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('duplex',false,true)}>双面扫描</button>}
-            {busy&&<button className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+            <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true)}>
+              {booklet ? '单面连续扫描' : data?.pending.duplex ? '扫描正面' : '单面扫描'}
+            </button>
+            {data?.pending.duplex && <button type="button" className="rounded-lg bg-teal-700 px-3 py-2 text-sm text-white disabled:opacity-40"
+              disabled={busy || !data.pending.front_count} onClick={()=>void handlePendingImport('backs',false,true)}>翻面续扫背面</button>}
+            {(data?.pending.duplex || booklet) && <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('duplex',false,true)}>{booklet ? '双面连续扫描' : '双面扫描'}</button>}
+            {scanning && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
             {data?.pending.duplex && (
               <button
                 type="button"
@@ -789,7 +996,7 @@ export function Step3GradingView({
               onClick={() => void handlePendingImport('fronts')}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              导入正面 PDF / 图片
+              {booklet ? '导入多页 PDF / 连续图片' : '导入正面 PDF / 图片'}
             </button>
             <button
               type="button"
@@ -797,7 +1004,7 @@ export function Step3GradingView({
               onClick={() => void handlePendingImport('fronts', true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              导入正面照片（自动纠偏）
+              {booklet ? '导入多页照片（自动纠偏）' : '导入正面照片（自动纠偏）'}
             </button>
             {data?.pending.duplex && (
               <>
@@ -812,21 +1019,24 @@ export function Step3GradingView({
                 <label className="ml-auto flex cursor-pointer items-center gap-2 text-xs text-slate-600">
                   <input
                     type="checkbox"
-                    checked={!data.pending.reverse}
-                    onChange={async (e) => {
-                      const res = await api.updatePendingOptions({ reverse: !e.target.checked });
-                      setData(res.batches);
-                    }}
+                    checked={data.pending.reverse}
+                    disabled={busy || !data.pending.active}
+                    onChange={(e) => void updateDraft(e.target.checked)}
                     className="accent-[#0D9488]"
                   />
-                  背面顺序与正面相同
+                  背面倒序（末号先扫）
                 </label>
               </>
             )}
           </div>
 
-          <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200">
-            <table className="w-full border-collapse text-xs">
+          {!booklet && data && <>
+          <p className={incomplete ? 'text-sm text-amber-700' : 'text-sm text-slate-600'}>
+            正面 {data.pending.front_count} 张{data.pending.duplex && ' · 背面 ' + data.pending.back_count + ' 张'}。
+            {incomplete ? '有页面未配对，请补扫或上下换位。' : '请核对实物张数，避免重张漏扫。'}点击缩略图可放大查看。
+          </p>
+          <div className="max-h-80 overflow-y-auto rounded-xl border border-slate-200">
+            <table className="w-full table-fixed border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-50 text-left text-slate-500">
                 <tr>
                   <th className="w-16 border-b border-slate-200 px-3 py-2">编号</th>
@@ -847,86 +1057,65 @@ export function Step3GradingView({
                       <td className="px-3 py-2 font-mono font-semibold text-slate-700">
                         {String(row.sheet_no).padStart(3, '0')}
                       </td>
-                      <td className="px-3 py-2">
-                        {row.front ? (
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <img
-                                src={mediaUrl(backend, 'pending_front', rIdx, mediaVer)}
-                                alt=""
-                                className="h-9 w-7 rounded border border-slate-200 object-cover"
-                              />
-                              <span className="truncate text-slate-700">{row.front.name}</span>
-                            </div>
-                            <div className="flex shrink-0 gap-1">
-                              <button
-                                type="button"
-                                onClick={() => void handlePendingEdit('fronts', rIdx, 'rotate')}
-                                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                                title="旋转 180°"
-                              >
-                                <RotateCw className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handlePendingEdit('fronts', rIdx, 'remove')}
-                                className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                                title="移除"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <span className="text-amber-600">待导入</span>
-                        )}
-                      </td>
-                      {data.pending.duplex && (
-                        <td className="px-3 py-2">
-                          {row.back ? (
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <img
-                                  src={mediaUrl(backend, 'pending_back', rIdx, mediaVer)}
-                                  alt=""
-                                  className="h-9 w-7 rounded border border-slate-200 object-cover"
-                                />
-                                <span className="truncate text-slate-700">{row.back.name}</span>
-                              </div>
-                              <div className="flex shrink-0 gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => void handlePendingEdit('backs', rIdx, 'rotate')}
-                                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                                  title="旋转 180°"
-                                >
-                                  <RotateCw className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handlePendingEdit('backs', rIdx, 'remove')}
-                                  className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                                  title="移除"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="text-amber-600">待导入</span>
-                          )}
-                        </td>
-                      )}
+                      {pendingCell('fronts', rIdx, row.front)}
+                      {data.pending.duplex && pendingCell('backs', rIdx, row.back)}
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
           </div>
+          </>}
         </div>
       </Modal>
 
       {/* Student Submission Image Preview Modal */}
+      {currentSheet && activeRoom && (
+        <Modal open title={'看卷头配姓名 · 原纸 '+String(currentSheet.sheet_no).padStart(3,'0')}
+          subtitle={'还有 '+unmatched.length+' 份未配对。可滚动查看整页。' + (currentSheet.page_count > 1 ? '也可切换页面。' : '')}
+          widthClass="max-w-5xl" onClose={()=>!busy && setHeaderIndex(null)}
+          footer={<>
+            <button disabled={busy} className="mr-auto text-sm text-slate-600" onClick={()=>setHeaderIndex(null)}>关闭</button>
+            {remaining.length>0 && <button disabled={busy} className="px-3 text-sm text-teal-700" onClick={()=>{
+              const next = remaining.find(s=>s.index>currentSheet.index) ?? remaining[0];
+              showHeader(next.index);
+            }}>下一份未配对</button>}
+            <button disabled={pairingLocked || !chosenStudent || !headerLoaded} onClick={()=>void confirmHeader()}
+              className="rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-40">
+              {remaining.length?'保存并看下一份':'保存配对'}
+            </button>
+          </>}>
+          <div className="flex flex-wrap items-center gap-3 text-sm">
+            <select disabled={busy} aria-label="选择试卷" className="max-w-60 rounded-lg border p-1.5" value={headerIndex ?? ''} onChange={e=>showHeader(Number(e.target.value))}>
+              {[...unmatched,...sheets.filter(s=>assignments[s.index])].map(s=>
+                <option key={s.index} value={s.index}>原纸 {s.sheet_no} · {activeRoom.students.find(st=>st.id===assignments[s.index])?.name || '未配对'}</option>)}
+            </select>
+            {currentSheet.page_count>1 && <select aria-label="选择卷面" className="rounded-lg border p-1.5" value={headerPage} onChange={e=>{setHeaderLoaded(false);setHeaderError('');setHeaderPage(Number(e.target.value));}}>
+              {currentSheet.mapping.map((side,i)=><option key={i} value={i}>{pageName(side)}</option>)}
+            </select>}
+            {[100,150,200].map(z=><button key={z} className={zoom===z?'font-bold text-teal-700':'text-slate-600'} onClick={()=>setZoom(z)}>{z}%</button>)}
+          </div>
+          <div key={currentSheet.index+'-'+headerPage} className="my-3 h-[32vh] min-h-32 overflow-auto rounded-xl border bg-slate-100">
+            <img src={submissionMediaUrl(backend,currentSheet.index,headerPage,mediaVer)}
+              onLoad={()=>setHeaderLoaded(true)}
+              onError={()=>{setHeaderLoaded(false);setHeaderError('未能打开原卷，请核对扫描文件。');}}
+              style={{width: zoom+'%',maxWidth:'none'}} alt="学生原卷，请查看卷头姓名和学号" />
+          </div>
+          <label className="flex items-center gap-3 text-sm font-semibold">核对姓名
+            <select disabled={busy} value={chosenStudent} className="flex-1 rounded-lg border border-teal-500 bg-white px-3 py-2" onChange={e=>setChosenStudent(e.target.value)}>
+              <option value="">请选择学生</option>
+              {activeRoom.students.filter(st=>st.id===assignments[currentSheet.index] || !assignedSet.has(st.id)).map(st=>
+                <option key={st.id} value={st.id}>{st.number} {st.name}{absentIds.includes(st.id)?'（已标缺交，保存后取消）':''}</option>)}
+            </select>
+          </label>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {unassignedStudents.map(st=><button key={st.id} type="button" disabled={busy} onClick={()=>setChosenStudent(st.id)}
+              className={'rounded-lg border px-3 py-1 text-sm '+(chosenStudent===st.id?'bg-teal-700 text-white':'bg-slate-50')}>{st.number} {st.name}</button>)}
+          </div>
+          {headerError && <p role="alert" className="mt-2 text-sm text-red-700">{headerError}</p>}
+        </Modal>
+      )}
+
       <Modal
         open={Boolean(previewSub)}
         title={previewSub ? `原卷预览 · ${previewSub.name}` : '原卷预览'}
@@ -935,9 +1124,9 @@ export function Step3GradingView({
       >
         {previewSub && (
           <div className="space-y-3">
-            {previewSub.pages > 1 && (
-              <div className="flex gap-2">
-                {Array.from({ length: previewSub.pages }).map((_, i) => (
+            {previewSub.mapping.length > 1 && (
+              <div className="flex flex-wrap gap-2">
+                {previewSub.mapping.map((side, i) => (
                   <button
                     key={i}
                     type="button"
@@ -946,16 +1135,16 @@ export function Step3GradingView({
                       previewPage === i ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600'
                     }`}
                   >
-                    {i === 0 ? '正面' : i === 1 ? '背面' : `第 ${i + 1} 面`}
+                    {pageName(side)}
                   </button>
                 ))}
               </div>
             )}
-            <div className="flex max-h-[65vh] items-center justify-center overflow-auto rounded-xl bg-slate-100 p-3">
+            <div key={previewPage} className="max-h-[65vh] overflow-auto rounded-xl bg-slate-100 p-3">
               <img
                 src={submissionMediaUrl(backend, previewSub.index, previewPage, mediaVer)}
                 alt={previewSub.name}
-                className="max-h-full max-w-full rounded bg-white shadow"
+                className="mx-auto max-w-full rounded bg-white shadow"
               />
             </div>
           </div>

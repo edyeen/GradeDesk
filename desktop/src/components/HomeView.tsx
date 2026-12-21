@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   ArrowRight,
   Clock,
@@ -41,6 +42,12 @@ export function HomeView({
   onOpenModels,
   onEnterStep,
 }: HomeViewProps) {
+  const [search, setSearch] = useState('');
+  const [limit, setLimit] = useState(10);
+  const keyword = search.trim().toLowerCase();
+  const matches = keyword ? recent.filter(item =>
+    item.name.toLowerCase().includes(keyword) || item.path.toLowerCase().includes(keyword)
+  ) : recent;
   const activeClass = classes.find((c) => c.id === state.working_class_id);
   const paperText = `${state.equipment.paper[0]} × ${state.equipment.paper[1]} mm`;
 
@@ -207,7 +214,12 @@ export function HomeView({
             <Clock className="h-4 w-4 text-slate-400" />
             <h3 className="text-sm font-semibold text-slate-900">最近作业</h3>
           </div>
-          <span className="text-xs text-slate-400">{recent.length} 条记录</span>
+          <div className="flex min-w-0 items-center gap-3">
+            <input type="search" aria-label="搜索最近作业" placeholder="输入班级、作业名或文件夹"
+              className="min-w-0 rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
+              value={search} onChange={e => { setSearch(e.target.value); setLimit(10); }} />
+            <span className="shrink-0 text-xs text-slate-500">{matches.length} 条记录</span>
+          </div>
         </div>
 
         {recent.length === 0 ? (
@@ -216,7 +228,8 @@ export function HomeView({
           </div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {recent.slice(0, 10).map((item) => (
+            {!matches.length && <p className="p-5 text-sm text-slate-500">没有匹配的作业，请换个关键词，或点击「打开本地项目」。</p>}
+            {matches.slice(0, limit).map((item) => (
               <button
                 key={item.path}
                 type="button"
@@ -231,6 +244,10 @@ export function HomeView({
                 <div className="shrink-0 text-xs font-mono text-slate-400">{item.saved_at || '—'}</div>
               </button>
             ))}
+            {matches.length > limit && (
+              <button type="button" onClick={() => setLimit(n => n + 20)}
+                className="w-full py-3 text-sm font-medium text-teal-700 hover:bg-teal-50">显示更多作业</button>
+            )}
           </div>
         )}
       </div>

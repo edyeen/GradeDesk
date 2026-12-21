@@ -96,6 +96,8 @@ class SetupImportBody(BaseModel):
     kind: str = 'blank'
     paths: list[str]
     teacher_reference: bool = False
+    student_answer_source: bool = False
+    append: bool = False
     physical: bool = False
     answer_key: bool = False
     teacher_demo: bool = False
@@ -105,6 +107,7 @@ class SetupOptionsBody(BaseModel):
     card_mode: bool|None=None
     pasted: str|None=None
     teacher_answers: bool | None = None
+    student_answer_source: bool | None = None
     instructions: str | None = None
     paper: Any = None
 
@@ -112,6 +115,7 @@ class SetupOptionsBody(BaseModel):
 class AnalyzeBody(BaseModel):
     instructions: str | None = None
     teacher_answers: bool | None = None
+    student_answer_source: bool | None = None
 
 
 class BulkConfirmBody(BaseModel):
@@ -119,6 +123,9 @@ class BulkConfirmBody(BaseModel):
 
 
 class PendingImportBody(BaseModel):
+    name: str | None = None
+    class_id: str | None = None
+    booklet_pages: str | None = None
     scan: bool=False
     side: str = 'fronts'
     paths: list[str]
@@ -185,6 +192,8 @@ class ExportDigitalBody(BaseModel):
 
 class FacePdfBody(BaseModel):
     batch_id: str
+    numbers: str = ''
+    compensate: bool | None = None
     side: int = 1
     action: str = 'preview'
     folder: str | None = None
@@ -194,6 +203,7 @@ class FacePdfBody(BaseModel):
 
 class DuplexPdfBody(BaseModel):
     batch_id: str
+    numbers: str = ''
     action: str = 'preview'
     folder: str | None = None
     mode: str = 'duplexlong'
@@ -210,6 +220,9 @@ class SaveCalibrationBody(BaseModel):
 
 
 class StatReportBody(BaseModel):
+    blank_path: str | None = None
+    preview_id: str | None = None
+    batch_ids: list[str] | None = None
     choices: bool=False
     attendance: bool=False
     batch_id: str | None = None
@@ -244,6 +257,7 @@ class ScorecardBody(BaseModel):
 
 
 class StatsCsvBody(BaseModel):
+    batch_ids: list[str] | None = None
     batch_id: str | None = None
     path: str
 
@@ -593,7 +607,8 @@ def create_app(
             session,
             kind=body.kind,
             paths=body.paths,
-            teacher_reference=body.teacher_reference,
+            teacher_reference=body.teacher_reference, append=body.append,
+            student_answer_source=body.student_answer_source,
             physical=body.physical,
             teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,
         ))
@@ -610,7 +625,7 @@ def create_app(
     def setup_options(body: SetupOptionsBody):
         return _run(lambda: wf.update_setup_options(
             session,
-            teacher_answers=body.teacher_answers,
+            teacher_answers=body.teacher_answers, student_answer_source=body.student_answer_source,
             instructions=body.instructions,
             paper=body.paper,card_mode=body.card_mode,pasted=body.pasted,
         ))
@@ -620,7 +635,7 @@ def create_app(
         return _run(lambda: wf.start_analyze_task(
             session, tasks,
             instructions=body.instructions,
-            teacher_answers=body.teacher_answers,
+            teacher_answers=body.teacher_answers, student_answer_source=body.student_answer_source,
         ))
 
     # ── Step 2: Questions & Layout ──
@@ -659,6 +674,7 @@ def create_app(
     def batches_pending_import(body: PendingImportBody):
         return _run(lambda: wf.import_pending_pages(
             session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,
+            name=body.name, class_id=body.class_id, booklet_pages=body.booklet_pages,
         ))
 
     @app.put('/api/batches/pending/options')
@@ -750,17 +766,24 @@ def create_app(
             annotated=body.annotated, numbers=body.numbers, open_after=body.open_after,
         ))
 
+    @app.post('/api/print/export-digital/start')
+    def start_export_digital(body: ExportDigitalBody):
+        return _run(lambda: rp.run_export_digital(
+            session, tasks=tasks, batch_id=body.batch_id, path=body.path,
+            annotated=body.annotated, numbers=body.numbers, open_after=body.open_after,
+        ))
+
     @app.post('/api/print/face-pdf')
     def print_face_pdf(body: FacePdfBody):
         return _run(lambda: rp.run_face_pdf(
-            session, batch_id=body.batch_id, side=body.side, action=body.action,
-            folder=body.folder, mode=body.mode, reverse=body.reverse,
+            session, batch_id=body.batch_id, side=body.side, action=body.action, numbers=body.numbers,
+            folder=body.folder, mode=body.mode, reverse=body.reverse, compensate=body.compensate,
         ))
 
     @app.post('/api/print/duplex-pdf')
     def print_duplex_pdf(body: DuplexPdfBody):
         return _run(lambda: rp.run_duplex_pdf(
-            session, batch_id=body.batch_id, action=body.action,
+            session, batch_id=body.batch_id, action=body.action, numbers=body.numbers,
             folder=body.folder, mode=body.mode, reverse=body.reverse,
         ))
 
@@ -783,8 +806,9 @@ def create_app(
     @app.post('/api/print/report')
     def print_stat_report(body: StatReportBody):
         return _run(lambda: rp.run_stat_report(
-            session, batch_id=body.batch_id, action=body.action, path=body.path,
-            answers=body.answers, rates=body.rates, summary=body.summary, choices=body.choices,attendance=body.attendance,
+            session, batch_id=body.batch_id, batch_ids=body.batch_ids, action=body.action, path=body.path,
+            answers=body.answers, rates=body.rates, summary=body.summary, choices=body.choices, attendance=body.attendance,
+            blank_path=body.blank_path, preview_id=body.preview_id,
         ))
 
     @app.post('/api/print/scorecard')
@@ -795,7 +819,7 @@ def create_app(
 
     @app.post('/api/print/export-stats-csv')
     def print_stats_csv(body: StatsCsvBody):
-        return _run(lambda: rp.export_stats_csv(session, batch_id=body.batch_id, path=body.path))
+        return _run(lambda: rp.export_stats_csv(session, batch_id=body.batch_id, batch_ids=body.batch_ids, path=body.path))
 
     # ── Learning & Archive ──
 
