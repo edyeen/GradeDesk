@@ -9,7 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { api, mediaUrl, pickOpenFiles, pickSaveFile, subscribeTask } from '../api';
+import { api, mediaUrl, pickOpenFiles, pickSaveFile, singleScanSources, subscribeTask, type ScanMode } from '../api';
 import {
   answerOptions, canAppend, hasExistingWork, importOptions, pageLabel, paperSource, paperSources, type PaperSource,
 } from '../paperSource';
@@ -43,6 +43,7 @@ export function Step1SetupView({
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
   const [pasted,setPasted]=useState("");
   const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const source = paperSource(setup);
@@ -65,7 +66,7 @@ export function Step1SetupView({
     void load();
   }, [load, state.project.id, state.project.revision]);
 
-  async function handleImport(kind: 'blank' | 'context', opts?: { demo?:boolean; scan?:boolean; duplex?:boolean; append?: boolean; answerKey?: boolean }) {
+  async function handleImport(kind: 'blank' | 'context', opts?: { demo?: boolean; scan?: boolean; scanMode?: ScanMode; append?: boolean; answerKey?: boolean }) {
     if (!setup || unavailable || (opts?.append && (!allowAppend || kind !== 'blank'))) return;
     const title =
       kind === 'blank'
@@ -79,13 +80,14 @@ export function Step1SetupView({
       if (!window.confirm('替换试卷将清空当前题目、学生作业和批改记录，确定继续吗？')) return;
     }
     setBusy(true);
+    setScanning(!!opts?.scan);
     setError(null);
     try {
       const res = await api.importSetupFiles({
         kind,
         paths,
         append: opts?.append,
-        scan:opts?.scan, duplex:opts?.duplex, physical:opts?.scan,
+        scan: opts?.scan, scan_mode: opts?.scanMode, duplex: opts?.scanMode === 'feeder_duplex', physical: opts?.scan,
         ...importOptions(source, kind),
         teacher_demo:opts?.demo, answer_key: Boolean(opts?.answerKey),
       });
@@ -100,8 +102,30 @@ export function Step1SetupView({
     } catch (e) {
       setError((e as Error).message);
     } finally {
+      setScanning(false);
       setBusy(false);
     }
+  }
+
+  function scanButtons(target: 'template' | 'demo' | 'append') {
+    const demo = target === 'demo';
+    const append = target === 'append';
+    const start = (scanMode?: ScanMode) => handleImport(demo ? 'context' : 'blank', {
+      scan: true, scanMode, append, demo, answerKey: demo,
+    });
+    const prefix = append ? '＋ ' : target === 'template' && templateCount ? '替换 · ' : '';
+    return <>
+      {singleScanSources(info.platform, state.devices?.scanner_profile).map(({ mode, label }) =>
+        demo && templateCount > 1 && mode === 'flatbed' ? null :
+          <button type="button" key={label} disabled={unavailable} onClick={() => void start(mode)}>
+            {prefix}{label}{append ? '续扫背面或下一页' : mode ? '单面扫描' : '扫描'}
+          </button>
+      )}
+      {!append && (!demo || templateCount % 2 === 0) &&
+        <button type="button" disabled={unavailable} onClick={() => void start('feeder_duplex')}>
+          {prefix}输稿器双面扫描
+        </button>}
+    </>;
   }
 
   function confirmPageEdit(kind: 'blank' | 'context', index: number, rotate: boolean) {
@@ -292,8 +316,15 @@ export function Step1SetupView({
         </div>
       )}
 
+      {scanning && (
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-teal-50 px-4 py-2 text-sm text-teal-900">
+          <span role="status">扫描中，请等进纸停止后再整理纸张。</span>
+          <button type="button" className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-red-700"
+            onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
+        </div>
+      )}
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
 
       {/* Main 2-column Layout */}
@@ -307,7 +338,7 @@ export function Step1SetupView({
                 <p className="text-xs leading-5">只放一份未作答的卡，用来定位题框。双面请按正、背顺序。重新导入会替换原模板和答案。</p>
                 <div className="flex flex-wrap gap-2">
                   <button onClick={()=>void handleImport('blank')}>导入空白卡 PDF / 图片</button>
-                  {[false,true].map(duplex=><button key={String(duplex)} onClick={()=>void handleImport('blank',{scan:true,duplex})}>{duplex?'双面':'单面'}扫描</button>)}
+                  {scanButtons('template')}
                 </div>
               </fieldset>
               <fieldset disabled={!setup.blank.length||busy||!!task} className="space-y-2 border-t border-slate-100 pt-2">
@@ -315,14 +346,16 @@ export function Step1SetupView({
                 <p className="text-xs leading-5">同版教师示范卡需已填好答案，页序与空白卡一致。也可直接提供电子答案。新文件会替换上一份答案文件。</p>
                 <div className="flex flex-wrap gap-2">
                   <button onClick={()=>void handleImport('context',{answerKey:true,demo:true})}>导入教师示范卡</button>
-                  <button onClick={()=>void handleImport('context',{answerKey:true,demo:true,scan:true,duplex:setup.blank.length===2})}>扫描教师示范卡</button>
                   <button onClick={()=>void handleImport('context',{answerKey:true})}>导入电子答案 PDF / 图片</button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium">扫描教师示范卡</span>
+                  {scanButtons('demo')}
                 </div>
                 {setup.context.some(p=>p.answer_key)&&<p className="rounded-lg bg-teal-50 p-2 text-teal-800">已添加{setup.context.some(p=>p.teacher_demo)?'教师示范卡':'电子答案'}，请点击右上角识别答案。</p>}
                 <textarea value={pasted} onChange={e=>setPasted(e.target.value)} placeholder="或直接粘贴答案，例如 1-5 ECABD" className="w-full rounded-lg border border-slate-200 p-2"/>
                 <button disabled={!setup.has_questions||!pasted.trim()} onClick={()=>void handleSaveOptions({pasted})}>填入答案并核对</button>
               </fieldset>
-              {busy&&<button onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
               <h2 className="font-semibold">③ 确认后再导入学生卡</h2>
               <p className="text-xs leading-5">到第 2 步检查答案、确认全部题框。再到第 3 步按顺序扫描或导入整班学生卡，先试批一份。下次用同版卡可打开已保存的模板。</p>
                 <button disabled={busy||!setup.has_questions} onClick={async()=>{try{const path=await pickSaveFile('保存已确认的模板','答题卡模板.gradedesk.json',['json']);if(path){await api.saveCardTemplate(path);onNotify('答题卡模板已保存')}}catch(e){setError((e as Error).message)}}}>保存已确认模板</button>
@@ -338,12 +371,12 @@ export function Step1SetupView({
               : source==='teacher'?'提取教师填写的答案，请核对每一题。':'AI 根据印刷题生成参考答案。双面请按正面、背面顺序导入。'}</p>
             <div className="mt-3 flex flex-wrap gap-2 text-sm [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-3 [&_button]:py-2 [&_button]:text-teal-800">
               <button disabled={unavailable} onClick={()=>void handleImport('blank')}><Upload className="mr-1 inline h-4 w-4"/>{templateCount?'替换试卷':'导入 PDF 或图片'}</button>
-              {[false,true].map(duplex=><button key={String(duplex)} disabled={unavailable} onClick={()=>void handleImport('blank',{scan:true,duplex})}>{templateCount?'重新':''}{duplex?'双面':'单面'}扫描</button>)}
-              {busy&&<button onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+              {scanButtons('template')}
             </div>
+            <p className="mt-2 text-xs leading-5 text-slate-500">输稿器会连续扫描全部纸张。请只放一份试卷，双面练习也可先扫正面，再续扫背面。</p>
             {allowAppend && <div className="mt-3 flex flex-wrap gap-3 text-sm font-medium text-teal-700">
               <button disabled={unavailable} onClick={()=>void handleImport('blank',{append:true})}>＋ 导入背面或续页</button>
-              <button disabled={unavailable} onClick={()=>void handleImport('blank',{append:true,scan:true})}>＋ 扫描下一面</button>
+              {scanButtons('append')}
             </div>}
             <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-100 pt-3.5">
               <button

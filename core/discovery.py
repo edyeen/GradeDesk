@@ -56,7 +56,12 @@ def _detect_macos():
 
 def detect(exe):
     if os.name!='nt':
-        if sys.platform=='darwin':return _detect_macos()
+        if sys.platform=='darwin':
+            from core.mac_scanner import detect as detect_mac
+            try:scanners=detect_mac(exe)
+            except Exception:scanners=[]
+            _,printers=_detect_macos()
+            return scanners,printers
         return [],[]
     def lines(args):
         try:

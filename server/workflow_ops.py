@@ -234,7 +234,7 @@ def _check_append(project):
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
                        student_answer_source=False, append=False,
-                       physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False):
+                       physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False, scan_mode=None):
     from server.session import ProjectConflictError
     if append and kind != 'blank':
         raise ValueError('仅可为试卷追加背面或续页。')
@@ -251,7 +251,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
                 _check_append(target_project)
             if student_answer_source and (teacher_reference or target_project.get('card_mode')):
                 raise ValueError('学生卷只能作为普通练习单独导入。')
-        pages = capture(session,paper,duplex) if scan else []
+        pages = capture(session,paper,duplex or scan_mode=='feeder_duplex',scan_mode=scan_mode) if scan else []
         for raw in ([] if scan else paths):
             target = Path(raw).expanduser()
             if not target.is_file():
@@ -945,22 +945,52 @@ def save_template(session,path):
         write_project(path,data)
     return {'ok':True}
 
-def capture(session,paper,duplex):
+_FEEDER_HINT='请把纸张全部放入输稿器后重试；只扫描一张请点「稿台单面扫描」。'
+_NO_PAPER_KEYS=('没有纸','无纸','缺纸','没有文稿','未检测到文稿','不在纸道','no paper','no document','empty',
+                '扫描没有产生可用页面','扫描页为空','驱动返回的扫描页为空','纸道')
+
+
+def _scan_failure(exc,scan_mode):
+    from core.scan_control import ScanStopped
+    if isinstance(exc,ScanStopped):return ValueError(str(exc))
+    text=str(exc).strip().rstrip('。！!') or '扫描未完成'
+    if scan_mode in ('feeder','feeder_duplex'):
+        hint=f'。{_FEEDER_HINT}' if any(key in text for key in _NO_PAPER_KEYS) else '。'
+        return ValueError(f'输稿器扫描失败：{text}{hint}')
+    if scan_mode=='flatbed':
+        return ValueError(f'稿台扫描失败：{text}。')
+    return ValueError(text)
+
+
+def capture(session,paper,duplex,scan_mode=None):
     import sys
-    if sys.platform == 'darwin':
-        raise ValueError('Mac 请先用「图像捕捉」或扫描仪软件扫描，再导入 PDF 或图片。')
     import threading
-    from core.scan_capture import capture_scan
-    from core.hanvon_webscan import PROFILE
+    from core.scan_capture import capture_scan, normalize_scan_mode
+    from core.scan_control import ScanStopped
+    mode=normalize_scan_mode(scan_mode,duplex)
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
-        event=session.scan_stop=threading.Event()
         settings=dict(session.local_preferences.devices)
-        if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
+        event=session.scan_stop=threading.Event()
     try:
-        return capture_scan(settings,paper,lambda msg:setattr(session,'scan_message',msg),duplex,event)
+        progress=lambda msg:setattr(session,'scan_message',msg)
+        if sys.platform == 'darwin':
+            from core.mac_scanner import profile_value, scan_pages
+            if not profile_value(settings.get('scanner_profile')).strip():
+                raise ValueError('请先在设备设置里选择 macOS 扫描仪，或导入已扫描的 PDF / 图片。')
+            settings['scan_unit']='flatbed' if mode=='flatbed' else 'feeder'
+            pages=scan_pages(settings['scanner_profile'],paper,duplex,progress,event,settings=settings)
+        else:
+            from core.hanvon_webscan import PROFILE
+            if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
+            pages=capture_scan(settings,paper,progress,duplex,event,scan_mode=mode)
+    except Exception as exc:
+        raise _scan_failure(ScanStopped() if event.is_set() else exc,mode) from exc
     finally:
         with session._lock:session.scan_stop=None
+    # Drivers can still return valid pages after a stop, even during PDF decoding.
+    if event.is_set():raise ValueError(str(ScanStopped()))
+    return pages
 
 def _student_files(paths):
     """PDF 单独成组，连续选择的散页图片按一叠处理。"""
@@ -983,7 +1013,7 @@ def _student_files(paths):
     return files
 
 
-def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False, scan=False,
+def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False, scan=False, scan_mode=None,
                          name: str | None = None, class_id: str | None = None, booklet_pages: str | None = None):
     from server.session import ProjectConflictError
     if side not in ('fronts', 'backs', 'duplex'):
@@ -1014,7 +1044,7 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
                 if classroom is None:
                     raise ValueError('所选班级不存在或已归档，请重新选择班级。')
         if scan:
-            files = [('扫描件', capture(session, paper, side == 'duplex'))]
+            files = [('扫描件', capture(session, paper, side == 'duplex', scan_mode=scan_mode))]
         elif is_photos:
             ordered = photo_order(paths)
             files = [('照片', read_photos(ordered, paper))]

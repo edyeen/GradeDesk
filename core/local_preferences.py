@@ -14,6 +14,7 @@ _KEYCHAIN_INLINE_LIMIT = 3000
 
 
 DEVICE_PAIRS = (('print_exe','printer_name'),('scanner_exe','scanner_profile'))
+DEVICE_FIELDS = ('scan_dpi',)
 MODEL_FIELDS = (
     'provider','url','model','key','qwen_stream',
     'rev_provider','rev_url','rev_model','rev_key','rev_output','rev_stream','dual_enabled','dual_scope',
@@ -40,6 +41,10 @@ def _complete_devices(settings):
         values=[settings.get(field) for field in fields]
         if all(isinstance(value,str) and value.strip() for value in values):
             pairs.update(zip(fields,(value.strip() for value in values)))
+    for field in DEVICE_FIELDS:
+        value=settings.get(field)
+        if isinstance(value,str) and value.strip():
+            pairs[field]=value.strip()
     return pairs
 
 

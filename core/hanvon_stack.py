@@ -25,27 +25,36 @@ def split_stack(pages, duplex):
     return pages[:faces], pair_pages(students[::faces], students[1::2] if duplex else None)
 
 
-def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE,notify=None,cancel=None):
+def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE,notify=None,cancel=None,*,flatbed=False):
+    if flatbed and (duplex or profile==HANVON_PROFILE):
+        raise ValueError('请使用支持稿台的设备进行单面扫描。')
     if not Path(executable).is_file():
         raise ValueError('找不到 NAPS2.Console.exe，请在扫描设备设置中选择已安装的 NAPS2。')
     folder = Path(directory)
     driver,device=('twain',TWAIN_DEVICE) if profile==HANVON_PROFILE else profile.split(':',1)
+    if driver not in ('twain','wia') or not device.strip():
+        raise ValueError('请在设备设置中重新选择 TWAIN 或 WIA 扫描仪。')
+    source = 'flatbed' if flatbed else ('duplex' if duplex else 'feeder')
     args = [str(executable), '--noprofile', '--driver', driver, '--device', device,
-            '--source', 'duplex' if duplex else 'feeder', '--dpi', '300', '--bitdepth', 'color',
+            '--source', source, '--dpi', '300', '--bitdepth', 'color',
             '--pagesize', f'{paper[0]:g}x{paper[1]:g}mm', '-o', str(folder / 'page-$(nnnn).png')]
-    progress('扫描仪正在连续进纸 · 300 DPI 彩色')
+    progress('正在扫描稿台 · 300 DPI 彩色' if flatbed else '扫描仪正在连续进纸 · 300 DPI 彩色')
     from core.early_scan import run_feeder
-    from core.scan_control import console
+    from core.scan_control import check,console
     result = run_feeder(lambda:console(args,cancel,timeout=1200,
                             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)),folder,paper,notify)
+    check(cancel)
     if result.returncode:
         detail = (result.stderr or result.stdout).decode(errors='replace').strip()
+        if flatbed:
+            raise ValueError('请检查所选设备是否支持稿台扫描，或用厂商软件扫描后导入 PDF 或图片。' + detail[-450:])
         raise ValueError('扫描未完成，请检查纸道和设备连接，关闭占用扫描仪的软件。也可以用厂商软件扫描后导入 PDF 或图片。' + detail[-450:])
     files = sorted(folder.glob('page-*.png'))
     if not files or [p.stem for p in files] != [f'page-{i:04d}' for i in range(1,len(files)+1)]:
         raise ValueError('驱动返回的扫描页为空或编号不连续，请核对纸张。')
     pages = []
     for i, path in enumerate(files, 1):
+        check(cancel)
         progress(f'读取彩色原图 {i}/{len(files)}')
         with Image.open(path) as image:
             info=measurement(image.size,paper,image.info.get('dpi'))

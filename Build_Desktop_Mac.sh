@@ -31,6 +31,13 @@ for arg in "$@"; do
   esac
 done
 
+echo ">>> 编译 macOS ImageCaptureCore 扫描组件..."
+mkdir -p "$PROJECT_DIR/build"
+SCAN_HELPER="$PROJECT_DIR/build/mac_scanner_helper"
+swiftc -O -target "$(uname -m)-apple-macosx12.0" "$PROJECT_DIR/tools/mac_scanner_probe.swift" -o "$SCAN_HELPER"
+chmod +x "$SCAN_HELPER"
+codesign --force --sign - "$SCAN_HELPER"
+
 if [ "$FAST_MODE" = "1" ]; then
   echo ">>> 快速模式：构建轻量本地 Tauri .app（复用本机 .venv）..."
   (cd "$DESKTOP_DIR" && pnpm tauri build --bundles app)
@@ -85,7 +92,7 @@ fi
 
 echo ">>> [2/5] 打包精简 Python 后端 sidecar (gradedesk-backend)..."
 rm -rf "$PYI_WORK" "$PYI_DIST" "$RES_BACKEND_DIR"
-mkdir -p "$DESKTOP_DIR/src-tauri/resources"
+mkdir -p "$DESKTOP_DIR/src-tauri/resources" "$PROJECT_DIR/build"
 
 (
   cd "$PROJECT_DIR"
@@ -145,6 +152,8 @@ mkdir -p "$DESKTOP_DIR/src-tauri/resources"
 )
 
 mv "$PYI_DIST/gradedesk-backend" "$RES_BACKEND_DIR"
+
+cp "$SCAN_HELPER" "$RES_BACKEND_DIR/mac_scanner_helper"
 
 echo ">>> [3/5] 裁剪后端冗余文件、剥离调试符号并重签名..."
 INTERNAL_DIR="$RES_BACKEND_DIR/_internal"
@@ -206,6 +215,7 @@ rm -f "$MACOS_BUNDLE_DIR"/rw.*.GradeDesk_*.dmg 2>/dev/null || true
 # Always copy backend via ditto (preserving PyInstaller symlinks instead of Tauri dereferencing them).
 rm -rf "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend"
 ditto --norsrc "$RES_BACKEND_DIR" "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend"
+test -x "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend/mac_scanner_helper"
 find "$MACOS_BUNDLE_DIR/GradeDesk.app" -name '.DS_Store' -delete 2>/dev/null || true
 xattr -cr "$MACOS_BUNDLE_DIR/GradeDesk.app" 2>/dev/null || true
 codesign --force --deep --sign - "$MACOS_BUNDLE_DIR/GradeDesk.app"

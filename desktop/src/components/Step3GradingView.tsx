@@ -17,7 +17,7 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
-import { api, mediaUrl, pickOpenFiles, submissionMediaUrl, subscribeTask } from '../api';
+import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
 import type {
   BackendConfig,
@@ -78,6 +78,8 @@ export function Step3GradingView({
   const [scanning, setScanning] = useState(false);
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const booklet = (data?.blank_count ?? 0) > 2;
+  const scanSources = singleScanSources(info.platform, state.devices?.scanner_profile)
+    .filter(({ mode }) => !booklet || mode !== 'flatbed');
   const incomplete = data?.pending.duplex && data.pending.rows.some((r) => Boolean(r.front) !== Boolean(r.back));
   const [previewSub, setPreviewSub] = useState<{ index: number; name: string; mapping: number[] } | null>(null);
   const [previewPage, setPreviewPage] = useState(0);
@@ -193,7 +195,7 @@ export function Step3GradingView({
     }
   }
 
-  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false) {
+  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false, scanMode?: ScanMode) {
     const title = booklet ? '选择按学生连续排列的多页作业' :
       side === 'duplex'
         ? '选择双面交替 PDF（正1、背1、正2、背2…）'
@@ -212,7 +214,7 @@ export function Step3GradingView({
         ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
       setScanning(scan);
       const res = await api.importPendingPages({
-        scan, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
+        scan, scan_mode: scanMode, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
         booklet_pages: booklet ? bookletPages : undefined,
       });
       setData(res.batches);
@@ -890,6 +892,8 @@ export function Step3GradingView({
         onClose={() => void updateDraft(undefined, true)}
         footer={
           <>
+            {scanning && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
+              onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>}
             {data?.pending.active && (
               <button
                 type="button"
@@ -971,14 +975,32 @@ export function Step3GradingView({
               placeholder={'1-' + data?.blank_count} className="mx-2 rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
             <span className="text-xs text-slate-500">按进纸顺序填写，如 1-3,5。双面连续扫描每份需偶数面。</span>
           </label>}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {scanSources.map(({ mode, label }) => (
+                <button key={label} type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
+                  disabled={busy} onClick={() => void handlePendingImport('fronts', false, true, mode)}>
+                  {label}{booklet ? '单面连续扫描' : data?.pending.duplex ? '扫描正面' : '单面扫描'}
+                </button>
+              ))}
+              {(data?.pending.duplex || booklet) && <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
+                disabled={busy} onClick={() => void handlePendingImport('duplex', false, true, 'feeder_duplex')}>
+                输稿器{booklet ? '双面连续扫描' : '双面扫描'}
+              </button>}
+            </div>
+            {data?.pending.duplex && <div className="flex flex-wrap items-center gap-2">
+              {scanSources.map(({ mode, label }) => (
+                <button key={label} type="button" className="rounded-lg bg-teal-700 px-3 py-2 text-sm text-white disabled:opacity-40"
+                  disabled={busy || !data.pending.front_count} onClick={() => void handlePendingImport('backs', false, true, mode)}>
+                  {label} · 翻面续扫背面
+                </button>
+              ))}
+            </div>}
+            <p className="text-xs leading-5 text-slate-500">
+              输稿器会连续扫描全部纸张。{scanSources.some(({mode}) => mode === 'flatbed') && '稿台每次扫描一面。'}
+            </p>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true)}>
-              {booklet ? '单面连续扫描' : data?.pending.duplex ? '扫描正面' : '单面扫描'}
-            </button>
-            {data?.pending.duplex && <button type="button" className="rounded-lg bg-teal-700 px-3 py-2 text-sm text-white disabled:opacity-40"
-              disabled={busy || !data.pending.front_count} onClick={()=>void handlePendingImport('backs',false,true)}>翻面续扫背面</button>}
-            {(data?.pending.duplex || booklet) && <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('duplex',false,true)}>{booklet ? '双面连续扫描' : '双面扫描'}</button>}
-            {scanning && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
             {data?.pending.duplex && (
               <button
                 type="button"

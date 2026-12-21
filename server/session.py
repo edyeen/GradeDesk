@@ -3,6 +3,7 @@ import base64
 import copy
 from contextlib import contextmanager
 from pathlib import Path
+import sys
 from threading import RLock
 import uuid
 import unicodedata
@@ -938,6 +939,12 @@ class WorkspaceSession:
         with self._lock:
             self.local_preferences.save_equipment(cleaned_items, size)
             if isinstance(devices, dict) and devices:
+                profile = str(devices.get('scanner_profile', ''))
+                if sys.platform == 'darwin' and profile.startswith('mac-ic:') and not devices.get('scanner_exe'):
+                    from core.mac_scanner import default_helper_path
+                    helper = default_helper_path()
+                    if helper:
+                        devices = {**devices, 'scanner_exe': helper}
                 if devices.get('printer_name') and not devices.get('print_exe'):
                     prefs=self.local_preferences
                     bridge=prefs.printer_bridge()

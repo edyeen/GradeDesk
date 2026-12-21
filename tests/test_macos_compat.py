@@ -70,9 +70,10 @@ class MacOSCompatTests(unittest.TestCase):
 
         with patch.object(discovery.os, 'name', 'posix'), \
              patch.object(discovery.sys, 'platform', 'darwin'), \
-             patch.object(discovery.subprocess, 'run', side_effect=fake_run):
+             patch.object(discovery.subprocess, 'run', side_effect=fake_run), \
+             patch('core.mac_scanner.detect', return_value=[('mac-ic:Canon MF750C Series', 'ImageCaptureCore · 共享/网络扫描仪')]):
             scanners, printers = discovery.detect('')
-        self.assertEqual(scanners, [])
+        self.assertEqual(scanners, [('mac-ic:Canon MF750C Series', 'ImageCaptureCore · 共享/网络扫描仪')])
         self.assertEqual(printers, [
             ('EPSON_L3250_Series', '彩色 · 单面'),
             ('Office_Duplex', '黑白 · 可翻面，默认单面'),

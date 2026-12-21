@@ -93,6 +93,7 @@ class PickPathBody(BaseModel):
 class SetupImportBody(BaseModel):
     scan: bool=False
     duplex: bool=False
+    scan_mode: str | None = None
     kind: str = 'blank'
     paths: list[str]
     teacher_reference: bool = False
@@ -127,6 +128,7 @@ class PendingImportBody(BaseModel):
     class_id: str | None = None
     booklet_pages: str | None = None
     scan: bool=False
+    scan_mode: str | None = None
     side: str = 'fronts'
     paths: list[str]
     is_photos: bool = False
@@ -589,9 +591,10 @@ def create_app(
 
     @app.post('/api/scan/stop')
     def stop_scan():
-        event=getattr(session,'scan_stop',None)
-        if event:event.set()
-        return {'active':bool(event)}
+        with session._lock:
+            event=getattr(session,'scan_stop',None)
+            if event:event.set()
+            return {'active':bool(event)}
 
     @app.post('/api/setup/template')
     def template_save(body: dict):
@@ -610,7 +613,7 @@ def create_app(
             teacher_reference=body.teacher_reference, append=body.append,
             student_answer_source=body.student_answer_source,
             physical=body.physical,
-            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,
+            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
         ))
 
     @app.delete('/api/setup/pages/{kind}/{index}')
@@ -673,7 +676,7 @@ def create_app(
     @app.post('/api/batches/pending/import')
     def batches_pending_import(body: PendingImportBody):
         return _run(lambda: wf.import_pending_pages(
-            session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,
+            session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,scan_mode=body.scan_mode,
             name=body.name, class_id=body.class_id, booklet_pages=body.booklet_pages,
         ))
 

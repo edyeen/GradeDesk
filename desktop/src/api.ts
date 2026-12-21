@@ -33,6 +33,20 @@ import type {
 const TOKEN_STORAGE_KEY = 'gradedesk_local_token';
 let cachedConfig: BackendConfig | null = null;
 
+export type ScanMode = 'flatbed' | 'feeder' | 'feeder_duplex';
+
+/** A named NAPS2 profile can keep its own source by omitting scan_mode. */
+export function singleScanSources(platform: SystemInfo['platform'], profile?: string) {
+  const sources: { label: string; mode?: ScanMode }[] = [];
+  const hanvon = platform === 'windows' && (!profile || profile.startsWith('汉王 HW-3125（'));
+  if (platform === 'windows' && profile && !hanvon && !/^(twain|wia|mac-ic):/.test(profile)) {
+    sources.push({ label: '按 NAPS2 配置' });
+  }
+  if (!hanvon) sources.push({ label: '稿台', mode: 'flatbed' });
+  sources.push({ label: '输稿器', mode: 'feeder' });
+  return sources;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -316,7 +330,7 @@ export const api = {
   stopScan: () => request<{active:boolean}>('/api/scan/stop', {method:'POST'}),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
-    scan?:boolean; duplex?:boolean;
+    scan?: boolean; duplex?: boolean; scan_mode?: ScanMode;
     append?: boolean;
     kind: 'blank' | 'context';
     paths: string[];
@@ -374,7 +388,7 @@ export const api = {
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
-  importPendingPages: (body: { scan?:boolean; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }) =>
+  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }) =>
     request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import', {
       method: 'POST',
       body: JSON.stringify(body),
