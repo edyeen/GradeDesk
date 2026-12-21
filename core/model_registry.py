@@ -5,6 +5,7 @@ import copy
 import json
 import re
 import time
+import uuid
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -1228,13 +1229,45 @@ def model_http_error(status: int, body: str = '') -> str:
     return f'HTTP {status}，{hint}'
 
 
-def model_api_request(endpoint: str, headers: dict, *, data: bytes | None = None, stream: bool = False):
+def opencode_session_id(config: dict) -> str:
+    """Return the stable session identity shared by requests in one task config."""
+    if not _is_opencode_go_inference_endpoint(config.get('url', '')):
+        return ''
+    session_id = str(config.get('_opencode_session') or '').strip()
+    if not session_id:
+        session_id = 'ses_' + uuid.uuid4().hex
+        config['_opencode_session'] = session_id
+    return session_id
+
+
+def _is_opencode_go_inference_endpoint(endpoint: str) -> bool:
+    parts = safe_urlsplit(endpoint)
+    if not parts or (parts.hostname or '').lower() != 'opencode.ai':
+        return False
+    path = parts.path.rstrip('/')
+    return bool(
+        re.match(r'^/inference/go/openai/', path)
+        and not path.endswith('/models')
+    )
+
+
+def model_api_request(
+    endpoint: str,
+    headers: dict,
+    *,
+    data: bytes | None = None,
+    stream: bool = False,
+    session_id: str = '',
+):
     """Identify the same application for discovery, probes and grading, including packaged builds."""
-    return urllib.request.Request(endpoint, data=data, headers={
+    request_headers = {
         'User-Agent': f'GradeDesk/{APP_VERSION}',
         'Accept': 'application/json, text/event-stream' if stream else 'application/json',
         **headers,
-    })
+    }
+    if _is_opencode_go_inference_endpoint(endpoint) and session_id:
+        request_headers['x-opencode-session'] = session_id
+    return urllib.request.Request(endpoint, data=data, headers=request_headers)
 
 
 def call_gemini_network(config: dict, prompt: str, pages: list[dict], system_prompt: str):
@@ -1628,6 +1661,7 @@ def probe_vendor_connection(
         'max_calls': 5,
         'token_stop': 50_000,
     }
+    cfg['_opencode_session'] = opencode_session_id(cfg)
     validate_connection(cfg, spec.get('short_name') or '所选模型')
     is_vision = model_supports_vision(vendor_id, clean_model, vision_override=vision)
     t0 = time.monotonic()

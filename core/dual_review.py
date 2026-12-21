@@ -57,10 +57,19 @@ def model_info(config):
 def shared_reviewer(grader,reviewer):
     # Requests on both connections draw from the same task budget and cache.
     # Endpoint, provider and model identity stay separate for request caching.
+    from core.model_registry import opencode_session_id
+    session_id = opencode_session_id(grader)
+    if not session_id:
+        # The primary route can be an ordinary gateway while the review route
+        # uses OpenCode Go. Keep the generated ID on the task's shared config.
+        session_id = opencode_session_id({**grader, 'url': reviewer.get('url', '')})
+    if session_id:
+        grader['_opencode_session'] = session_id
     return {**{k:v for k,v in grader.items() if k.startswith('_privacy_')},**reviewer,'max_calls':grader.get('max_calls',20),
             'token_stop':grader.get('token_stop',100000),
             '_meter':grader.setdefault('_meter',{'calls':0,'tokens':0}),
             '_cache':grader.setdefault('_cache',{}),'_cache_write':grader.get('_cache_write'),
+            '_opencode_session':grader.get('_opencode_session'),
             '_legacy_cache_namespace':grader.get('_legacy_cache_namespace'),
             '_grading_mode':grader.get('_grading_mode'),'_request_lock':grader.get('_request_lock'),
             '_progress':grader.get('_progress',lambda _:None),'rewrite_second_look':False,

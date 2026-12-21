@@ -16,6 +16,10 @@ def forget_response(config,key):
 def init_request_runtime(config):
     if config.get('_request_lock') is None:config['_request_lock']=RLock()
     with config['_request_lock']:
+        # Allocate a task identity before grader and reviewer profiles are
+        # copied. The transport sends it only to OpenCode Go inference URLs.
+        from core.model_registry import opencode_session_id
+        opencode_session_id(config)
         config.setdefault('_meter',{'calls':0,'tokens':0})
         config.setdefault('_cache',{})
         config.setdefault('_inflight',{})
