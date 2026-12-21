@@ -963,17 +963,29 @@ def paper_setup(session,action,side,path,batch_id):
         return {'message':message,'print':get_print_state(session,batch_id or None),'state':session.state_summary()}
 
 
-def device_sheet(session, action, size, printer, path=None, measured=False):
+def device_sheet(session, action, size, printer, path=None, measured=False, shifts=None):
     from core.equipment import paper_mm
-    from core.paper_setup import make_sheet, read_calibration, profile, ruler_mm
+    from core.paper_setup import make_sheet, read_calibration_detail, profile, ruler_mm
     from core.engine import load_pages
     from server.workflow_ops import capture
     paper = paper_mm(size)
     with session._lock:
         dev = dict(session.local_preferences.devices, printer_name=printer.strip())
-    result = dict(length=ruler_mm(paper), calibrated=profile(dev,0,paper) is not None)
+    current = profile(dev,0,paper)
+    result = dict(length=ruler_mm(paper), calibrated=current is not None, shifts=current)
     if action == 'status':
         return result
+    if action == 'clear':
+        with session._lock:
+            profile(dev,0,paper,None)
+        return dict(length=ruler_mm(paper), calibrated=False, shifts=None)
+    if action == 'manual':
+        if not isinstance(shifts,(list,tuple)) or len(shifts) != 4:
+            raise ValueError('请输入上、下两处的横纵偏移（共 4 个毫米数）。')
+        values = output_calibration(*shifts,paper)
+        with session._lock:
+            profile(dev,0,paper,values)
+        return dict(length=ruler_mm(paper), calibrated=True, shifts=values, source='manual')
     if action in ('print','export'):
         if action == 'export':
             if not path or Path(path).suffix.lower() != '.pdf':
@@ -985,16 +997,16 @@ def device_sheet(session, action, size, printer, path=None, measured=False):
     if action not in ('scan','import') or not measured:
         raise ValueError('请先确认测试纸横纵两条线的长度。')
     if action == 'import' and not path:
-        raise ValueError('请选择扫描后的校准纸。')
+        raise ValueError('请选择扫描或拍摄后的校准纸。')
     if action == 'import' and path.lower().endswith('.pdf'):
         import fitz
         with fitz.open(path) as pdf:
             if any('GradeDesk   TOP' in page.get_text() and not page.get_images() for page in pdf):
-                raise ValueError('这是未扫描的测试纸。请先打印并扫描，再导入扫描件。')
+                raise ValueError('这是未扫描的测试纸。请先打印并扫描或拍照，再导入。')
     pages = capture(session,paper,False) if action == 'scan' else load_pages(path)
-    values = read_calibration(pages,paper)
+    values, info = read_calibration_detail(pages,paper)
     with session._lock:
         if dev.get('scanner_profile') != session.local_preferences.devices.get('scanner_profile'):
             raise ValueError('扫描设备已变更，请重新校准。')
         profile(dev,0,paper,values)
-    return dict(result,calibrated=True,shifts=values)
+    return dict(result,calibrated=True,shifts=values,source=info.get('source'),rotated=info.get('rotated',0))

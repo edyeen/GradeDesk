@@ -106,6 +106,6 @@ Windows 版尚未签署发布者证书，Mac 版未经 Apple 公证。请核实�
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-部分回归测试依赖教师本机的私有样卷，缺少样卷时自动跳过。Windows 构建入口为 `Build_EXE.bat`。
+部分回归测试依赖教师本机的私有样卷，缺少样卷时自动跳过。Windows 构建入口为 `Build_EXE.bat`（经典版）或 `Build_Desktop_Win.bat`（Tauri 桌面版），macOS 为 `Build_Desktop_Mac.sh`。如需直接以纯 Python + Web 浏览器窗口模式运行，可在构建 `desktop/dist` 后执行 `python web_launcher.py`。
 
 项目源码按 [GNU AGPL-3.0-only](LICENSE) 发布。第三方组件遵循各自的授权条款。

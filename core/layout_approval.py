@@ -21,4 +21,8 @@ def approve(project):
         raise ValueError('还有题目没有有效的书写框，请先补画。')
     from core.layout import seed_layout
     seed_layout(qs)
+    for q in qs:
+        q['layout_confirmed']=True
+        if not q.get('native_multi_review') and not q.get('native_binding_conflict'):
+            q.pop('auto_layout_note',None)
     project['teacher_layout_approval']=signature(project)

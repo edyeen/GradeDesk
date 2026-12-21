@@ -23,6 +23,7 @@ def apply_manual_box(q, key, box, *, keep_read_region=False):
     if not keep_read_region and key != 'number_bbox':
         q.pop('read_region', None)
     q['layout_source'] = 'manual'
+    q['layout_confirmed'] = True
     q.pop('auto_layout_note', None)
     if key == 'write_box':
         q.pop('choice_slot_box', None)

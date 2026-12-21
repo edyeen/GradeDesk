@@ -31,6 +31,13 @@ class LayoutTests(unittest.TestCase):
         self.assertGreater(b[2],.42)
         self.assertLessEqual(b[2],.45)
 
+    def test_approve_marks_questions_layout_confirmed_and_clears_stale_note(self):
+        self.q['auto_layout_note']='未唯一匹配印刷题干，沿用AI候选区域，需检查'
+        approve(self.p)
+        self.assertTrue(approved(self.p))
+        self.assertTrue(self.q['layout_confirmed'])
+        self.assertNotIn('auto_layout_note',self.q)
+
 class MatchingTests(unittest.TestCase):
     students=[dict(id='a',number='5',name='林青'),dict(id='b',number='15',name='王晴')]
 

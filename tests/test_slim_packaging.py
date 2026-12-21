@@ -9,6 +9,25 @@ from core import ocr_setup, pinyin_lite, roster_matcher
 
 
 class SlimPackagingTests(unittest.TestCase):
+    def test_backend_smoke_uses_isolated_workspace_and_cleans_up(self):
+        from scripts.desktop_smoke import check_backend
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, 'tempdir', tmp):
+            root = Path(tmp)
+            with patch.dict(os.environ, {'GRADEDESK_LOG_DIR': str(root / 'real-logs'),
+                                         'LOCALAPPDATA': str(root / 'real-data')}):
+                result = check_backend([sys.executable, '-m', 'server.main'])
+            self.assertTrue(result['url'].startswith('http://127.0.0.1:'))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_backend_smoke_timeout_cleans_up_before_handshake(self):
+        from scripts.desktop_smoke import check_backend
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, 'tempdir', tmp):
+            with self.assertRaisesRegex(TimeoutError, '握手超时'):
+                check_backend([sys.executable, '-c', 'import time; time.sleep(10)'], timeout_seconds=.2)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_pinyin_lite_matches_common_names_and_non_hanzi(self):
         cases = {
             '王': 'wang',

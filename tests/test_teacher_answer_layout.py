@@ -132,9 +132,21 @@ class TeacherAnswerLayoutTests(unittest.TestCase):
         self.assertEqual(app.project['batches'][0]['count'],2)
         app.teacher_answers.set.assert_called_once_with(True)
 
-
     def test_existing_tf_checkpoint_does_not_trigger_unrelated_model_retry(self):
         from core.review_upgrade import pending_upgrade_rows
         result=dict(id='tf', verdict='needs_review', tf_status='pending',tf_reader_version=118)
         run=dict(registrations={'1':{}},coordinate_space='template',pipeline_version=118,results=[result])
         self.assertEqual(pending_upgrade_rows(run),[])
+
+    def test_detects_coloured_answers_ignores_cis_scanner_fringing_but_keeps_real_pen(self):
+        from core.teacher_layout import detects_coloured_answers
+        # Blank 300-DPI-like black printed worksheet with 1px pale blue/red CIS scanner fringing along text edges.
+        blank=np.full((1600,1200,3),255,np.uint8)
+        for y in (300,500,700,900,1100):
+            cv2.line(blank,(120,y),(600,y),(20,20,20),3)
+            blank[y-1,120:600]=(150,152,198)  # pale bluish CIS top fringe (b - max(r,g) = 46)
+            blank[y+3,120:600]=(196,154,150)  # pale reddish CIS bottom fringe (r - max(g,b) = 42)
+        self.assertFalse(detects_coloured_answers([encode(blank)]))
+        # Real red/blue teacher handwriting must still be detected.
+        im,_,_=fixture()
+        self.assertTrue(detects_coloured_answers([encode(im)]))

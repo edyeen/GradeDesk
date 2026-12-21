@@ -382,21 +382,29 @@ def read_roster(path):
 
 
 def reconcile_students(previous, incoming):
-    """Keep IDs for matching numbers and uniquely named students without a number."""
-    numbered = {unicodedata.normalize('NFKC', s['number']).casefold(): s['id'] for s in previous if s['number']}
+    """Prefer student numbers. Only fill missing numbers for unambiguous names."""
+    def number_key(student):
+        return unicodedata.normalize('NFKC', student['number']).casefold()
+
+    numbered = {number_key(s): s['id'] for s in previous if s['number']}
+    reserved = {number_key(s) for s in incoming if s['number']}
     previous_by_name = {}
     incoming_by_name = {}
     for students, counts in ((previous, previous_by_name), (incoming, incoming_by_name)):
         for student in students:
-            counts.setdefault(student['name'], []).append(student)
+            counts.setdefault(normalize_student_name(student['name']), []).append(student)
     result = []
     for s in incoming:
-        student_id = numbered.get(unicodedata.normalize('NFKC', s['number']).casefold()) if s['number'] else None
-        prior = previous_by_name.get(s['name'], [])
-        if (not s['number'] and len(prior) == 1 and not prior[0]['number']
-                and len(incoming_by_name[s['name']]) == 1):
-            student_id = prior[0]['id']
-        result.append({**s, 'id': student_id or uuid.uuid4().hex})
+        student_id = numbered.get(number_key(s))
+        number = s['number']
+        name = normalize_student_name(s['name'])
+        prior = previous_by_name.get(name, [])
+        if not student_id and name and len(prior) == len(incoming_by_name[name]) == 1:
+            old = prior[0]
+            if not old['number'] or (not number and number_key(old) not in reserved):
+                student_id = old['id']
+                number = number or old['number']
+        result.append({**s, 'number': number, 'id': student_id or uuid.uuid4().hex})
     return result
 
 

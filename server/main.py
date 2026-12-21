@@ -7,6 +7,8 @@ import socket
 import sys
 import uvicorn
 
+from core.app_log import configure_logging, format_exception_safe, get_logger
+from core.version import APP_VERSION
 from server.app import create_app
 
 
@@ -28,19 +30,40 @@ def main(argv: list[str] | None = None):
     parser.add_argument('--token', default=os.environ.get('GRADEDESK_SERVER_TOKEN'))
     args = parser.parse_args(argv)
 
+    configure_logging('backend', secret_tokens=(args.token,) if args.token else ())
+    log = get_logger('server.main')
+
     sock = _bind_socket(args.host, args.port)
     actual_host, actual_port = sock.getsockname()[:2]
-    app = create_app(data_dir=args.data_dir, token=args.token)
+    try:
+        app = create_app(data_dir=args.data_dir, token=args.token)
+    except Exception as exc:
+        log.error('后端应用初始化失败: %s', format_exception_safe(exc))
+        sock.close()
+        raise
+
+    log.info(
+        '后端启动就绪 version=%s listen=%s:%s frozen=%s custom_data_dir=%s',
+        APP_VERSION,
+        actual_host,
+        actual_port,
+        bool(getattr(sys, 'frozen', False)),
+        bool(args.data_dir),
+    )
 
     # Emit one machine-readable readiness line for the Tauri parent process.
     print(json.dumps({'ready': True, 'host': actual_host, 'port': actual_port}), flush=True)
 
-    config = uvicorn.Config(app, host=actual_host, port=actual_port, log_level='warning', access_log=False)
+    config = uvicorn.Config(app, host=actual_host, port=actual_port, log_config=None, log_level='warning', access_log=False)
     server = uvicorn.Server(config)
     try:
         server.run(sockets=[sock])
+    except Exception as exc:
+        log.error('后端服务运行异常退出: %s', format_exception_safe(exc))
+        raise
     finally:
         sock.close()
+        log.info('后端已停止')
 
 
 if __name__ == '__main__':

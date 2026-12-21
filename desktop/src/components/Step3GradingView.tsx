@@ -64,7 +64,8 @@ export function Step3GradingView({
   const [pendingClassId, setPendingClassId] = useState('');
   const [previewSub, setPreviewSub] = useState<{ index: number; name: string; pages: number } | null>(null);
   const [previewPage, setPreviewPage] = useState(0);
-  const [imgVersion, setImgVersion] = useState(0);
+  const [imgVersion, setImgVersion] = useState(() => Date.now());
+  const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
 
   const [busy, setBusy] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
@@ -851,7 +852,7 @@ export function Step3GradingView({
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2 min-w-0">
                               <img
-                                src={mediaUrl(backend, 'pending_front', rIdx, imgVersion)}
+                                src={mediaUrl(backend, 'pending_front', rIdx, mediaVer)}
                                 alt=""
                                 className="h-9 w-7 rounded border border-slate-200 object-cover"
                               />
@@ -886,7 +887,7 @@ export function Step3GradingView({
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 min-w-0">
                                 <img
-                                  src={mediaUrl(backend, 'pending_back', rIdx, imgVersion)}
+                                  src={mediaUrl(backend, 'pending_back', rIdx, mediaVer)}
                                   alt=""
                                   className="h-9 w-7 rounded border border-slate-200 object-cover"
                                 />
@@ -952,7 +953,7 @@ export function Step3GradingView({
             )}
             <div className="flex max-h-[65vh] items-center justify-center overflow-auto rounded-xl bg-slate-100 p-3">
               <img
-                src={submissionMediaUrl(backend, previewSub.index, previewPage, imgVersion)}
+                src={submissionMediaUrl(backend, previewSub.index, previewPage, mediaVer)}
                 alt={previewSub.name}
                 className="max-h-full max-w-full rounded bg-white shadow"
               />

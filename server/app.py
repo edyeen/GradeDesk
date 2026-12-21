@@ -2,13 +2,25 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 import secrets
+import threading
+import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from core.app_log import (
+    build_diagnostic_report,
+    configure_logging,
+    format_exception_safe,
+    get_logger,
+    log_dir,
+    read_recent_logs,
+)
+from core.native_dialog import pick_path as native_pick_path
 from core.platform_utils import open_path, open_print_settings
 from core.version import APP_VERSION
 from server.session import ProjectConflictError, WorkspaceSession
@@ -64,6 +76,18 @@ class EquipmentBody(BaseModel):
 
 class OpenPathBody(BaseModel):
     path: str
+
+
+class ExportDiagnosticBody(BaseModel):
+    path: str
+    lines: int = Field(default=200, ge=20, le=1000)
+
+
+class PickPathBody(BaseModel):
+    kind: str = 'file'
+    title: str = ''
+    extensions: list[str] = Field(default_factory=list)
+    default_name: str = ''
 
 
 class SetupImportBody(BaseModel):
@@ -202,6 +226,7 @@ class DeviceSheetBody(BaseModel):
     printer: str = ''
     path: str | None = None
     measured: bool = False
+    shifts: list[float] | None = None
 
 
 class PaperSetupBody(BaseModel):
@@ -236,7 +261,15 @@ class ExportLearningCsvBody(BaseModel):
     scope: str = '当前选择'
 
 
-def create_app(*, data_dir: str | Path | None = None, token: str | None = None) -> FastAPI:
+def create_app(
+    *,
+    data_dir: str | Path | None = None,
+    token: str | None = None,
+    static_dir: str | Path | None = None,
+    on_shutdown_request=None,
+) -> FastAPI:
+    configure_logging('backend', secret_tokens=(token,) if token else ())
+    req_log = get_logger('server.http')
     session = WorkspaceSession(data_dir=data_dir)
     tasks = TaskManager()
 
@@ -254,7 +287,8 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r'^(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)$',
+        allow_origins=['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost'],
+        allow_origin_regex=r'^(https?://(localhost|127\.0\.0\.1)(:\d+)?)$',
         allow_credentials=False,
         allow_methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allow_headers=['Authorization', 'Content-Type'],
@@ -262,7 +296,8 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
 
     @app.middleware('http')
     async def require_token(request: Request, call_next):
-        if token and not request.url.path.startswith('/ui/') and request.method != 'OPTIONS' and request.url.path != '/api/health':
+        started = time.monotonic()
+        if token and request.url.path.startswith('/api/') and request.method != 'OPTIONS' and request.url.path != '/api/health':
             header = request.headers.get('authorization', '')
             bearer = header[7:].strip() if header.lower().startswith('bearer ') else ''
             query_allowed = (
@@ -272,8 +307,27 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
             query_token = request.query_params.get('token', '') if query_allowed else ''
             supplied = bearer or query_token
             if not supplied or not secrets.compare_digest(supplied, token):
+                path = request.url.path if request.url.path in known_paths else '<unknown>'
+                req_log.warning('%s %s -> 401 (unauthorized)', request.method, path)
                 return JSONResponse(status_code=401, content={'detail': '未授权的本地请求'})
-        return await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            req_log.error(
+                '%s %s -> 500 (%.0fms) %s',
+                request.method,
+                getattr(request.scope.get('route'), 'path', '<unknown>'),
+                elapsed_ms,
+                format_exception_safe(exc),
+            )
+            raise
+        if response.status_code >= 400 and request.url.path != '/api/health':
+            path = getattr(request.scope.get('route'), 'path', '<unknown>')
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            log = req_log.error if response.status_code >= 500 else req_log.warning
+            log('%s %s -> %d (%.0fms)', request.method, path, response.status_code, elapsed_ms)
+        return response
 
     @app.exception_handler(ProjectConflictError)
     async def handle_project_conflict(_request: Request, exc: ProjectConflictError):
@@ -315,6 +369,66 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def system_open_print_settings():
         _run(open_print_settings)
         return {'ok': True}
+
+    @app.get('/api/system/logs')
+    def system_logs(lines: int = Query(default=200, ge=10, le=1000)):
+        return read_recent_logs(max_lines=lines)
+
+    @app.get('/api/system/logs/report')
+    def system_logs_report(lines: int = Query(default=160, ge=20, le=500)):
+        info = session.system_info()
+        report = build_diagnostic_report({'运行平台': info.get('platform', '')}, max_lines=lines)
+        return {'report': report}
+
+    @app.post('/api/system/logs/open')
+    def system_logs_open():
+        target = log_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        _run(lambda: open_path(target))
+        return {'ok': True, 'log_dir': str(target)}
+
+    @app.post('/api/system/logs/export')
+    def system_logs_export(body: ExportDiagnosticBody):
+        out_path = Path(body.path).expanduser()
+        info = session.system_info()
+        report = build_diagnostic_report({'运行平台': info.get('platform', '')}, max_lines=body.lines)
+
+        def _write():
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(report, encoding='utf-8-sig')
+            return {'ok': True, 'path': str(out_path)}
+
+        return _run(_write)
+
+    @app.post('/api/system/pick-path')
+    def system_pick_path(body: PickPathBody):
+        def _pick():
+            chosen = native_pick_path(
+                body.kind,  # type: ignore[arg-type]
+                title=body.title,
+                extensions=body.extensions,
+                default_name=body.default_name,
+            )
+            if body.kind == 'multiple':
+                paths = list(chosen or [])
+                return {'paths': paths, 'cancelled': not paths}
+            return {'path': chosen, 'cancelled': chosen is None}
+
+        return _run(_pick)
+
+    @app.post('/api/system/shutdown')
+    def system_shutdown():
+        def _stop():
+            with session._lock:
+                session._ensure_no_active_project_task('退出')
+                if any(t.status in ('pending', 'running') for t in tasks._tasks.values()):
+                    raise ProjectConflictError('仍有后台任务在运行，请等待完成或先取消后再退出。', code='task_busy')
+                session._persist_before_switch()
+            if callable(on_shutdown_request):
+                threading.Timer(0.15, on_shutdown_request).start()
+            return {'ok': True}
+
+        return _run(_stop)
 
     @app.get('/api/projects/state')
     def project_state():
@@ -401,7 +515,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
 
     @app.post('/api/settings/device-sheet')
     def device_sheet(body: DeviceSheetBody):
-        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured))
+        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts))
 
     @app.get('/api/settings/equipment')
     def get_equipment_settings():
@@ -437,23 +551,25 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def task_events(task_id: str):
         return StreamingResponse(tasks.iter_events(task_id), media_type='text/event-stream')
 
+    _media_headers = {'Cache-Control': 'no-store, no-cache, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0'}
+
     @app.get('/api/media/{kind}/{index}')
     def media_page(kind: str, index: int):
         if kind in ('pending_front', 'pending_back'):
             raw, media_type = _run(lambda: wf.read_extra_media(session, kind, index))
         else:
             raw, media_type = _run(lambda: session.page_image(kind, index))
-        return Response(content=raw, media_type=media_type, headers={'Cache-Control': 'no-store'})
+        return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/submission/{sub_index}/{page_index}')
     def media_submission_page(sub_index: int, page_index: int):
         raw, media_type = _run(lambda: wf.read_extra_media(session, 'submission', sub_index, page_index))
-        return Response(content=raw, media_type=media_type, headers={'Cache-Control': 'no-store'})
+        return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/review/{run_index}/{side}')
     def media_review_page(run_index: int, side: int):
         raw, media_type = _run(lambda: rp.review_page_image(session, run_index, side))
-        return Response(content=raw, media_type=media_type, headers={'Cache-Control': 'no-store'})
+        return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     # ── Step 1: Setup & Analyze ──
 
@@ -699,4 +815,11 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
             session, class_id=body.class_id, student_id=body.student_id, path=body.path, scope=body.scope,
         ))
 
+    if static_dir is not None:
+        dist_path = Path(static_dir)
+        if (dist_path / 'index.html').is_file():
+            app.mount('/', StaticFiles(directory=str(dist_path), html=True), name='web-ui')
+
+    # Authentication runs before routing. Only log literal registered paths at that point.
+    known_paths = {route.path for route in app.routes}
     return app

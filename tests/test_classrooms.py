@@ -9,6 +9,44 @@ from core.classrooms import (
 
 
 class ClassroomTests(unittest.TestCase):
+    def test_import_keeps_learning_history_when_a_unique_name_gains_or_omits_a_number(self):
+        from server.session import WorkspaceSession
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session = WorkspaceSession(root)
+        cid = session.create_class('示例班')['id']
+        first = session.update_students(cid, [{'name': '示例甲', 'number': ''}])['students'][0]
+        assignment = dict(assignment_id='a', class_id=cid, project_id='p', name='练习',
+                          date='2026-12-01', total_questions=1, source_summary='test')
+        record = dict(student_id=first['id'], student_name=first['name'], question_id='q1', ordinal=1,
+                      question_type='填空', prompt='示例', expected='甲', transcription='甲',
+                      is_blank=0, verdict='correct', error_tag='')
+        session.class_register.archive_batch(assignment, 'b', [record])
+
+        path = root / '名单.csv'
+        for rows in ('姓名,学号\n示 例 甲,001\n', '姓名\n示例甲\n'):
+            with self.subTest(rows=rows):
+                path.write_text(rows, encoding='utf-8-sig')
+                session.import_class_roster(cid, str(path))
+                session = WorkspaceSession(root)
+                current, = session.list_classes()[0]['students']
+                self.assertEqual((current['id'], current['number']), (first['id'], '001'))
+                result, = session.class_register.learning_records(cid, current['id'])
+                self.assertEqual(result['verdict'], 'correct')
+
+    def test_name_matching_cannot_override_a_number_or_merge_namesakes(self):
+        a = dict(id='a', name='示例甲', number='001')
+        b = dict(id='b', name='示例甲', number='002')
+        no_number = dict(name='示例甲', number='')
+        self.assertNotIn(reconcile_students([a, b], [no_number])[0]['id'], ('a', 'b'))
+        self.assertNotEqual(reconcile_students([a], [dict(no_number, number='002')])[0]['id'], 'a')
+        incoming = [dict(no_number, number='001'), dict(no_number, number='002')]
+        self.assertNotIn('a', {s['id'] for s in reconcile_students([dict(a, number='')], incoming)})
+        # A later numbered row takes precedence, even if the first row has the old name.
+        missing, numbered = reconcile_students([a], [no_number, dict(name='示例乙', number='００１')])
+        self.assertEqual(numbered['id'], 'a')
+        self.assertNotEqual(missing['id'], 'a')
+        self.assertEqual(missing['number'], '')
+
     def test_number_after_name_stays_in_its_own_roster(self):
         for header, row, expected in (
             (['姓名', '学号'], ['示例甲', '001'], [('示例甲', '001')]),

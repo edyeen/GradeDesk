@@ -168,6 +168,8 @@ export function Step4ReviewView({
   const [fastIdx, setFastIdx] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [placeMode, setPlaceMode] = useState(false);
+  const [imgVersion, setImgVersion] = useState(() => Date.now());
+  const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
 
   const [transDraft, setTransDraft] = useState('');
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
@@ -190,6 +192,7 @@ export function Step4ReviewView({
     try {
       const res = await api.getReviewState();
       setReview(res);
+      setImgVersion(Date.now());
       setRunIndex((prev) => {
         const wanted = keepRun !== undefined ? keepRun : prev;
         if (wanted !== null && res.runs.some((r) => r.run_index === wanted)) return wanted;
@@ -605,7 +608,7 @@ export function Step4ReviewView({
 
                 <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#DCE3E8]/60 p-4">
                   <FastCropPreview
-                    src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page)}
+                    src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer)}
                     crop={currentFastIssue.crop_rect}
                     markBox={currentFastIssue.mark_box}
                     targetBox={currentFastIssue.target_box}
@@ -848,7 +851,7 @@ export function Step4ReviewView({
                     }`}
                   >
                     <img
-                      src={reviewMediaUrl(backend, runIndex, side)}
+                      src={reviewMediaUrl(backend, runIndex, side, mediaVer)}
                       alt={`第 ${side} 面`}
                       draggable={false}
                       className="block h-auto w-full"

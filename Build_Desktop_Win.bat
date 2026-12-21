@@ -2,6 +2,8 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 set "PROJECT_DIR=%~dp0"
 set "VENV_PY=%PROJECT_DIR%.venv\Scripts\python.exe"
 set "DESKTOP_DIR=%PROJECT_DIR%desktop"
@@ -149,6 +151,9 @@ if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\
   --hidden-import server.review_print_ops ^
   --hidden-import core.pinyin_lite ^
   --hidden-import core.ocr_setup ^
+  --hidden-import core.app_log ^
+  --hidden-import core.native_dialog ^
+  --hidden-import core.scan_capture ^
   --add-data "%PROJECT_DIR%LICENSE;." ^
   --add-data "%PROJECT_DIR%subjects;subjects" ^
   --add-data "%PROJECT_DIR%assets;assets" ^

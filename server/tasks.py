@@ -6,6 +6,10 @@ from threading import Event, Lock
 import time
 import uuid
 
+from core.app_log import format_exception_safe, get_logger
+
+_LOG = get_logger('server.tasks')
+
 
 @dataclass
 class TaskRecord:
@@ -62,6 +66,8 @@ class TaskManager:
                 rec.changed_event.set()
 
         def runner():
+            started = time.monotonic()
+            _LOG.info('后台任务开始 kind=%s id=%s', kind, task_id[:8])
             with self._lock:
                 rec.status = 'running'
                 rec.message = '正在执行…'
@@ -69,10 +75,12 @@ class TaskManager:
                 rec.changed_event.set()
             try:
                 value = fn(report, rec.cancel_event)
+                elapsed = time.monotonic() - started
                 with self._lock:
                     if rec.cancel_event.is_set():
                         rec.status = 'cancelled'
                         rec.message = '已取消'
+                        _LOG.info('后台任务已取消 kind=%s id=%s elapsed=%.2fs', kind, task_id[:8], elapsed)
                     else:
                         rec.status = 'done'
                         if isinstance(value, dict) and (
@@ -103,11 +111,24 @@ class TaskManager:
                                 else '已完成'
                             )
                         rec.result = value
+                        _LOG.info('后台任务完成 kind=%s id=%s elapsed=%.2fs', kind, task_id[:8], elapsed)
                     rec.updated_at = time.time()
                     rec.changed_event.set()
             except Exception as exc:
+                elapsed = time.monotonic() - started
+                cancelled = rec.cancel_event.is_set()
+                if cancelled:
+                    _LOG.info('后台任务取消退出 kind=%s id=%s elapsed=%.2fs', kind, task_id[:8], elapsed)
+                else:
+                    _LOG.error(
+                        '后台任务失败 kind=%s id=%s elapsed=%.2fs error=%s',
+                        kind,
+                        task_id[:8],
+                        elapsed,
+                        format_exception_safe(exc),
+                    )
                 with self._lock:
-                    rec.status = 'cancelled' if rec.cancel_event.is_set() else 'error'
+                    rec.status = 'cancelled' if cancelled else 'error'
                     rec.error = str(exc)
                     rec.message = str(exc) or '任务执行失败'
                     rec.updated_at = time.time()

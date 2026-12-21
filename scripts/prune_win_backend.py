@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import argparse
-import json
+import os
 import shutil
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
-from urllib import request
 
 
 def pe_imported_dlls(path: Path) -> set[str]:
@@ -177,49 +175,13 @@ def prune_backend(backend_dir: Path, *, bundle_ocr: bool = False) -> dict[str, i
     return saved
 
 
-def smoke_test_sidecar(exe_path: Path, timeout_seconds: float = 12.0) -> dict:
-    """Launch gradedesk-backend.exe and verify handshake, /api/health, and /api/system/info."""
-    token = 'build-smoke-token'
-    proc = subprocess.Popen(
-        [str(exe_path), '--host', '127.0.0.1', '--port', '0', '--token', token],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdout is not None and proc.stderr is not None
-        line = proc.stdout.readline().strip()
-        if not line:
-            raise RuntimeError('sidecar exited early: ' + proc.stderr.read())
-        info = json.loads(line)
-        if not (info.get('ready') and info.get('port', 0) > 0):
-            raise RuntimeError(f'bad handshake: {info}')
-        base = f"http://{info['host']}:{info['port']}"
-        deadline = time.monotonic() + timeout_seconds
-        while time.monotonic() < deadline:
-            try:
-                with request.urlopen(base + '/api/health', timeout=2) as r:
-                    if r.status == 200:
-                        break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            raise RuntimeError('sidecar /api/health timeout')
-        req = request.Request(
-            base + '/api/system/info',
-            headers={'Authorization': f'Bearer {token}'},
-        )
-        with request.urlopen(req, timeout=5) as r:
-            data = json.loads(r.read().decode('utf-8'))
-        if len(data.get('steps', [])) != 5:
-            raise RuntimeError(f'unexpected system info: {data}')
-        return {'url': base, 'platform': data.get('platform')}
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+def smoke_test_sidecar(exe_path: Path, timeout_seconds: float | None = None) -> dict:
+    if __package__:
+        from . import desktop_smoke
+    else:
+        import desktop_smoke
+    timeout = desktop_smoke.STARTUP_TIMEOUT if timeout_seconds is None else timeout_seconds
+    return desktop_smoke.check_backend([str(exe_path)], timeout)
 
 
 def dir_size_bytes(path: Path) -> int:
@@ -237,11 +199,18 @@ def find_slim_wheel(wheels_dir: Path, *, py_tag: str | None = None, plat_tag: st
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Prune and verify GradeDesk Windows backend.')
-    parser.add_argument('backend_dir', type=Path, nargs='?', help='Path to PyInstaller backend output dir.')
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
+    parser = argparse.ArgumentParser(description='Prune and verify GradeDesk Windows package.')
+    parser.add_argument('backend_dir', type=Path, nargs='?', help='Path to PyInstaller output dir.')
     parser.add_argument('--find-wheel', type=Path, default=None, help='Print newest matching slim OpenCV wheel path.')
     parser.add_argument('--bundle-ocr', action='store_true', help='Keep bundled rapidocr/models.')
-    parser.add_argument('--smoke-test', action='store_true', help='Run live sidecar handshake check.')
+    parser.add_argument('--smoke-test', action='store_true', help='Run isolated desktop backend check.')
+    parser.add_argument('--startup-check', action='store_true', help='Run GradeDesk.exe --startup-check self-test.')
     args = parser.parse_args(argv)
 
     if args.find_wheel is not None:
@@ -261,7 +230,24 @@ def main(argv: list[str] | None = None) -> int:
     for k, v in sorted(saved.items(), key=lambda kv: -kv[1]):
         print(f'  - {k}: {v / 1024 / 1024:.2f} MB')
 
-    if args.smoke_test:
+    if args.startup_check:
+        exe = args.backend_dir / ('GradeDesk.exe' if sys.platform == 'win32' else 'GradeDesk')
+        env = dict(os.environ)
+        env['PYTHONUTF8'] = '1'
+        env['PYTHONIOENCODING'] = 'utf-8'
+        res = subprocess.run(
+            [str(exe), '--startup-check'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=env,
+            timeout=30,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f'startup-check failed ({res.returncode}): {res.stdout}\n{res.stderr}')
+        print(res.stdout.strip())
+    elif args.smoke_test:
         exe = args.backend_dir / ('gradedesk-backend.exe' if sys.platform == 'win32' else 'gradedesk-backend')
         res = smoke_test_sidecar(exe)
         print(f"Sidecar smoke test passed: {res['url']} (platform={res['platform']})")

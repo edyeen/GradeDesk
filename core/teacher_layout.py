@@ -148,10 +148,28 @@ def is_teacher_page(page):
     return bool(page.get('teacher_layout') or page.get('report_teacher_sheet'))
 
 
+def _strong_colour_ink(image):
+    """Suppress thin CIS-scanner RGB fringing around black printed text."""
+    r,g,b=image.astype(np.int16).transpose(2,0,1)
+    mx=np.maximum(np.maximum(r,g),b)
+    mn=np.minimum(np.minimum(r,g),b)
+    dr=r-np.maximum(g,b)
+    db=b-np.maximum(r,g)
+    raw=((dr>42)&(r>90)&(dr>0.34*r)) | ((db>42)&(b>85)&(db>0.34*b))
+    if not raw.any():return raw
+    neutral_dark=(mx<130)&((mx-mn)<28)
+    near_print=cv2.dilate(neutral_dark.astype(np.uint8),np.ones((5,5),np.uint8))>0
+    vivid=((dr>55)&(dr>0.48*r)) | ((db>55)&(db>0.48*b))
+    cleaned=raw & (~near_print | vivid)
+    if min(image.shape[:2])>=1200:
+        cleaned=cv2.morphologyEx(cleaned.astype(np.uint8),cv2.MORPH_OPEN,np.ones((2,2),np.uint8))>0
+    return cleaned
+
+
 def detects_coloured_answers(pages):
     for page in pages:
         if page.get('paper_reference') or page.get('reference_kind'):continue
-        boxes=handwritten_boxes(colour_ink(decode(page)))
+        boxes=handwritten_boxes(_strong_colour_ink(decode(page)))
         if len([b for b in boxes if b[1]>=.14 and b[2]-b[0]<.45])>=3:return True
     return False
 

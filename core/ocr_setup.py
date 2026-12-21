@@ -6,7 +6,10 @@ import os
 from pathlib import Path
 from typing import Any
 
+from core.app_log import format_exception_safe, get_logger
+
 _MODEL_KINDS = ('det', 'rec', 'cls')
+_LOG = get_logger('core.ocr')
 
 
 def ocr_model_dir() -> Path:
@@ -64,14 +67,20 @@ def create_rapidocr(extra_params: dict[str, Any] | None = None):
         'EngineConfig.onnxruntime.intra_op_num_threads': 2,
         'EngineConfig.onnxruntime.inter_op_num_threads': 1,
     }
-    params.update(find_local_models())
+    local_models = find_local_models()
+    params.update(local_models)
     if extra_params:
         params.update(extra_params)
+    if len(local_models) == len(_MODEL_KINDS):
+        _LOG.info('初始化本地 RapidOCR：命中已有缓存模型 (%s)', ', '.join(sorted(local_models)))
+    else:
+        _LOG.info('初始化本地 RapidOCR：缺少本地模型（已命中 %d/3），首次推理将按需下载至 %s', len(local_models), model_dir)
     return RapidOCR(params=params)
 
 
 def wrap_ocr_error(exc: Exception) -> OSError:
     """Normalize RapidOCR download/load exceptions into OSError for graceful fallback."""
+    _LOG.warning('本地 OCR 不可用: %s', format_exception_safe(exc))
     if isinstance(exc, OSError):
         return exc
     return OSError(f'本地 OCR 模型不可用（首次使用需联网自动下载，或将模型放入 {ocr_model_dir()}）：{exc}')

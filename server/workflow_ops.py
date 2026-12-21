@@ -815,7 +815,7 @@ def capture(session,paper,duplex):
     if sys.platform == 'darwin':
         raise ValueError('Mac 请先用「图像捕捉」或扫描仪软件扫描，再导入 PDF 或图片。')
     import threading
-    from core.workflow import Workflow
+    from core.scan_capture import capture_scan
     from core.hanvon_webscan import PROFILE
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
@@ -823,7 +823,7 @@ def capture(session,paper,duplex):
         settings=dict(session.local_preferences.devices)
         if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
     try:
-        return Workflow._capture(settings,paper,lambda msg:setattr(session,'scan_message',msg),duplex,event)
+        return capture_scan(settings,paper,lambda msg:setattr(session,'scan_message',msg),duplex,event)
     finally:
         with session._lock:session.scan_stop=None
 

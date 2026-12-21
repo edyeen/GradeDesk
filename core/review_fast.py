@@ -15,7 +15,10 @@ try:
 except ImportError:
     ImageTk = None
 
-from core import theme
+try:
+    from core import theme
+except ImportError:
+    theme = None
 from core.batching import latest_runs
 from core.layout import review_issue
 from core.image_store import cached_rgb

@@ -27,6 +27,20 @@ class TestPaperOrder(unittest.TestCase):
         self.assertGreater(rows[0]['mark_box'][0],.2)
         for item in rows[2:]:self.assertEqual(item['mark_box'],[.2,.3,.4,.35])
 
+    def test_print_plan_preserves_displayed_mark_box_wysiwyg(self):
+        import numpy as np
+        from core.batching import print_plan
+        from core.geometry import encode
+        page=dict(encode(np.full((297,210,3),255,np.uint8)),pdf_mm=[210,297])
+        q=dict(id='q1',page=1,write_box=[0.24,0.71,0.40,0.76])
+        tight_box=[0.236,0.722,0.283,0.747]
+        run=dict(submission=0,revision=1,coordinate_space='template',registrations={'1':{'alignment_checked':True}},
+                 results=[dict(id='q1',page=1,verdict='incorrect',reviewed=True,mark_box=tight_box[:])])
+        project=dict(revision=1,settings={'paper':[210,297]},blank=[page],questions=[q],
+                     submissions=[dict(id='s1',name='001',batch_id='b',mapping=[1],pages=[page])],runs=[run])
+        plan=print_plan(project,'b',1,require_calibration=False)
+        self.assertEqual(plan[0]['rows'][0]['mark_box'],tight_box)
+
     def test_symbol_size(self):
         from core.marks import symbol_box,mark_options
         opts=mark_options(dict(tick='长尾勾',check_pct=50,wrong_pct=150))

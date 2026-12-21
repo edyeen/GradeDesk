@@ -588,3 +588,19 @@ export interface ClassLearningSummary {
   }[];
   wrong_items: LearningWrongItem[];
 }
+
+export interface LogFileEntry {
+  name: string;
+  size_bytes: number;
+  updated_at: string;
+}
+
+export interface LogsSnapshot {
+  log_dir: string;
+  log_dir_display: string;
+  files: LogFileEntry[];
+  entries: {
+    backend: string[];
+    launcher: string[];
+  };
+}

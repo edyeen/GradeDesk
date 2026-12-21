@@ -122,7 +122,9 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
         else:
             raise ValueError('旧版结果使用扫描坐标，请重新批改此批次以使用固定模板打印')
         output_rows=copy.deepcopy(rows)
-        corner_marks(project,run,output_rows)
+        missing=[r for r in output_rows if not valid_box(r.get('mark_box'))]
+        if missing:
+            corner_marks(project,run,missing)
         plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':output_rows,
                       'scan':s['pages'][s['mapping'].index(side)],'projection':projection})
     return list(reversed(plans)) if reverse else plans

@@ -264,7 +264,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           </fieldset>
           <DeviceCalibration key={JSON.stringify([paperPreset,customW,customH,printerName])}
             size={paperPreset==='__custom__' ? customW+'x'+customH : info.papers[paperPreset]?.join('x') || ''}
-            printer={printerName.trim()} setBusy={setCalBusy} />
+            printer={printerName.trim()} platform={info.platform} setBusy={setCalBusy} />
         </div>
       ) : (
         <div className="space-y-4">

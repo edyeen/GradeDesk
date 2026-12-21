@@ -2,7 +2,7 @@ import unittest,tempfile
 from unittest.mock import patch
 from pathlib import Path
 import fitz,numpy as np,cv2
-from core.paper_setup import make_sheet,measure,select_sheets,combine,profile
+from core.paper_setup import make_sheet,measure,measure_with_info,select_sheets,combine,profile
 from core.print_calibration import command_point
 
 class TestPaper(unittest.TestCase):
@@ -99,3 +99,126 @@ class SharedCalibration(unittest.TestCase):
    s['print_geometry']={'1':dict(paper=paper,printer='p',shifts=a[:4])}
    self.assertEqual(saved_calibration(s,1,paper),a[:4])
    self.assertEqual(saved_calibration(s,2,paper),b)
+
+class PhonePhotoCalibration(unittest.TestCase):
+ @staticmethod
+ def _render_shifted(paper,shift_top,shift_bot,dpi=200):
+  with tempfile.TemporaryDirectory() as folder,patch('core.paper_setup.default_print_dir',return_value=Path(folder)):
+   with fitz.open(make_sheet(paper)) as doc:
+    pix=doc[0].get_pixmap(dpi=dpi)
+    arr=np.frombuffer(pix.samples,np.uint8).reshape(pix.height,pix.width,3).copy()
+  w,h=paper
+  px_mm=arr.shape[1]/w
+  y0,y1=35.0,h-35.0
+  sy=1.0+(shift_bot[1]-shift_top[1])/(y1-y0)
+  ty=shift_top[1]-(sy-1.0)*y0
+  kx=(shift_bot[0]-shift_top[0])/(y1-y0)
+  tx=shift_top[0]-kx*y0
+  M=np.float32([[1.0,kx,tx*px_mm],[0.0,sy,ty*px_mm]])
+  return cv2.warpAffine(arr,M,(arr.shape[1],arr.shape[0]),borderValue=(255,255,255))
+
+ @staticmethod
+ def _phone_photo(sheet,canvas_wh=(1200,1600),desk_rgb=(160,128,94),
+                  quad_norm=((0.14,0.10),(0.86,0.13),(0.89,0.89),(0.11,0.87)),
+                  shadow=True,rot_k=0,finger=False):
+  W,H=canvas_wh
+  bg=np.full((H,W,3),desk_rgb,dtype=np.uint8)
+  sh,sw=sheet.shape[:2]
+  src=np.float32([[0,0],[sw-1,0],[sw-1,sh-1],[0,sh-1]])
+  dst=np.float32([[x*W,y*H] for x,y in quad_norm])
+  M=cv2.getPerspectiveTransform(src,dst)
+  warped=cv2.warpPerspective(sheet,M,(W,H),flags=cv2.INTER_LINEAR,borderValue=(0,0,0))
+  mask=cv2.warpPerspective(np.full((sh,sw),255,np.uint8),M,(W,H),flags=cv2.INTER_NEAREST,borderValue=0)
+  warped=np.clip(warped.astype(np.float32)*0.80+46.0,0,255).astype(np.uint8)
+  out=bg.copy()
+  out[mask>0]=warped[mask>0]
+  if finger:
+   cv2.ellipse(out,(int(W*0.13),int(H*0.50)),(int(W*0.09),int(H*0.14)),0,0,360,(195,150,125),-1)
+  if shadow:
+   yy,xx=np.mgrid[0:H,0:W]
+   sh_map=0.60+0.40/(1.0+np.exp(-(xx/W*1.3+yy/H*0.9-0.95)*5.5))
+   out=np.clip(out.astype(np.float32)*sh_map[:,:,None],0,255).astype(np.uint8)
+  if rot_k:
+   out=np.rot90(out,rot_k).copy()
+  return out
+
+ def test_phone_photos_tilted_shadowed_rotated_and_occluded(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0))
+  expected=[1.5,-2.0,1.0,-1.0]
+  scenarios=[
+   dict(desk_rgb=(165,132,98),shadow=True),
+   dict(desk_rgb=(42,44,48),quad_norm=((0.22,0.20),(0.76,0.22),(0.78,0.78),(0.20,0.76)),rot_k=1),
+   dict(desk_rgb=(150,120,90),quad_norm=((0.22,0.14),(0.78,0.14),(0.92,0.90),(0.08,0.90))),
+   dict(desk_rgb=(140,110,85),finger=True),
+   dict(desk_rgb=(120,95,70),rot_k=2),
+  ]
+  for idx,kw in enumerate(scenarios):
+   with self.subTest(case=idx):
+    vals,info=measure_with_info(self._phone_photo(sheet,**kw),paper)
+    self.assertEqual(info['source'],'photo')
+    self.assertTrue(np.allclose(vals[:4],expected,atol=0.55),vals)
+
+ def test_phone_photo_large_shift_and_landscape_scan(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(12.0,-10.0),(11.5,-9.0))
+  vals,info=measure_with_info(self._phone_photo(sheet,shadow=False),paper)
+  self.assertEqual(info['source'],'photo')
+  self.assertTrue(np.allclose(vals[:4],[12.0,-10.0,11.5,-9.0],atol=0.6),vals)
+  vals_rot,info_rot=measure_with_info(cv2.rotate(sheet,cv2.ROTATE_90_CLOCKWISE),paper)
+  self.assertEqual(info_rot['source'],'scan')
+  self.assertIn(info_rot['rotated'],(90,270))
+  self.assertTrue(np.allclose(vals_rot[:4],[12.0,-10.0,11.5,-9.0],atol=0.45),vals_rot)
+
+ def test_phone_photo_missing_edge_explains_which_side(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(0.0,0.0),(0.0,0.0))
+  cropped=self._phone_photo(sheet,quad_norm=((0.10,0.08),(0.90,0.08),(0.92,1.06),(0.08,1.06)),shadow=False)
+  with self.assertRaisesRegex(ValueError,'下边'):
+   measure_with_info(cropped,paper)
+
+ def test_page_ratio_does_not_turn_desk_margins_into_printer_offsets(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0),dpi=127)
+  for x,y,rot in ((.012,.012,0),(.012,.012,1),(0,.025,0)):
+   with self.subTest(margins=(x,y),rotation=rot):
+    photo=self._phone_photo(sheet,canvas_wh=(1050,1485),shadow=False,rot_k=rot,
+                            quad_norm=((x,y),(1-x,y),(1-x,1-y),(x,1-y)))
+    vals,info=measure_with_info(photo,paper)
+    self.assertEqual(info['source'],'photo')
+    self.assertTrue(np.allclose(vals[:4],[1.5,-2,1,-1],atol=.55),vals)
+  vals,info=measure_with_info(sheet,paper)
+  self.assertEqual(info['source'],'scan')
+  self.assertTrue(np.allclose(vals[:4],[1.5,-2,1,-1],atol=.3),vals)
+
+ def test_cropped_edge_must_not_be_used_as_a_paper_corner(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0),dpi=127)
+  for bottom in (1.01,1.02,1.03):
+   with self.subTest(bottom=bottom):
+    photo=self._phone_photo(sheet,canvas_wh=(1050,1485),shadow=False,
+                            quad_norm=((.075,.075),(.925,.075),(.925,bottom),(.075,bottom)))
+    with self.assertRaisesRegex(ValueError,'下边'):
+     measure_with_info(photo,paper)
+
+ def test_phone_photo_tight_and_flush_edges_at_074_ratio(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0))
+  W,H=1480,2000  # ratio 0.74
+  p_w,p_h=round(210*6.58),round(297*6.58)
+  sh,sw=sheet.shape[:2]
+  src=np.float32([[0,0],[sw-1,0],[sw-1,sh-1],[0,sh-1]])
+  for off in (10,0):
+   bg=np.full((H,W,3),(150,120,90),dtype=np.uint8)
+   dst=np.float32([[off,off],[off+p_w,off+2],[off+p_w+2,off+p_h],[off,off+p_h]])
+   M=cv2.getPerspectiveTransform(src,dst)
+   warped=cv2.warpPerspective(sheet,M,(W,H))
+   mask=cv2.warpPerspective(np.full((sh,sw),255,np.uint8),M,(W,H),flags=cv2.INTER_NEAREST)
+   bg[mask>0]=warped[mask>0]
+   vals,info=measure_with_info(bg,paper)
+   self.assertEqual(info['source'],'photo')
+   self.assertTrue(np.allclose(vals[:4],[1.5,-2.0,1.0,-1.0],atol=0.5),vals)
+  flush_crop=cv2.resize(sheet,(W,H),interpolation=cv2.INTER_AREA)
+  vals_f,info_f=measure_with_info(flush_crop,paper)
+  self.assertEqual(info_f['source'],'photo')
+  self.assertTrue(np.allclose(vals_f[:4],[1.5,-2.0,1.0,-1.0],atol=0.6),vals_f)

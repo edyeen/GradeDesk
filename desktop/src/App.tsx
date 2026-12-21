@@ -3,21 +3,32 @@ import {
   AlertCircle,
   Check,
   Circle,
+  FileText,
   FolderOpen,
   GraduationCap,
   Home,
   Loader2,
+  Power,
   Save,
   SaveAll,
   Settings,
   Sparkles,
   Users,
 } from 'lucide-react';
-import { ApiError, api, getBackendConfig, pickOpenFile, pickSaveFile, waitForBackend } from './api';
+import {
+  ApiError,
+  api,
+  getBackendConfig,
+  isStandaloneWebRuntime,
+  pickOpenFile,
+  pickSaveFile,
+  waitForBackend,
+} from './api';
 import { ClassModal } from './components/ClassModal';
 import { EquipmentModal } from './components/EquipmentModal';
 import { HomeView } from './components/HomeView';
 import { LearningModal } from './components/LearningModal';
+import { LogsModal } from './components/LogsModal';
 import { Modal } from './components/Modal';
 import { ModelsModal } from './components/ModelsModal';
 import { Step1SetupView } from './components/Step1SetupView';
@@ -46,6 +57,8 @@ export default function App() {
   const [learningOpen, setLearningOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [equipmentOpen, setEquipmentOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [stopped, setStopped] = useState(false);
   const [conflict, setConflict] = useState<{
     message: string;
     code?: string;
@@ -205,6 +218,31 @@ export default function App() {
     });
   }
 
+  async function handleShutdown() {
+    await withBusy(async () => {
+      await api.shutdown();
+      setStopped(true);
+      window.setTimeout(() => {
+        try {
+          window.close();
+        } catch {
+          // browsers may block closing tabs not opened by script
+        }
+      }, 250);
+    });
+  }
+
+  if (stopped) {
+    return (
+      <div className="flex h-full items-center justify-center bg-[#F6F8FA] p-8">
+        <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-7 text-center shadow-lg">
+          <h1 className="text-base font-semibold text-slate-900">纸羽本地服务已安全退出</h1>
+          <p className="mt-2.5 text-sm text-slate-600">当前进度与草稿已保存，你可以直接关闭此窗口。</p>
+        </div>
+      </div>
+    );
+  }
+
   if (bootError) {
     return (
       <div className="flex h-full items-center justify-center bg-[#F6F8FA] p-8">
@@ -214,13 +252,18 @@ export default function App() {
             <h1 className="text-base font-semibold">无法连接本地 Python 核心引擎</h1>
           </div>
           <p className="mt-3 text-sm leading-relaxed text-slate-600">{bootError}</p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="mt-5 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
-          >
-            重试连接
-          </button>
+          <p className="mt-2 text-xs text-slate-500">
+            如持续无法启动，请检查本机日志目录（macOS: ~/.cache/GradeDesk/logs，Windows: %LOCALAPPDATA%\GradeDesk\logs）。
+          </p>
+          <div className="mt-5 flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+            >
+              重试连接
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -337,6 +380,25 @@ export default function App() {
             <Settings className="h-4 w-4 text-[#9AB2B8]" />
             设备与样式设置
           </button>
+          <button
+            type="button"
+            onClick={() => setLogsOpen(true)}
+            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
+          >
+            <FileText className="h-4 w-4 text-[#9AB2B8]" />
+            运行日志与诊断
+          </button>
+          {isStandaloneWebRuntime() && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleShutdown()}
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white disabled:opacity-50"
+            >
+              <Power className="h-4 w-4 text-[#9AB2B8]" />
+              安全退出服务
+            </button>
+          )}
         </div>
       </aside>
 
@@ -531,6 +593,11 @@ export default function App() {
         info={info}
         onClose={() => setEquipmentOpen(false)}
         onSaved={refreshAll}
+        onNotify={notify}
+      />
+      <LogsModal
+        open={logsOpen}
+        onClose={() => setLogsOpen(false)}
         onNotify={notify}
       />
       <Modal

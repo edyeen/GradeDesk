@@ -131,6 +131,9 @@ mkdir -p "$DESKTOP_DIR/src-tauri/resources"
     --hidden-import server.review_print_ops \
     --hidden-import core.pinyin_lite \
     --hidden-import core.ocr_setup \
+    --hidden-import core.app_log \
+    --hidden-import core.native_dialog \
+    --hidden-import core.scan_capture \
     --add-data "$PROJECT_DIR/LICENSE:." \
     --add-data "$PROJECT_DIR/subjects:subjects" \
     --add-data "$PROJECT_DIR/assets:assets" \
@@ -187,45 +190,8 @@ codesign --force --sign - "$RES_BACKEND_DIR/gradedesk-backend" >/dev/null 2>&1 |
 
 echo ">>> 瘦身后后端体积：$(du -sh "$RES_BACKEND_DIR" | awk '{print $1}')"
 
-echo ">>> [4/5] 验证独立后端 sidecar 握手与 /api/health..."
-"$VENV_PY" - "$RES_BACKEND_DIR/gradedesk-backend" <<'PY'
-import json, subprocess, sys, time
-from urllib import request
-
-exe = sys.argv[1]
-proc = subprocess.Popen(
-    [exe, "--host", "127.0.0.1", "--port", "0", "--token", "build-smoke-token"],
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-)
-try:
-    line = proc.stdout.readline().strip()
-    if not line:
-        raise RuntimeError("sidecar exited early: " + proc.stderr.read())
-    info = json.loads(line)
-    assert info.get("ready") and info.get("port", 0) > 0, f"bad handshake: {info}"
-    base = f"http://{info['host']}:{info['port']}"
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        try:
-            with request.urlopen(base + "/api/health", timeout=2) as r:
-                if r.status == 200:
-                    break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        raise RuntimeError("sidecar /api/health timeout")
-    req = request.Request(base + "/api/system/info", headers={"Authorization": "Bearer build-smoke-token"})
-    with request.urlopen(req, timeout=3) as r:
-        data = json.loads(r.read().decode("utf-8"))
-        assert len(data.get("steps", [])) == 5, "unexpected system info"
-    print(f"Sidecar 自检通过：{base} (platform={data.get('platform')})")
-finally:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-PY
+echo ">>> [4/5] 隔离验证独立后端握手、桌面来源与工作目录..."
+"$VENV_PY" "$PROJECT_DIR/scripts/desktop_smoke.py" "$RES_BACKEND_DIR/gradedesk-backend"
 
 echo ">>> [5/5] 构建独立版 macOS Tauri .app 与 .dmg..."
 BUNDLES="${GRADEDESK_MAC_BUNDLES:-app,dmg}"

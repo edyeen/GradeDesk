@@ -8,6 +8,7 @@ import type {
   DeviceDetection,
   DraftInfo,
   EquipmentConfig,
+  LogsSnapshot,
   MarkOptions,
   ModelDiscoverResult,
   ModelFields,
@@ -29,10 +30,15 @@ import type {
   WorkspaceState,
 } from './types';
 
+const TOKEN_STORAGE_KEY = 'gradedesk_local_token';
 let cachedConfig: BackendConfig | null = null;
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function isStandaloneWebRuntime(): boolean {
+  return !isTauriRuntime() && !(typeof window !== 'undefined' && Boolean((window as any).pywebview?.api));
 }
 
 export async function getBackendConfig(): Promise<BackendConfig> {
@@ -41,9 +47,31 @@ export async function getBackendConfig(): Promise<BackendConfig> {
     cachedConfig = await invoke<BackendConfig>('get_backend_config');
     return cachedConfig;
   }
-  if(location.hash.startsWith('#local=')){
-    cachedConfig={url:location.origin,token:location.hash.slice(7)};
-    return cachedConfig;
+  if (typeof window !== 'undefined') {
+    if (window.location.hash.startsWith('#local=')) {
+      const token = window.location.hash.slice(7);
+      try {
+        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+      } catch {
+        // ignore restricted storage contexts
+      }
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {
+        // ignore history restrictions
+      }
+      cachedConfig = { url: window.location.origin, token };
+      return cachedConfig;
+    }
+    try {
+      const saved = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+      if (saved) {
+        cachedConfig = { url: window.location.origin, token: saved };
+        return cachedConfig;
+      }
+    } catch {
+      // ignore restricted storage contexts
+    }
   }
   const url = import.meta.env.VITE_BACKEND_URL || 'http://127.0.0.1:8765';
   const token = import.meta.env.VITE_BACKEND_TOKEN || '';
@@ -177,6 +205,15 @@ export const api = {
   detectDevices: () => request<DeviceDetection>('/api/system/devices/detect', { method: 'POST' }),
   openPath: (path: string) => request<{ ok: boolean }>('/api/system/open-path', { method: 'POST', body: JSON.stringify({ path }) }),
   openPrintSettings: () => request<{ ok: boolean }>('/api/system/open-print-settings', { method: 'POST' }),
+  systemLogs: (lines = 200) => request<LogsSnapshot>(`/api/system/logs?lines=${lines}`),
+  diagnosticReport: (lines = 160) => request<{ report: string }>(`/api/system/logs/report?lines=${lines}`),
+  openLogDir: () => request<{ ok: boolean; log_dir: string }>('/api/system/logs/open', { method: 'POST' }),
+  exportDiagnostics: (path: string, lines = 200) =>
+    request<{ ok: boolean; path: string }>('/api/system/logs/export', {
+      method: 'POST',
+      body: JSON.stringify({ path, lines }),
+    }),
+  shutdown: () => request<{ ok: boolean }>('/api/system/shutdown', { method: 'POST' }),
 
   projectState: () => request<WorkspaceState>('/api/projects/state'),
   recentProjects: () => request<{ items: RecentProject[] }>('/api/projects/recent'),
@@ -417,9 +454,16 @@ export const api = {
     }),
   confirmPrintJob: (jobId: string) =>
     request<{ print: PrintState; state: WorkspaceState }>(`/api/print/jobs/${jobId}/confirm`, { method: 'POST' }),
-  deviceSheet: (action:string,paper:string,printer:string,path?:string|null,measured=false) =>
-    request<{length:number;calibrated:boolean;shifts?:number[]}>('/api/settings/device-sheet', {
-      method:'POST',body:JSON.stringify({action,paper,printer,path,measured}),
+  deviceSheet: (
+    action:string,
+    paper:string,
+    printer:string,
+    path?:string|null,
+    measured=false,
+    shifts?:[number,number,number,number]|null,
+  ) =>
+    request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
+      method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts}),
     }),
   paperSetup: (action: string, side: number, batch_id: string, path?: string | null) =>
     request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {
@@ -463,51 +507,74 @@ export const api = {
 };
 
 export async function pickFolder(title: string): Promise<string | null> {
-  if (!isTauriRuntime()) {
-    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('folder','');
-    return window.prompt(`${title}（请输入文件夹路径）`);
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({ title, directory: true, multiple: false });
+    return typeof selected === 'string' ? selected : null;
   }
-  const selected = await dialogOpen({ title, directory: true, multiple: false });
-  return typeof selected === 'string' ? selected : null;
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('folder', '');
+  }
+  const res = await request<{ path: string | null }>('/api/system/pick-path', {
+    method: 'POST',
+    body: JSON.stringify({ kind: 'folder', title }),
+  });
+  return res.path ?? null;
 }
 
 export async function pickOpenFile(title: string, extensions: string[]): Promise<string | null> {
-  if (!isTauriRuntime()) {
-    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('file','');
-    return window.prompt(`${title}（请输入完整文件路径）`);
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({
+      title,
+      multiple: false,
+      filters: [{ name: title, extensions }],
+    });
+    return typeof selected === 'string' ? selected : null;
   }
-  const selected = await dialogOpen({
-    title,
-    multiple: false,
-    filters: [{ name: title, extensions }],
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('file', '');
+  }
+  const res = await request<{ path: string | null }>('/api/system/pick-path', {
+    method: 'POST',
+    body: JSON.stringify({ kind: 'file', title, extensions }),
   });
-  return typeof selected === 'string' ? selected : null;
+  return res.path ?? null;
 }
 
 export async function pickOpenFiles(title: string, extensions: string[]): Promise<string[]> {
-  if (!isTauriRuntime()) {
-    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('multiple','');
-    const raw = window.prompt(`${title}（多个路径请用逗号分隔）`);
-    return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({
+      title,
+      multiple: true,
+      filters: [{ name: title, extensions }],
+    });
+    if (Array.isArray(selected)) return selected;
+    return typeof selected === 'string' ? [selected] : [];
   }
-  const selected = await dialogOpen({
-    title,
-    multiple: true,
-    filters: [{ name: title, extensions }],
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('multiple', '');
+  }
+  const res = await request<{ paths: string[] }>('/api/system/pick-path', {
+    method: 'POST',
+    body: JSON.stringify({ kind: 'multiple', title, extensions }),
   });
-  if (Array.isArray(selected)) return selected;
-  return typeof selected === 'string' ? [selected] : [];
+  return Array.isArray(res.paths) ? res.paths : [];
 }
 
 export async function pickSaveFile(title: string, defaultPath: string, extensions: string[]): Promise<string | null> {
-  if (!isTauriRuntime()) {
-    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('save',defaultPath);
-    return window.prompt(`${title}（请输入保存文件路径）`, defaultPath);
+  if (isTauriRuntime()) {
+    const selected = await dialogSave({
+      title,
+      defaultPath,
+      filters: [{ name: title, extensions }],
+    });
+    return typeof selected === 'string' ? selected : null;
   }
-  const selected = await dialogSave({
-    title,
-    defaultPath,
-    filters: [{ name: title, extensions }],
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('save', defaultPath);
+  }
+  const res = await request<{ path: string | null }>('/api/system/pick-path', {
+    method: 'POST',
+    body: JSON.stringify({ kind: 'save', title, default_name: defaultPath, extensions }),
   });
-  return typeof selected === 'string' ? selected : null;
+  return res.path ?? null;
 }

@@ -37,7 +37,8 @@ export function Step1SetupView({
   const [teacherAnswers, setTeacherAnswers] = useState(false);
   const [activeTab, setActiveTab] = useState<'blank' | 'context'>('blank');
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [imgVersion, setImgVersion] = useState(0);
+  const [imgVersion, setImgVersion] = useState(() => Date.now());
+  const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
   const [pasted,setPasted]=useState("");
   const [busy, setBusy] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
@@ -462,7 +463,7 @@ export function Step1SetupView({
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[#DCE3E8]/60 p-4">
                 {current && (
                   <img onContextMenu={e=>{e.preventDefault();if(!busy&&!task)void handleDelete(activeTab,current.index)}}
-                    src={mediaUrl(backend, activeTab, current.index, imgVersion)}
+                    src={mediaUrl(backend, activeTab, current.index, mediaVer)}
                     alt={current.name}
                     className="max-h-full max-w-full rounded-lg bg-white object-contain shadow-md"
                   />

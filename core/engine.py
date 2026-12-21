@@ -2,7 +2,7 @@
 import base64, copy, io, json, math, time, urllib.request, urllib.error
 from core.image_store import image_base64, image_mime, pdf_image_bytes
 import fitz
-from PIL import Image
+from PIL import Image, ImageOps
 from core.marks import CHECK_VERDICTS, DECIDED, init_mark,check_points,partial_slash_points,valid_box
 
 PROVIDERS = {
@@ -148,13 +148,30 @@ def pdf_pages(data,name):
   result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pix.tobytes('png')).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
  return result
 
+def _open_image_bytes(data, path):
+ try:
+  im=Image.open(io.BytesIO(data));im.load()
+  return im
+ except Exception:
+  import os, subprocess, sys, tempfile
+  if sys.platform=='darwin' and path.lower().endswith(('.heic','.heif')) and os.path.isfile('/usr/bin/sips'):
+   with tempfile.TemporaryDirectory(prefix='gradedesk_heic_') as tmp:
+    out=os.path.join(tmp,'converted.png')
+    res=subprocess.run(['/usr/bin/sips','-s','format','png',path,'--out',out],capture_output=True,timeout=30)
+    if res.returncode==0 and os.path.isfile(out):
+     im=Image.open(io.BytesIO(open(out,'rb').read()));im.load()
+     return im
+  raise ValueError('无法读取该图片格式，请导出为 JPG / PNG / PDF 后重试')
+
 def load_pages(path):
- data=open(path,'rb').read()
+ with open(path,'rb') as fh:data=fh.read()
  if len(data)>100*1024*1024:raise ValueError('文件超过100MB')
  if path.lower().endswith('.pdf'):return pdf_pages(data,path.split('/')[-1].split('\\')[-1])
- im=Image.open(io.BytesIO(data));im.load()
- if im.width*im.height>40_000_000:raise ValueError('图片过大')
- im=im.convert('RGB');im.thumbnail((3600,3600));o=io.BytesIO();im.save(o,format='PNG')
+ im=_open_image_bytes(data,path)
+ if im.width*im.height>64_000_000:raise ValueError('图片过大')
+ im.thumbnail((3600,3600))
+ im=ImageOps.exif_transpose(im).convert('RGB')
+ o=io.BytesIO();im.save(o,format='PNG')
  return [{'image':base64.b64encode(o.getvalue()).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
 
 def probe_key(config):

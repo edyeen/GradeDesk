@@ -41,6 +41,8 @@ export function Step2AnswersView({
   const [search, setSearch] = useState('');
   const [tool, setTool] = useState<ToolMode>('select');
   const [zoom, setZoom] = useState(1);
+  const [imgVersion, setImgVersion] = useState(() => Date.now());
+  const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
 
   const [draft, setDraft] = useState<QuestionItem | null>(null);
   const [saving, setSaving] = useState(false);
@@ -55,6 +57,7 @@ export function Step2AnswersView({
     try {
       const res = await api.getQuestions();
       setData(res);
+      setImgVersion(Date.now());
       setSelectedId((prev) => {
         const wanted = keepId ?? prev;
         if (wanted && res.items.some((q) => q.id === wanted)) return wanted;
@@ -516,7 +519,8 @@ export function Step2AnswersView({
                   }`}
                 >
                   <img
-                    src={mediaUrl(backend, 'blank', page - 1)}
+                    key={`${page}-${mediaVer}`}
+                    src={mediaUrl(backend, 'blank', page - 1, mediaVer)}
                     alt={`第 ${page} 面`}
                     draggable={false}
                     className="block w-full h-auto"
