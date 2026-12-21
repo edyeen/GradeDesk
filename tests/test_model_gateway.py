@@ -1,4 +1,5 @@
 """Exercise custom gateways over loopback without credentials or paid requests."""
+import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -124,3 +125,50 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(result['models'][-1], 'relay-vision')
         self.assertEqual(len(result['models']), result['count'])
         self.assertEqual(result['count'], 201)
+
+    def test_opencode_go_inference_sends_a_generated_session_header(self):
+        from core.dual_review import shared_reviewer
+        from core.model_registry import model_api_request, opencode_session_id
+        from core.spending import init_request_runtime
+
+        response = io.BytesIO(json.dumps({'choices': [{'message': {'content': '{"digits": "58241"}'},
+                                                        'finish_reason': 'stop'}]}).encode())
+        response.status = 200
+        response.headers = {'Content-Type': 'application/json'}
+        config = dict(vendor_id='custom', url='https://opencode.ai/inference/go/openai/v1',
+                      key='unit-key', protocol='openai')
+        with patch('core.engine.urllib.request.build_opener') as opener, \
+             patch('secrets.randbelow', return_value=48241):
+            opener.return_value.open.return_value = response
+            result = probe_vendor_connection(**config, model='relay-vision', vision='yes')
+            req = opener.return_value.open.call_args.args[0]
+        self.assertTrue(result['ok'], result['message'])
+        self.assertTrue(result['vision_tested'])
+        self.assertIn('image_url', req.data.decode())
+        session_id = req.get_header('X-opencode-session')
+        self.assertRegex(session_id or '', r'^ses_[0-9a-f]{32}$')
+
+        task = {'url': 'https://opencode.ai/inference/go/openai/v1'}
+        init_request_runtime(task)
+        self.assertRegex(task['_opencode_session'], r'^ses_[0-9a-f]{32}$')
+        self.assertEqual(opencode_session_id(task), task['_opencode_session'])
+        reviewer = shared_reviewer(task, {'url': task['url'], 'model': 'review-model'})
+        reviewer_req = model_api_request(
+            task['url'] + '/chat/completions', {}, session_id=reviewer['_opencode_session'])
+        self.assertEqual(reviewer_req.get_header('X-opencode-session'), task['_opencode_session'])
+
+        mixed_task = {'url': 'https://gateway.invalid/v1'}
+        init_request_runtime(mixed_task)
+        mixed_reviewer = shared_reviewer(
+            mixed_task, {'url': 'https://opencode.ai/inference/go/openai/v1', 'model': 'review-model'})
+        self.assertRegex(mixed_task['_opencode_session'], r'^ses_[0-9a-f]{32}$')
+        self.assertEqual(mixed_reviewer['_opencode_session'], mixed_task['_opencode_session'])
+        self.assertEqual(req.full_url, 'https://opencode.ai/inference/go/openai/v1/chat/completions')
+
+    def test_non_opencode_and_model_discovery_requests_do_not_get_session_header(self):
+        from core.model_registry import model_api_request
+
+        ordinary = model_api_request('https://gateway.invalid/v1/chat/completions', {})
+        discovery = model_api_request('https://opencode.ai/inference/go/openai/v1/models', {})
+        self.assertIsNone(ordinary.get_header('X-opencode-session'))
+        self.assertIsNone(discovery.get_header('X-opencode-session'))

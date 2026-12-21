@@ -220,7 +220,7 @@ def upload_image(page):
 
 def _call_model_network(config,prompt,pages):
  from core.model_registry import (call_anthropic_network, call_gemini_network, is_loopback_url,
-                                  model_api_base, model_api_request, model_http_error)
+                                  model_api_base, model_api_request, model_http_error, opencode_session_id)
  endpoint=config['url'].rstrip('/')
  loopback=is_loopback_url(endpoint)
  if not (endpoint.startswith('https://') or (loopback and endpoint.startswith('http://'))):
@@ -268,7 +268,8 @@ def _call_model_network(config,prompt,pages):
  headers={'Content-Type':'application/json'}
  if config.get('key'):
   headers['Authorization']='Bearer '+config['key']
- req=model_api_request(endpoint,headers,data=raw,stream=body['stream'])
+ req=model_api_request(endpoint,headers,data=raw,stream=body['stream'],
+                       session_id=opencode_session_id(config))
  start=time.monotonic()
  record={'model':config['model'],'provider':config.get('provider'),'usage':{},'output':'',
          'time':time.strftime('%Y-%m-%d %H:%M:%S'),'finish_reason':None,
