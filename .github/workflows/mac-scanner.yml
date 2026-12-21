@@ -1,0 +1,35 @@
+name: 编译 Mac 扫描组件
+on:
+  push:
+    paths:
+      - 'tools/mac_scanner_probe.swift'
+      - 'Build_Desktop_Mac.sh'
+      - '.github/workflows/mac-scanner.yml'
+  pull_request:
+    paths:
+      - 'tools/mac_scanner_probe.swift'
+      - 'Build_Desktop_Mac.sh'
+      - '.github/workflows/mac-scanner.yml'
+permissions:
+  contents: read
+jobs:
+  scanner:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 检查打包脚本并编译两种芯片的扫描组件
+        run: |
+          bash -n Build_Desktop_Mac.sh
+          for cpu in arm64 x86_64; do
+            xcrun swiftc -O -target "$cpu-apple-macosx12.0" tools/mac_scanner_probe.swift -o "$RUNNER_TEMP/scan-$cpu"
+            lipo -verify_arch "$cpu" "$RUNNER_TEMP/scan-$cpu"
+          done
+      - name: 验证参数报错，不调用硬件
+        run: |
+          status=0
+          "$RUNNER_TEMP/scan-x86_64" scan --width 0 > "$RUNNER_TEMP/scan-usage" || status=$?
+          test "$status" = 2
+          grep -F -- '--width' "$RUNNER_TEMP/scan-usage"
