@@ -33,6 +33,10 @@ class StrictSpellingTests(unittest.TestCase):
         self.assertIsNone(spelling_spec(question('q','bridge','翻译')))
         self.assertIsNone(spelling_spec(question('q','B','单选')))
         self.assertIsNone(spelling_spec(question('q','bridge','简答')))
+        # Chinese word-bank /默写 and Hanyu Pinyin must never be trapped by the ASCII-only English spelling checker
+        self.assertIsNone(spelling_spec(question('q','因为','选词填空（关联词）')))
+        self.assertIsNone(spelling_spec(question('q','虽然 / 尽管','选词填空')))
+        self.assertIsNone(spelling_spec(question('q','qiāo','拼音拼写')))
 
     def test_ambiguous_or_silently_normalized_read_is_not_correct(self):
         q=question('q','bridge')

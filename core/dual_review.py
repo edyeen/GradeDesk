@@ -74,7 +74,7 @@ def read_status(r):
     if r.get('model_request_failed'):return '请求失败'
     if r.get('uncertain'):return '无法识别'
     if r.get('is_blank'):return '未作答'
-    return {'correct':'正确','partial':'半对','incorrect':'错误'}.get(r.get('verdict'),'无法识别')
+    return {'correct':'正确','partial':'半对','incorrect':'错误','needs_review':'待核对'}.get(r.get('verdict'),'无法识别')
 
 
 def both_wrong(first,second,q):

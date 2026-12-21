@@ -12,6 +12,7 @@ _SEMANTIC=re.compile(r'意思对即可|意思正确即可|语义正确即可|表
 _SENSITIVE=re.compile(r'(?<!不)区分大小写|大小写必须|\bcase.sensitive',re.I)
 _WORD=re.compile(r"[A-Za-z]+(?:['-][A-Za-z]+)*(?: [A-Za-z]+(?:['-][A-Za-z]+)*){0,3}")
 _GLYPHS=re.compile(r"[A-Za-z '-]")
+_NON_ENGLISH_ANSWER=re.compile(r'[\u3400-\u9fff\uf900-\ufaffāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüĀÁǍÀĒÉĚÈĪÍǏÌŌÓǑÒŪÚǓÙǕǗǙǛÜ]')
 
 
 def _clean(text):
@@ -30,6 +31,9 @@ def spelling_spec(q):
     if not (table or _FIXED.search(kind) or _TASK_CUE.search(q.get('prompt','')) or _FIXED.search(rubric)):
         return None
     answer=_clean(q.get('answer',''))
+    # Never route Chinese word-bank /默写 or toned Hanyu Pinyin items into the ASCII-only English letter checker.
+    if not re.search(r'[A-Za-z]',answer) or _NON_ENGLISH_ANSWER.search(answer):
+        return None
     possibilities=[re.sub(r"""^(['"])(.+)\1$""",r'\2',s.strip())
                    for s in re.split(r'\s*(?:/|；|;|、|或)\s*',answer)]
     # A long answer or an unparsed explanation is not a safe exact key.
