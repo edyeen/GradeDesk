@@ -70,6 +70,7 @@ export function Step3GradingView({
   const [busy, setBusy] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   const load = useCallback(async (preferBatchId?: string) => {
     try {
@@ -123,7 +124,7 @@ export function Step3GradingView({
     );
   }, [activeBatch]);
 
-  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false) {
+  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false, scanMode?: 'flatbed' | 'feeder' | 'feeder_duplex') {
     const title =
       side === 'duplex'
         ? '选择双面交替 PDF（正1、背1、正2、背2…）'
@@ -139,15 +140,17 @@ export function Step3GradingView({
     if (!scan && paths.length === 0) return;
     setBusy(true);
     setError(null);
+    setScanError(null);
     try {
-      const res = await api.importPendingPages({ scan, side, paths, is_photos: isPhotos });
+      const res = await api.importPendingPages({ scan, scan_mode: scanMode, side, paths, is_photos: isPhotos });
       setData(res.batches);
       onStateChange(res.state);
       setImgVersion((v) => v + 1);
       if(booklet){setWizardOpen(false);onNotify("已按模板页数建立多页批次");return}
       onNotify(`已导入待配对页（正面 ${res.batches.pending.front_count} 张${res.batches.pending.duplex ? ` · 背面 ${res.batches.pending.back_count} 张` : ''}）`);
     } catch (e) {
-      setError((e as Error).message);
+      if (scan) setScanError((e as Error).message);
+      else setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -328,7 +331,7 @@ export function Step3GradingView({
           <button
             type="button"
             disabled={!data || data.blank_count === 0}
-            onClick={() => setWizardOpen(true)}
+            onClick={() => { setScanError(null); setWizardOpen(true); }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50/70 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100/70 disabled:opacity-50"
           >
             <FilePlus2 className="h-3.5 w-3.5" />
@@ -467,7 +470,7 @@ export function Step3GradingView({
           {data && data.blank_count > 0 && (
             <button
               type="button"
-              onClick={() => setWizardOpen(true)}
+              onClick={() => { setScanError(null); setWizardOpen(true); }}
               className="mt-1 inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
             >
               <FilePlus2 className="h-4 w-4" />
@@ -769,9 +772,14 @@ export function Step3GradingView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true)}>单面扫描</button>
-            {data?.pending.duplex&&<button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('duplex',false,true)}>双面扫描</button>}
-            {busy&&<button className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+            <button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true,'flatbed')}>稿台单面扫描</button>
+            <button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true,'feeder')}>输稿器单面全部</button>
+            {data?.pending.duplex&&<button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('duplex',false,true,'feeder_duplex')}>输稿器双面全部</button>}
+            {scanError && (
+              <p className="w-full rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">{scanError}</p>
+            )}
+            <p className="mt-1 text-xs text-slate-500">输稿器按钮请先把纸张全部放入输稿器；只扫一张请用「稿台单面扫描」。</p>
+            {busy&&<button className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" onClick={()=>void api.stopScan().catch(e=>setScanError(e.message))}>停止扫描</button>}
             {data?.pending.duplex && (
               <button
                 type="button"

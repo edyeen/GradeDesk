@@ -200,7 +200,8 @@ def get_setup_state(session):
 
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
-                       physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False):
+                       physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False,
+                       scan_mode=None):
     from server.session import ProjectConflictError
     if kind not in ('blank', 'context'):
         raise ValueError('不支持的导入类型。')
@@ -211,7 +212,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
             if kind == 'blank':
                 session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        pages = capture(session,paper,duplex) if scan else []
+        pages = capture(session,paper,duplex,scan_mode=scan_mode) if scan else []
         for raw in ([] if scan else paths):
             target = Path(raw).expanduser()
             if not target.is_file():
@@ -810,24 +811,64 @@ def save_template(session,path):
         write_project(path,data)
     return {'ok':True}
 
-def capture(session,paper,duplex):
+SCAN_MODES=('flatbed','feeder','feeder_duplex')
+
+
+def _normalize_scan_mode(scan_mode,duplex):
+    if scan_mode in SCAN_MODES:return scan_mode
+    return 'feeder_duplex' if duplex else 'profile'
+
+
+_FEEDER_HINT='请把纸张全部放入输稿器后重试；只扫描一张请点「稿台单面扫描」。'
+_NO_PAPER_KEYS=('没有纸','无纸','缺纸','没有文稿','未检测到文稿','不在纸道','no paper','no document','empty',
+                '扫描没有产生可用页面','扫描页为空','驱动返回的扫描页为空','纸道')
+
+
+def _scan_failure(exc,scan_mode):
+    from core.scan_control import ScanStopped
+    if isinstance(exc,ScanStopped):return ValueError(str(exc))
+    text=str(exc).strip().rstrip('。！!') or '扫描未完成'
+    if scan_mode in ('feeder','feeder_duplex'):
+        hint=f'。{_FEEDER_HINT}' if any(key in text for key in _NO_PAPER_KEYS) else '。'
+        return ValueError(f'输稿器扫描失败：{text}{hint}')
+    if scan_mode=='flatbed':
+        return ValueError(f'稿台扫描失败：{text}。请把稿件正面朝下放在稿台上后重试。')
+    return ValueError(text)
+
+
+def capture(session,paper,duplex,scan_mode=None):
     import sys
-    if sys.platform == 'darwin':
-        raise ValueError('Mac 请先用「图像捕捉」或扫描仪软件扫描，再导入 PDF 或图片。')
     import threading
-    from core.scan_capture import capture_scan
-    from core.hanvon_webscan import PROFILE
+    mode=_normalize_scan_mode(scan_mode,duplex)
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
         event=session.scan_stop=threading.Event()
         settings=dict(session.local_preferences.devices)
-        if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
+        progress=lambda msg:setattr(session,'scan_message',msg)
+    if sys.platform == 'darwin':
+        from core.mac_scanner import PROFILE_PREFIX,scan_pages
+        if not str(settings.get('scanner_profile','')).startswith(PROFILE_PREFIX):
+            raise ValueError('请先在设备设置里选择 macOS 扫描仪，或导入已扫描的 PDF / 图片。')
+        try:
+            try:
+                return scan_pages(settings['scanner_profile'],paper,mode=='feeder_duplex',progress,event,
+                                  settings={**settings,'scan_unit':'flatbed' if mode=='flatbed' else 'feeder'})
+            except Exception as exc:
+                raise _scan_failure(exc,mode) from exc
+        finally:
+            with session._lock:session.scan_stop=None
+    from core.scan_capture import capture_scan
+    from core.hanvon_webscan import PROFILE
+    if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
     try:
-        return capture_scan(settings,paper,lambda msg:setattr(session,'scan_message',msg),duplex,event)
+        try:
+            return capture_scan(settings,paper,progress,mode=='feeder_duplex',event,scan_mode=mode)
+        except Exception as exc:
+            raise _scan_failure(exc,mode) from exc
     finally:
         with session._lock:session.scan_stop=None
 
-def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False,scan=False):
+def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False,scan=False,scan_mode=None):
     from server.session import ProjectConflictError
     if side not in ('fronts', 'backs', 'duplex'):
         raise ValueError('不支持的导入面参数。')
@@ -842,7 +883,7 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
                 raise ValueError('当前试题模板为单面（1 页），无需导入背面。')
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
         if scan:
-            pages=capture(session,paper,side=='duplex')
+            pages=capture(session,paper,side=='duplex',scan_mode=scan_mode)
         elif is_photos:
             ordered = photo_order(paths)
             pages = read_photos(ordered, paper)

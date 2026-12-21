@@ -93,6 +93,7 @@ class PickPathBody(BaseModel):
 class SetupImportBody(BaseModel):
     scan: bool=False
     duplex: bool=False
+    scan_mode: str | None = None
     kind: str = 'blank'
     paths: list[str]
     teacher_reference: bool = False
@@ -120,6 +121,7 @@ class BulkConfirmBody(BaseModel):
 
 class PendingImportBody(BaseModel):
     scan: bool=False
+    scan_mode: str | None = None
     side: str = 'fronts'
     paths: list[str]
     is_photos: bool = False
@@ -595,7 +597,7 @@ def create_app(
             paths=body.paths,
             teacher_reference=body.teacher_reference,
             physical=body.physical,
-            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,
+            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
         ))
 
     @app.delete('/api/setup/pages/{kind}/{index}')
@@ -658,7 +660,7 @@ def create_app(
     @app.post('/api/batches/pending/import')
     def batches_pending_import(body: PendingImportBody):
         return _run(lambda: wf.import_pending_pages(
-            session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,
+            session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,scan_mode=body.scan_mode,
         ))
 
     @app.put('/api/batches/pending/options')

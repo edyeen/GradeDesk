@@ -20,6 +20,8 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [customW, setCustomW] = useState('210');
   const [customH, setCustomH] = useState('297');
   const [printerName, setPrinterName] = useState('');
+  const [scannerProfile, setScannerProfile] = useState('');
+  const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
   const [detecting, setDetecting] = useState(false);
 
@@ -40,6 +42,8 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
         const matched = Object.entries(info.papers).find(([, dims]) => dims[0] === w && dims[1] === h);
         setPaperPreset(matched ? matched[0] : '__custom__');
         setPrinterName(eqRes.devices.printer_name ?? '');
+        setScannerProfile(eqRes.devices.scanner_profile?.startsWith('mac-ic:') ? eqRes.devices.scanner_profile : '');
+        setScanDpi(eqRes.devices.scan_dpi ?? '300');
         setMarks(markRes);
       })
       .catch((e) => setError((e as Error).message));
@@ -57,6 +61,9 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
       setDetected(res);
       if (!printerName && res.printers.length > 0) {
         setPrinterName(res.printers[0].name);
+      }
+      if (info.platform === 'macos' && !scannerProfile && res.scanners.length > 0) {
+        setScannerProfile(res.scanners[0].name);
       }
     } catch (e) {
       setError((e as Error).message);
@@ -77,6 +84,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
         if (info.platform === 'macos') {
           deviceUpdates.print_exe = '/usr/bin/lp';
         }
+      }
+      if (info.platform === 'macos' && scannerProfile.trim()) {
+        deviceUpdates.scanner_profile = scannerProfile.trim();
+        deviceUpdates.scan_dpi = String(Math.max(50, Math.min(600, Number(scanDpi) || 300)));
       }
       await api.saveEquipmentSettings(items, paperVal, Object.keys(deviceUpdates).length ? deviceUpdates : undefined);
       await api.saveMarkSettings(marks);
@@ -237,6 +248,46 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
               />
             </div>
+            {info.platform === 'macos' && detected && (
+              <div className="mt-3 space-y-1.5 text-xs">
+                <div className="font-medium text-slate-600">扫描仪</div>
+                {detected.scanners.length === 0 ? (
+                  <p className="text-slate-400">未检测到扫描仪，仍可导入已扫描的 PDF 或图片。</p>
+                ) : (
+                  detected.scanners.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => setScannerProfile(s.name)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-left transition ${
+                        scannerProfile === s.name
+                          ? 'border-teal-400 bg-teal-50 text-teal-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>{s.name}</span>
+                      <span className="text-slate-400">{s.note}</span>
+                    </button>
+                  ))
+                )}
+                {scannerProfile && (
+                  <div className="pt-1">
+                    <p className="mb-1 text-xs text-slate-400">扫描入口由页面上的三个扫描按钮决定，这里只需选择扫描仪与 DPI。</p>
+                    <label className="block text-xs text-slate-500">
+                      分辨率 DPI
+                      <input
+                        type="number"
+                        min={50}
+                        max={600}
+                        value={scanDpi}
+                        onChange={(e) => setScanDpi(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
             {detected && (
               <div className="mt-3 space-y-1.5 text-xs">
                 {detected.printers.length === 0 ? (

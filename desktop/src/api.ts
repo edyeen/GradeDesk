@@ -101,7 +101,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
   });
   const text = await resp.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: any = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!resp.ok) throw new ApiError(text.slice(0, 200) || `请求失败 (${resp.status})`, resp.status);
+      throw new Error(`服务返回了无效数据 (${resp.status})`);
+    }
+  }
   if (!resp.ok) {
     throw new ApiError(
       typeof data?.detail === 'string' ? data.detail : `请求失败 (${resp.status})`,
@@ -293,7 +301,7 @@ export const api = {
   stopScan: () => request<{active:boolean}>('/api/scan/stop', {method:'POST'}),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
-    scan?:boolean; duplex?:boolean;
+    scan?:boolean; duplex?:boolean; scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex';
     kind: 'blank' | 'context';
     paths: string[];
     teacher_reference?: boolean;
@@ -348,7 +356,7 @@ export const api = {
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
-  importPendingPages: (body: { scan?:boolean; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean }) =>
+  importPendingPages: (body: { scan?:boolean; scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex'; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean }) =>
     request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/import', {
       method: 'POST',
       body: JSON.stringify(body),

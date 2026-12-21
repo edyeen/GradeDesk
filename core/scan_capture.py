@@ -8,8 +8,9 @@ from core.devices import scan
 from core.engine import load_pages
 
 
-def capture_scan(settings, paper, progress, duplex, cancel):
+def capture_scan(settings, paper, progress, duplex, cancel, *, scan_mode=None):
     """Acquire pages from the configured scanner channel without any GUI dependency."""
+    mode = scan_mode or ('feeder_duplex' if duplex else 'profile')
     with tempfile.TemporaryDirectory(prefix='gradedesk_scan_', ignore_cleanup_errors=True) as directory:
         from core.hanvon_stack import HANVON_PROFILE, scan_stack
         from core.hanvon_webscan import DRIVER_UI, PROFILE, scan_web
@@ -31,12 +32,12 @@ def capture_scan(settings, paper, progress, duplex, cancel):
                 cancel=cancel,
             )
         profile = settings.get('scanner_profile', '')
-        if profile == HANVON_PROFILE or profile.startswith(('twain:', 'wia:')):
+        if mode != 'flatbed' and (profile == HANVON_PROFILE or profile.startswith(('twain:', 'wia:'))):
             return scan_stack(
                 settings['scanner_exe'],
                 directory,
                 paper,
-                duplex,
+                mode=='feeder_duplex',
                 progress,
                 profile,
                 settings.get('_notify_pages'),
@@ -44,15 +45,17 @@ def capture_scan(settings, paper, progress, duplex, cancel):
             )
         out = Path(directory) / 'scan.pdf'
         progress('扫描仪正在工作，等待驱动返回')
-        if duplex:
-            scan(settings['scanner_exe'], settings['scanner_profile'], out, paper, duplex=True, cancel=cancel)
+        if mode == 'flatbed':
+            scan(settings.get('scanner_exe', ''), settings.get('scanner_profile', ''), out, paper,
+                 source='flatbed', cancel=cancel)
+        elif mode == 'feeder':
+            scan(settings['scanner_exe'], settings['scanner_profile'], out, paper,
+                 source='feeder', cancel=cancel)
+        elif mode == 'feeder_duplex':
+            scan(settings['scanner_exe'], settings['scanner_profile'], out, paper,
+                 duplex=True, source='duplex', cancel=cancel)
         else:
-            scan(
-                settings.get('scanner_exe', ''),
-                settings.get('scanner_profile', ''),
-                out,
-                paper,
-                **({'cancel': cancel} if cancel is not None else {}),
-            )
+            scan(settings.get('scanner_exe', ''), settings.get('scanner_profile', ''), out, paper,
+                 duplex=duplex, cancel=cancel)
         progress('扫描完成，正在读取页面')
         return load_pages(str(out))

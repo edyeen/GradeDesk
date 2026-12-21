@@ -85,7 +85,14 @@ fi
 
 echo ">>> [2/5] 打包精简 Python 后端 sidecar (gradedesk-backend)..."
 rm -rf "$PYI_WORK" "$PYI_DIST" "$RES_BACKEND_DIR"
-mkdir -p "$DESKTOP_DIR/src-tauri/resources"
+mkdir -p "$DESKTOP_DIR/src-tauri/resources" "$PROJECT_DIR/build"
+
+if [ -f "$PROJECT_DIR/tools/mac_scanner_probe.swift" ]; then
+  echo ">>> 编译 macOS ImageCaptureCore 扫描 helper..."
+  swiftc -O "$PROJECT_DIR/tools/mac_scanner_probe.swift" -o "$PROJECT_DIR/build/mac_scanner_helper"
+  chmod +x "$PROJECT_DIR/build/mac_scanner_helper"
+  codesign --force --sign - "$PROJECT_DIR/build/mac_scanner_helper" >/dev/null 2>&1 || true
+fi
 
 (
   cd "$PROJECT_DIR"
@@ -145,6 +152,12 @@ mkdir -p "$DESKTOP_DIR/src-tauri/resources"
 )
 
 mv "$PYI_DIST/gradedesk-backend" "$RES_BACKEND_DIR"
+
+if [ -x "$PROJECT_DIR/build/mac_scanner_helper" ]; then
+  cp "$PROJECT_DIR/build/mac_scanner_helper" "$RES_BACKEND_DIR/mac_scanner_helper"
+  chmod +x "$RES_BACKEND_DIR/mac_scanner_helper"
+  codesign --force --sign - "$RES_BACKEND_DIR/mac_scanner_helper" >/dev/null 2>&1 || true
+fi
 
 echo ">>> [3/5] 裁剪后端冗余文件、剥离调试符号并重签名..."
 INTERNAL_DIR="$RES_BACKEND_DIR/_internal"

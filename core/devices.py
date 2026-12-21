@@ -3,12 +3,13 @@ import os, shutil, subprocess, sys
 from pathlib import Path
 from core.platform_utils import subprocess_window_kwargs
 
-def scan(executable,profile,output,paper,*,duplex=False,cancel=None):
+def scan(executable,profile,output,paper,*,duplex=False,cancel=None,source=None):
     if os.name!='nt':raise ValueError('扫描直连需要Windows；当前环境可导入PDF模拟流程')
     if not executable or not os.path.isfile(executable):raise ValueError('请选择已安装的NAPS2.Console.exe')
     if not profile.strip():raise ValueError('请先在NAPS2建立单面扫描配置并填写配置名称')
     args=[str(executable),'-p',profile,'-o',str(output),'--pagesize',f'{paper[0]}x{paper[1]}mm']
-    if duplex:args.extend(["--source","duplex"])
+    source_mode=source or ('duplex' if duplex else 'profile')
+    if source_mode!='profile':args.extend(["--source",source_mode])
     from core.scan_control import console
     result=console(args,cancel,text=True,timeout=600,**subprocess_window_kwargs())
     if result.returncode or not os.path.exists(output):raise ValueError('扫描未完成，检查设备/纸张/NAPS2配置。'+(result.stderr or result.stdout)[-800:])

@@ -59,7 +59,7 @@ export function Step1SetupView({
     void load();
   }, [load, state.project.id, state.project.revision]);
 
-  async function handleImport(kind: 'blank' | 'context', opts?: { demo?:boolean; scan?:boolean; duplex?:boolean; teacher?: boolean; answerKey?: boolean }) {
+  async function handleImport(kind: 'blank' | 'context', opts?: { demo?:boolean; scan?:boolean; duplex?:boolean; scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex'; teacher?: boolean; answerKey?: boolean }) {
     const title =
       kind === 'blank'
         ? opts?.teacher
@@ -79,7 +79,7 @@ export function Step1SetupView({
       const res = await api.importSetupFiles({
         kind,
         paths,
-        scan:opts?.scan, duplex:opts?.duplex, physical:opts?.scan,
+        scan:opts?.scan, duplex:opts?.duplex, scan_mode:opts?.scan_mode, physical:opts?.scan,
         teacher_reference: Boolean(opts?.teacher),
         teacher_demo:opts?.demo, answer_key: Boolean(opts?.answerKey),
       });
@@ -275,7 +275,9 @@ export function Step1SetupView({
                 <p className="text-xs leading-5">只放一份未作答的卡，用来定位题框。双面请按正、背顺序。重新导入会替换原模板和答案。</p>
                 <div className="flex flex-wrap gap-2">
                   <button onClick={()=>void handleImport('blank')}>导入空白卡 PDF / 图片</button>
-                  {[false,true].map(duplex=><button key={String(duplex)} onClick={()=>void handleImport('blank',{scan:true,duplex})}>{duplex?'双面':'单面'}扫描</button>)}
+                  <button onClick={()=>void handleImport('blank',{scan:true,scan_mode:'flatbed'})}>稿台单面扫描</button>
+                  <button onClick={()=>void handleImport('blank',{scan:true,scan_mode:'feeder'})}>输稿器单面全部</button>
+                  <button onClick={()=>void handleImport('blank',{scan:true,scan_mode:'feeder_duplex'})}>输稿器双面全部</button>
                 </div>
               </fieldset>
               <fieldset disabled={!setup.blank.length||busy||!!task} className="space-y-2 border-t border-slate-100 pt-2">
@@ -283,7 +285,9 @@ export function Step1SetupView({
                 <p className="text-xs leading-5">同版教师示范卡需已填好答案，页序与空白卡一致。也可直接提供电子答案。新文件会替换上一份答案文件。</p>
                 <div className="flex flex-wrap gap-2">
                   <button onClick={()=>void handleImport('context',{answerKey:true,demo:true})}>导入教师示范卡</button>
-                  <button onClick={()=>void handleImport('context',{answerKey:true,demo:true,scan:true,duplex:setup.blank.length===2})}>扫描教师示范卡</button>
+                  <button onClick={()=>void handleImport('context',{answerKey:true,demo:true,scan:true,scan_mode:'flatbed'})}>稿台单面扫描</button>
+                  <button onClick={()=>void handleImport('context',{answerKey:true,demo:true,scan:true,scan_mode:'feeder'})}>输稿器单面全部</button>
+                  <button onClick={()=>void handleImport('context',{answerKey:true,demo:true,scan:true,scan_mode:'feeder_duplex'})}>输稿器双面全部</button>
                   <button onClick={()=>void handleImport('context',{answerKey:true})}>导入电子答案 PDF / 图片</button>
                 </div>
                 {setup.context.some(p=>p.answer_key)&&<p className="rounded-lg bg-teal-50 p-2 text-teal-800">已添加{setup.context.some(p=>p.teacher_demo)?'教师示范卡':'电子答案'}，请点击右上角识别答案。</p>}
@@ -297,9 +301,12 @@ export function Step1SetupView({
             </div> : <>
             <h2 className="text-sm font-semibold text-slate-900">{setup?.card_mode?'先导入空白卡，再添加答案':'导入试题模板'}</h2>
             <div className="mt-3 flex flex-wrap gap-2 text-sm [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-3 [&_button]:py-2 [&_button]:text-teal-800">
-              {[false,true].map(duplex=><button key={String(duplex)} disabled={busy||!!task} onClick={()=>void handleImport('blank',{scan:true,duplex,teacher:teacherAnswers})}>{duplex?'双面':'单面'}扫描{teacherAnswers?'教师卷':'空白卷'}</button>)}
+              <button disabled={busy||!!task} onClick={()=>void handleImport('blank',{scan:true,scan_mode:'flatbed',teacher:teacherAnswers})}>稿台单面扫描{teacherAnswers?'教师卷':'空白卷'}</button>
+              <button disabled={busy||!!task} onClick={()=>void handleImport('blank',{scan:true,scan_mode:'feeder',teacher:teacherAnswers})}>输稿器单面全部</button>
+              <button disabled={busy||!!task} onClick={()=>void handleImport('blank',{scan:true,scan_mode:'feeder_duplex',teacher:teacherAnswers})}>输稿器双面全部</button>
               {busy&&<button onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
             </div>
+            <p className="mt-1 text-xs text-slate-500">输稿器按钮请先把纸张全部放入输稿器；只扫一张请用「稿台单面扫描」。</p>
             <p className="mt-1 text-xs text-slate-500">支持 PDF、JPG、PNG。双面试题请按正面、背面顺序导入（共 2 页）。</p>
             <div className="mt-4 grid grid-cols-2 gap-2.5">
               <button
