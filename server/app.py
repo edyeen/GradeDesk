@@ -181,6 +181,7 @@ class AutoPairBody(BaseModel):
 
 
 class GradeBatchBody(BaseModel):
+    question_id: str | None = None
     mode: str = 'fast'
     submission_index: int | None = None
     full: bool = False
@@ -785,6 +786,7 @@ def create_app(
             submission_index=body.submission_index,
             full=body.full,
             preserve_teacher=body.preserve_teacher,
+            question_id=body.question_id,
         ))
 
     # ── Step 4: Review & Fast Issue Queue ──

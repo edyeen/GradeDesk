@@ -17,6 +17,8 @@ import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
 
 interface Step5PrintViewProps {
+  activeBatchId: string;
+  setActiveBatchId: React.Dispatch<React.SetStateAction<string>>;
   state: WorkspaceState;
   onStateChange: (next: WorkspaceState) => void;
   onNotify: (msg: string) => void;
@@ -39,6 +41,7 @@ function selectPrintNumbers(available: number[], text: string) {
 }
 
 export function Step5PrintView({
+  activeBatchId, setActiveBatchId,
   state,
   onStateChange,
   onNotify,
@@ -46,7 +49,7 @@ export function Step5PrintView({
   onOpenLearning,
 }: Step5PrintViewProps) {
   const [data, setData] = useState<PrintState | null>(null);
-  const [batchId, setBatchId] = useState('');
+  const batchId = activeBatchId, setBatchId = setActiveBatchId;
   const [numbers, setNumbers] = useState('');
   const [printNumbers, setPrintNumbers] = useState('');
   const [compensate, setCompensate] = useState(false);
@@ -113,7 +116,7 @@ export function Step5PrintView({
 
   useEffect(() => {
     void load(batchId || undefined);
-  }, [load, state.project.id, state.project.revision, state.devices.printer_name, state.devices.print_exe, state.devices.scanner_profile]);
+  }, [load, state.project.id, state.project.revision, state.devices.printer_name, state.devices.print_exe, state.devices.scanner_profile, JSON.stringify(state.marks)]);
 
   useEffect(() => {
     setNumbers('');
@@ -305,9 +308,9 @@ export function Step5PrintView({
     setScoreTitle(activeBatch?.name || '');
     setScoreAction(action);
   }
-  async function setupPaper(action:string) {
+  async function setupPaper(action:string, side=calSide) {
     await runAction(async()=>{
-      const res=await api.paperSetup(action,calSide,batchId || '');
+      const res=await api.paperSetup(action,side,batchId || '');
       if(res.print) setData(res.print);
       if(res.state) onStateChange(res.state);
       setCalOpen(false);
@@ -516,7 +519,7 @@ export function Step5PrintView({
                     placeholder="例如 1,3-5" className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2 py-1.5" />
                   <button type="button" disabled={!data.printable.length} onClick={() => setPrintNumbers(String(data.printable[0]))}
                     className="rounded-lg bg-teal-50 px-2 py-1.5 font-medium text-teal-800">仅选首张试印</button>
-                  <button type="button" className="rounded-lg border px-2 py-1.5" onClick={() => setPrintNumbers('')}>全部</button>
+                  <button type="button" className="rounded-lg border px-2 py-1.5" disabled={!data.printable.length} onClick={() => setPrintNumbers(data.printable.join(','))}>全部</button>
                 </div>
                 {validRange ? <p>已选 {selected.length} 张 · {selected.slice(0, 6).join('、')}{selected.length > 6 ? '…' + selected[selected.length - 1] : ''} 号，按原纸编号排序</p>
                   : partial && <p className="text-red-700">请检查编号。已移除或不参与套印的原纸请分段跳过。</p>}
@@ -611,7 +614,7 @@ export function Step5PrintView({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <span className="text-sm font-semibold text-slate-900">{face.label}（单面）</span>
+                        <span className="text-sm font-semibold text-slate-900">{face.label}</span>
                         <span className="ml-2 text-xs text-slate-500">
                           {partial && validRange ? `已选 ${selected.length} 张，输出前核对所选原纸` : face.ready ? `${face.count} 张已就绪` : face.reason || '需先完成核对'}
                         </span>
@@ -627,6 +630,16 @@ export function Step5PrintView({
                         />
                         逆序输出
                       </label>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      <button type="button" disabled={busy || loading || !batchId}
+                        className="rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 font-medium text-teal-800 disabled:opacity-40"
+                        onClick={() => void setupPaper('student',face.side)}>
+                        按学生原卷重新定位
+                      </button>
+                      <span className="text-slate-600">
+                        {face.student_scan ? '已按学生原卷逐张定位，请先试印首张。' : '适用于缩印或轻微裁边。只调整本批这一面的套印位置，保留批改和复核结果。'}
+                      </span>
                     </div>
                     <div className="mt-2.5 flex flex-wrap gap-2">
                       <button
@@ -918,11 +931,11 @@ export function Step5PrintView({
         title="本批原卷缩放与纸张校准" onClose={()=>setCalOpen(false)}>
         <div className="space-y-4 text-sm">
           <button className="rounded bg-teal-700 px-4 py-2 text-white" onClick={()=>{setCalOpen(false);onOpenEquipment();}}>打开设备与纸张 · 一次校准正反面</button>
-          <p>仅当本批原卷经过缩印，且扫描保留整张纸边，才需额外匹配本批版面。此操作替换所选面的纸面基准，不改变设备校准。</p>
+          <p>缩印或轻微裁边时，优先使用「原纸套印」下的「按学生原卷重新定位」。下方的整批匹配会让本面共用一个比例和偏移。恢复默认后，尺寸不同的答题卡仍按已核验的学生原卷逐张定位。</p>
           {activeBatch?.duplex && <select value={calSide} onChange={e=>setCalSide(Number(e.target.value))}>
             <option value={1}>匹配正面版式</option><option value={2}>匹配背面版式</option></select>}
           <button disabled={busy||!batchId} className="mx-4 font-bold text-teal-800" onClick={()=>void setupPaper('match')}>匹配本批实扫纸面</button>
-          <button disabled={busy||!batchId} onClick={()=>void setupPaper('reset')}>恢复模板比例</button>
+          <button disabled={busy||!batchId} onClick={()=>void setupPaper('reset')}>恢复默认定位</button>
         </div>
       </Modal>
 

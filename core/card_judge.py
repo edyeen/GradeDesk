@@ -69,7 +69,9 @@ def adjudicate(row,q,reply,paper):
         match=norm(answer) in {norm(k) for k in spec[0]}
         if (verdict!='incorrect')!=match:return False
         if verdict=='partial' and not (len(answer.split())==2 and any(' ' not in k for k in spec[0])):return False
-    elif verdict=='partial':return False
+    elif verdict=='partial':
+        from core.engine import allows_partial
+        if not allows_partial(q):return False
     updated=dict(row,verdict=verdict,transcription=answer.strip(),uncertain=False,is_blank=False,
                  reason='疑点终审：'+reason[:220],score_ratio={'correct':1,'partial':.5,'incorrect':0}[verdict])
     updated.pop('model_request_failed',None)

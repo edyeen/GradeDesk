@@ -253,7 +253,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         frame_warning=None
         from core.print_geometry import verified_scan_trim
         if needs_paper_frame(template,paper) and frame is None and not verified_scan_trim(template,reg,paper):
-            frame_warning='电子模板与打印纸尺寸不同；当前结果按电子模板审核，需要同尺寸实物空白模板才能确认套印。'
+            frame_warning='模板与输出纸型不同。请在第 5 步核对学生原卷定位并试印首张，无需重新导入试题。'
         review_pages[str(page_no)]=aligned
         if frame is not None:
             review_pages[str(page_no)]=physical_page(review_pages[str(page_no)],frame)
@@ -748,6 +748,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             for q,t in zip(group,trans):
                 v=byid[q['id']]
                 r={**t,**v,'id':q['id'],'label':q['label'],'page':page_no,'reviewed':False,'geometry_review':False}
+                if r['verdict']=='partial' and not engine.allows_partial(q):r['verdict']='needs_review'
                 if t['uncertain'] or (t.get('is_blank') is True and v['verdict'] in CHECK_VERDICTS):r['verdict']='needs_review'
                 bb=t.get('answer_bbox');r['source_answer_bbox']=copy.deepcopy(bb)
                 if t.get('rejected_read'):r['rejected_read']=t['rejected_read']

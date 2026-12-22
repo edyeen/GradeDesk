@@ -17,6 +17,7 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import { scanHint } from '../hanvon';
 import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
 import type {
@@ -30,6 +31,8 @@ import type {
 import { Modal } from './Modal';
 
 interface Step3GradingViewProps {
+  activeBatchId: string;
+  setActiveBatchId: React.Dispatch<React.SetStateAction<string>>;
   visible: boolean;
   onGrading: (running: boolean) => void;
   backend: BackendConfig;
@@ -43,6 +46,7 @@ interface Step3GradingViewProps {
 }
 
 export function Step3GradingView({
+  activeBatchId, setActiveBatchId,
   visible,
   onGrading,
   backend,
@@ -55,7 +59,7 @@ export function Step3GradingView({
   onGoStep,
 }: Step3GradingViewProps) {
   const [data, setData] = useState<BatchesState | null>(null);
-  const [selectedBatchId, setSelectedBatchId] = useState('');
+  const selectedBatchId = activeBatchId, setSelectedBatchId = setActiveBatchId;
   const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(null);
   const [gradeMode, setGradeMode] = useState<'fast' | 'precise'>('fast');
 
@@ -76,6 +80,8 @@ export function Step3GradingView({
   const [pendingClassId, setPendingClassId] = useState('');
   const [bookletPages, setBookletPages] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [scanDuplex, setScanDuplex] = useState(false);
+  const driverHint = scanHint(info.platform, state.devices, scanDuplex);
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const booklet = (data?.blank_count ?? 0) > 2;
   const scanSources = singleScanSources(info.platform, state.devices?.scanner_profile)
@@ -212,6 +218,7 @@ export function Step3GradingView({
       if (!scan && paths.length === 0) return;
       if (booklet && !window.confirm('每份按模板页码 ' + (bookletPages.trim() || '1-' + data?.blank_count) +
         ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
+      setScanDuplex(side === 'duplex');
       setScanning(scan);
       const res = await api.importPendingPages({
         scan, scan_mode: scanMode, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
@@ -940,6 +947,7 @@ export function Step3GradingView({
       >
         <div className="space-y-4">
           {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+          {scanning && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>

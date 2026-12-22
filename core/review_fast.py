@@ -115,8 +115,9 @@ def _reading_text(run,row,original):
     from core.dual_review import read_status
     def rendering(value):
         text=value.get('transcription') or value.get('letter')
-        if value.get('is_blank'):return '未作答'
-        return str(text or ('看不清' if value else '无记录'))
+        answer='未作答' if value.get('is_blank') else str(text or ('看不清' if value else '无记录'))
+        reason=value.get('reason') or value.get('note')
+        return answer+('\n理由  '+str(reason) if reason else '')
     first=row.get('tf_reading') or item.get('first') or original or row
     second=row.get('tf_second') or item.get('second') or {}
     result='\n当前  半对 ✓/' if row.get('verdict')=='partial' else ''

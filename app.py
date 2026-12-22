@@ -1563,20 +1563,24 @@ class App(Workflow):
    if not path:return
    run_copy=copy.deepcopy(run);sub_copy=copy.deepcopy(sub)
    blanks=self.project['blank'];bid=sub.get('batch_id')
+   from core.print_reframe import print_frames,sheet_projection
+   card_mode=self.project.get('card_mode')
+   frames={s:print_frames(self.project,bid,s).get(sub.get('id')) for s in sub['mapping']}
    offsets={side:offset_for(self.project,bid,side) for side in sub['mapping']}
    from core.print_calibration import saved_calibration
    cals={side:(None if preview else saved_calibration(self.device_settings(),side,[w,h])) for side in sub['mapping']}
    marks=self.mark_options
    def job():
     from core.engine import draw_overlay_pages
-    from core.print_geometry import check_print_frame,prepare_print_pdf
+    from core.print_geometry import prepare_print_pdf
     with fitz.open() as doc:
      for idx,side in enumerate(sub_copy['mapping']):
       self.events.put(('progress',f'正在生成第 {idx+1}/{len(sub_copy["mapping"])} 页 PDF…'))
-      check_print_frame(run_copy,blanks[side-1],side,[w,h])
+      projection,by_scan=sheet_projection(blanks[side-1],run_copy,sub_copy,side,[w,h],card_mode,frames[side])
       rows=[r for r in run_copy['results'] if r['page']==side]
       bgs=[run_copy.get('review_pages',{}).get(str(side),sub_copy['pages'][idx])] if preview else None
-      draw_overlay_pages(doc,rows,[side],w,h,*offsets[side],backgrounds=bgs,marks=marks,calibration=cals[side])
+      if preview and projection is not None:bgs=[sub_copy['pages'][idx]]
+      draw_overlay_pages(doc,rows,[side],w,h,*offsets[side],backgrounds=bgs,marks=marks,calibration=cals[side],projection=projection)
      prepare_print_pdf(doc,[w,h]);Path(path).write_bytes(doc.tobytes())
     return path
    self.worker(job,lambda out:self.status.set('已导出：'+out+'。打印选择实际大小100%，核对纸张与页序。'))

@@ -325,6 +325,7 @@ def enforce_run_review_holds(run):
 
 
 def output_issue(r):
+    if r.get('answer_stale'):return '参考答案已改，请到第2步重批此题'
     if r.get('region_stale'):return '题框已调整，待重批'
     if r.get('incomplete_review_hold'):return '独立复判未完成或存在分歧'
     if (r.get('position_pending') or r.get('geometry_review') or

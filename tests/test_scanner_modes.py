@@ -92,9 +92,26 @@ class WindowsScannerTests(unittest.TestCase):
             stack.assert_not_called()
             named.assert_not_called()
 
+    @patch('sys.platform', 'win32')
+    def test_existing_webscan_defaults_to_driver_and_preserves_profile_on_restart(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('core.hanvon_webscan.scan_web', return_value=['page']) as web, \
+                patch('core.scan_quality.enhanced_scan', return_value=['enhanced']) as enhanced:
+            session = WorkspaceSession(tmp)
+            session.save_equipment_settings([], PAPER, {'scanner_profile': PROFILE})
+            self.assertEqual(wf.capture(session, PAPER, False, 'feeder'), ['page'])
+            self.assertTrue(web.call_args.kwargs['driver_ui'])
+            enhanced.assert_not_called()
+            for quality, expected in [('software', ['enhanced']), ('driver', ['page'])]:
+                session.save_equipment_settings([], PAPER, {'scanner_profile': PROFILE, 'hanvon_quality': quality})
+                session = WorkspaceSession(tmp)
+                self.assertEqual(session.local_preferences.devices['scanner_profile'], PROFILE)
+                self.assertEqual(wf.capture(session, PAPER, True, 'feeder_duplex'), expected)
+            self.assertEqual(web.call_count, 2)
+            enhanced.assert_called_once()
+
     def test_hanvon_feeder_preserves_enhancement_and_driver_ui(self):
         with patch('core.scan_quality.enhanced_scan') as enhanced, patch('core.hanvon_webscan.scan_web') as web:
-            capture_scan({'scanner_profile': PROFILE}, PAPER, Mock(), True, None, scan_mode='feeder_duplex')
+            capture_scan({'scanner_profile': PROFILE, 'hanvon_quality': 'software'}, PAPER, Mock(), True, None, scan_mode='feeder_duplex')
             self.assertTrue(enhanced.call_args.args[3])
             web.assert_not_called()
             capture_scan({'scanner_profile': DRIVER_UI}, PAPER, Mock(), False, None, scan_mode='feeder')

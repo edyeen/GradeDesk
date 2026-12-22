@@ -73,7 +73,9 @@ def _review_token(session, run, row):
 
 
 def _enrich_row(session, run, row, question, original):
+    from core.marks import review_symbol
     init_mark(row, question)
+    paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
     side = row.get('page', 1)
     aligned = bool(run.get('review_pages', {}).get(str(side)))
     crop_rect, target_box = crop_boxes(run, row, question or {}, aligned)
@@ -96,6 +98,7 @@ def _enrich_row(session, run, row, question, original):
         'geometry_review': bool(row.get('geometry_review', False)),
         'geometry_note': row.get('geometry_note') or '',
         'mark_box': row.get('mark_box'),
+        'symbol': review_symbol(row,question,session.mark_options,paper),
         'check_style': row.get('check_style') or '轻快勾',
         'reading_summary': _reading_text(run, row, original),
         'crop_rect': crop_rect,
@@ -357,7 +360,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row['reviewed'] = False
             row.pop('auto_approved', None)
         elif teacher_decided:
-            if row.get('verdict') in DECIDED and valid_box(row.get('mark_box')) and not row.get('region_stale'):
+            if row.get('verdict') in DECIDED and valid_box(row.get('mark_box')) and not row.get('region_stale') and not row.get('position_pending') and not row.get('geometry_review'):
                 row['position_pending'] = False
                 row['geometry_review'] = False
                 row['reviewed'] = True
@@ -479,7 +482,9 @@ def _face_plan_for_batch(session, batch_id: str, side: int, *, reverse: bool = F
     plan = print_plan(session.project, batch_id, side, reverse=reverse, require_calibration=False,
                       sheet_numbers=numbers, skip_teacher=True)
     options = mark_options(session.mark_options)
-    return [dict(item, marks=options) for item in plan]
+    from core.marks import output_rows
+    paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
+    return [dict(item, marks=options,rows=output_rows(item['rows'],session.project,options,paper)) for item in plan]
 
 
 def get_print_state(session, batch_id: str | None = None):
@@ -509,12 +514,14 @@ def get_print_state(session, batch_id: str | None = None):
                     (s['mapping'] for s in sheets if s.get('mapping')), side_list)
             for side in side_list:
                 ready = False
+                per_sheet = False
                 reason = ''
                 count = 0
                 try:
                     plan = _face_plan_for_batch(session, chosen_id, side)
                     ready = bool(plan)
                     count = len(plan)
+                    per_sheet = ready and all(item.get('student_scan') for item in plan)
                 except ValueError as exc:
                     reason = str(exc)
                 cal_src, cal_val = calibration_source(dev, side, paper)
@@ -522,6 +529,7 @@ def get_print_state(session, batch_id: str | None = None):
                     'side': side,
                     'label': f'第 {side} 页' if chosen_batch.get('booklet') else '正面' if side == 1 else '背面',
                     'ready': ready,
+                    'student_scan': per_sheet,
                     'reason': reason,
                     'count': count,
                     'offset': list(offset_for(session.project, chosen_id, side)),
@@ -1090,8 +1098,8 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
 def paper_setup(session,action,side,path,batch_id):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
-    from core.print_reframe import batch_frame,batch_sheets,update_print_frames
-    if side not in (1,2):
+    from core.print_reframe import batch_frame,batch_sheets,update_print_frames,match_student_sheets
+    if action != 'student' and side not in (1,2):
         raise ValueError('请选择正面或背面。')
     with session._lock:
         project=session.project
@@ -1105,6 +1113,11 @@ def paper_setup(session,action,side,path,batch_id):
             profile(dev,0,paper,values)
             project['settings'].setdefault('print_geometry',{}).pop(str(side),None)
             message='已保存本机校准，上下偏差（毫米） '+str(values[:4])
+        elif action=='student' and batch_id:
+            if not 1 <= side <= len(project['blank']):
+                raise ValueError('找不到本面模板，请核对批次和页码。')
+            count=match_student_sheets(project,batch_id,side,paper)
+            message=f'已按 {count} 张学生原卷逐张定位，批改和复核结果均保留。请先按实际大小试印首张。'
         elif action in ('match','reset') and batch_id:
             frame=batch_frame(project,batch_id,side,paper) if action=='match' else None
             update_print_frames(project,batch_id,side,list(batch_sheets(project,batch_id,side)),frame)

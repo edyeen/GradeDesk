@@ -26,27 +26,14 @@ def capture_scan(settings, paper, progress, duplex, cancel, *, scan_mode=None):
     check(cancel)
     with tempfile.TemporaryDirectory(prefix='gradedesk_scan_', ignore_cleanup_errors=True) as directory:
         from core.hanvon_stack import HANVON_PROFILE, scan_stack
-        from core.hanvon_webscan import DRIVER_UI, PROFILE, scan_web
+        from core.hanvon_webscan import DRIVER_UI, PROFILE, capture_webscan
 
         profile = settings.get('scanner_profile', '')
         progress('扫描通道 · ' + profile)
         if mode == 'flatbed' and profile in (PROFILE, DRIVER_UI, HANVON_PROFILE):
             raise ValueError('汉王 HW-3125 专用通道仅支持输稿器。请改用输稿器扫描，或先在设备设置中选择带稿台的扫描仪。')
         if profile in (PROFILE, DRIVER_UI):
-            if profile == PROFILE:
-                from core.scan_quality import enhanced_scan
-                return enhanced_scan(
-                    scan_web, directory, paper, duplex, progress, settings.get('_notify_pages'), cancel
-                )
-            return scan_web(
-                directory,
-                paper,
-                duplex,
-                progress,
-                settings.get('_notify_pages'),
-                driver_ui=True,
-                cancel=cancel,
-            )
+            return capture_webscan(settings, directory, paper, duplex, progress, cancel)
         if profile == HANVON_PROFILE or profile.startswith(('twain:', 'wia:')):
             return scan_stack(
                 settings.get('scanner_exe', ''),

@@ -14,7 +14,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api, mediaUrl } from '../api';
+import { api, mediaUrl, subscribeTask } from '../api';
 import type { BackendConfig, NormBox, QuestionItem, QuestionsState, WorkspaceState } from '../types';
 
 interface Step2AnswersViewProps {
@@ -106,6 +106,20 @@ export function Step2AnswersView({
     () => (data?.items ?? []).filter((q) => (q.page || 1) === page),
     [data, page],
   );
+
+  async function regradeOne(batch: NonNullable<QuestionsState['regrade_batches']>[number], q: QuestionItem) {
+    if(!window.confirm(`只重批「${batch.name}」中答案已改的「${q.label}」？保留教师手动判分。模型调用可能计费。`))return;
+    setSaving(true);setError(null);
+    try {
+      const started=await api.startGradeBatch(batch.id,{mode:batch.mode,question_id:q.id,preserve_teacher:true});
+      const done=await subscribeTask<{failures?:string[],stop_detail?:string}>(started.id,s=>onNotify(s.message || '正在重批本题'));
+      await load();
+      onStateChange(await api.projectState());
+      const problem=done.error||done.result?.stop_detail||done.result?.failures?.join('；');
+      if(problem || done.status!=='done')setError(problem||'重批未完成，请查看剩余数量');
+      else onNotify('本题已重批，请核对疑点');
+    }catch(e){setError((e as Error).message);}finally{setSaving(false);}
+  }
 
   async function handleSaveQuestion(confirmNow: boolean) {
     if (!draft) return;
@@ -754,6 +768,11 @@ export function Step2AnswersView({
                 >
                   保存并确认此题
                 </button>
+                {data?.regrade_batches?.filter(b=>b.question_ids.includes(draft.id)).map(b=>
+                  <button key={b.id} type="button" disabled={saving||!selected?.confirmed||draft.answer!==selected.answer||draft.rubric!==selected.rubric}
+                    className="rounded-lg bg-amber-100 p-2 text-sm text-amber-900 disabled:opacity-50" onClick={()=>void regradeOne(b,draft)}>
+                    {selected?.confirmed?'仅重批本题':'确认后可重批'} · {b.name}
+                  </button> )}
                 <button
                   type="button"
                   disabled={saving}

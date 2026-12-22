@@ -542,6 +542,17 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
 # ───────────────────────── Step 2: Questions & Layout ─────────────────────────
 
 
+def _pending_answers(project):
+    pending=[]
+    for batch in project.get('batches',[]):
+        runs=latest_runs(project,batch['id'])
+        ids=sorted({row['id'] for run in runs.values() for row in run.get('results',[]) if row.get('answer_stale')})
+        if ids:
+            pending.append(dict(id=batch['id'],name=batch.get('name') or batch['id'],question_ids=ids,
+                                mode='precise' if any(r.get('grading_mode')=='precise' for r in runs.values()) else 'fast'))
+    return pending
+
+
 def get_questions_state(session):
     with session._lock:
         qs = session.project.get('questions', [])
@@ -549,6 +560,7 @@ def get_questions_state(session):
         issues_raw = validate_template_layout_before_batch(session.project, blank, qs) if qs and blank else []
         issues = [{'label': label, 'reasons': list(reasons)} for label, reasons in issues_raw]
         return {
+            'regrade_batches': _pending_answers(session.project),
             'items': copy.deepcopy(qs),
             'blank_count': len(blank),
             'layout_approved': layout_is_approved(session.project, qs) if qs and blank else False,
@@ -695,11 +707,16 @@ def update_question(session, question_id: str, payload: dict):
         if not changed:
             return {'questions': get_questions_state(session), 'state': session.state_summary()}
         changes = []
-        if region_changed and not content_changed:
+        answer_only=(content_changed and not geometry_changed
+                     and any(updated.get(k)!=target.get(k) for k in ('answer','rubric'))
+                     and all(updated.get(k)==target.get(k) for k in ('prompt','type','page','needs_context')))
+        if answer_only or (region_changed and not content_changed):
             old_version = int(target.get('region_version', 0))
             updated['region_version'] = old_version + 1
             runs = [run for run in session.project.get('runs', ())
                     if not run.get('comparison_only') and run.get('revision') == session.project.get('revision', 0)]
+            if answer_only:
+                runs=list({r['submission']:r for r in runs}.values())
             if sync_only:
                 # 同一份原纸只同步最新有效记录，保留旧批次的历史快照。
                 runs = list({run['submission']: run for run in runs}.values())
@@ -725,6 +742,11 @@ def update_question(session, question_id: str, payload: dict):
                                 next_row[key] = old_version + 1
                         next_row['region_version'] = old_version + 1
                     else:
+                        if answer_only:
+                            next_row['answer_stale']=True
+                            if not row.get('region_stale') or row.get('answer_stale'):
+                                for key in ('verdict_region_version','transcription_region_version','mark_region_version'):
+                                    if next_row.get(key,old_version)==old_version:next_row[key]=old_version+1
                         next_row['region_stale'] = True
                         next_row['reviewed'] = False
                         next_row.pop('auto_approved', None)
@@ -734,9 +756,9 @@ def update_question(session, question_id: str, payload: dict):
         seed_layout(qs)
         if geometry_changed:
             session.project.pop('teacher_layout_approval', None)
-        if content_changed:
+        if content_changed and not answer_only:
             _invalidate(session)
-        elif region_changed:
+        elif region_changed or answer_only:
             affected_batches = set()
             subs = session.project.get('submissions', ())
             for sub_idx, row, next_row in changes:
@@ -1439,7 +1461,8 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
 
 
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
-                     submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True):
+                     submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True,
+                     question_id: str | None = None):
     if mode not in MODE_LABELS:
         raise ValueError('无效的批改模式。')
     with session._lock:
@@ -1464,16 +1487,23 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         from core.subjects import apply_rules
         qs = apply_rules(session.project, qs)
         grader, reviewer, scope = _build_grade_connections(session, mode)
-        if session.project.get('layout_engine_version', 0) < 86:
+        if not question_id and session.project.get('layout_engine_version', 0) < 86:
             _invalidate(session)
             session.project['calibrations'] = {}
             session.project['layout_engine_version'] = 86
 
-        requested = list(select_work(
-            session.project, batch_id, qs,
-            'card' if grader.get('_card_judge') else grader.get('_grading_mode'),
-            selected=submission_index, full=full,
-        ))
+        if question_id is not None:
+            if full or submission_index is not None or not any(q['id']==question_id for q in qs):
+                raise ValueError('请选择有效的单道题。')
+            requested=[(i,r,{question_id}) for i,r in latest_runs(session.project,batch_id).items()
+                       if not session.project['submissions'][i].get('excluded') and
+                       any(v.get('id')==question_id and v.get('answer_stale') for v in r.get('results',()))]
+        else:
+            requested = list(select_work(
+                session.project, batch_id, qs,
+                'card' if grader.get('_card_judge') else grader.get('_grading_mode'),
+                selected=submission_index, full=full,
+            ))
         if not requested:
             raise ValueError('所选范围没有需要继续批改的题目。')
 
@@ -1596,7 +1626,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
 
                 runs = session.project.setdefault('runs', [])
                 existing = next(
-                    (idx for idx, r in enumerate(runs)
+                    (idx for idx in reversed(range(len(runs))) for r in [runs[idx]]
                      if r.get('submission') == run_obj['submission']
                      and r.get('revision') == run_obj['revision']
                      and not r.get('comparison_only')),
@@ -1855,7 +1885,13 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 prepared = None
                 local_fixed = 0
                 stale_ids: set[str] = set()
-                if targets is not None and old:
+                if question_id:
+                    side=next(q['page'] for q in qs if q['id']==question_id)
+                    stored=old.get('review_pages',{}).get(str(side))
+                    reg=old.get('registrations',{}).get(str(side),{})
+                    if stored and reg.get('alignment_checked') and not reg.get('print_frame'):
+                        prepared={side:(stored,reg.copy())}
+                elif targets is not None and old:
                     stale_ids = {r['id'] for r in old.get('results', ()) if r.get('region_stale')}
                     replayable = targets - stale_ids
                     replayed = replay_scores(old, qs, replayable, paper) if replayable else set()
@@ -1923,7 +1959,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                         targets = None
 
                 resume_initial = None
-                if reviewer and not local.get('_card_judge') and old and targets and prepared is not None:
+                if not question_id and reviewer and not local.get('_card_judge') and old and targets and prepared is not None:
                     resume_initial = resume_review_input(old, targets, local, signatures)
                 raw_result = grade_with_review(
                     local, qs, templates, subs[idx], paper, record_fn, announce,
@@ -1964,6 +2000,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                             )
                         return idx, None, RuntimeError('模型请求未完成，未取得有效识别结果。')
 
+                if question_id and {v.get('id') for v in raw_result.get('results',())}!={question_id}:
+                    raise ValueError('未获得本题独立判分，保留原记录。')
                 # Stamp before merging so untouched questions retain their own route.
                 for first in raw_result.get('original_results', ()):
                     first['initial_signature'] = signatures[0]
@@ -1975,9 +2013,11 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 for r in result.get('results', []):
                     if r.get('id') in refreshed_ids:
                         r.pop('region_stale', None)
+                        r.pop('answer_stale', None)
                         if r['id'] in q_versions:
                             r['region_version'] = q_versions[r['id']]
                 if targets is not None and old:
+                    result.setdefault('auto_review_summary',{'attempted':len(targets),'resolved':0})
                     result['auto_review_summary']['attempted'] += local_fixed
                     result['auto_review_summary']['resolved'] += local_fixed
                 dual_items = ((result.get('dual_review') or {}).get('items')) or {}

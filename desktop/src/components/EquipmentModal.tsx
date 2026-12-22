@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { api, pickOpenFile } from '../api';
 import type { DeviceDetection, MarkOptions, MarkPreviewGeometry, SystemInfo } from '../types';
+import { driverReference, twainProfile, webScanProfile } from '../hanvon';
 import { DeviceCalibration } from './DeviceCalibration';
 import { Modal } from './Modal';
 
@@ -21,6 +22,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [customH, setCustomH] = useState('297');
   const [printerName, setPrinterName] = useState('');
   const [scannerProfile, setScannerProfile] = useState('');
+  const [quality, setQuality] = useState('driver');
   const [scannerExe, setScannerExe] = useState('');
   const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
@@ -45,6 +47,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
         setPaperPreset(matched ? matched[0] : '__custom__');
         setPrinterName(eqRes.devices.printer_name ?? '');
         setScannerProfile(eqRes.devices.scanner_profile ?? '');
+        setQuality(eqRes.devices.hanvon_quality === 'software' ? 'software' : 'driver');
         setScannerExe(eqRes.devices.scanner_exe ?? '');
         setScanDpi(eqRes.devices.scan_dpi ?? '300');
         setMarks(markRes);
@@ -98,6 +101,9 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
       }
       if (scannerProfile.trim()) {
         deviceUpdates.scanner_profile = scannerProfile.trim();
+        if (info.platform === 'windows' && scannerProfile.trim() === webScanProfile) {
+          deviceUpdates.hanvon_quality = quality;
+        }
         deviceUpdates.scan_dpi = String(Math.max(50, Math.min(600, Number(scanDpi) || 300)));
         if (info.platform !== 'macos' && scannerExe.trim()) {
           deviceUpdates.scanner_exe = scannerExe.trim();
@@ -239,9 +245,36 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             )}
           </div>
 
+          {info.platform === 'windows' && (scannerProfile === webScanProfile || scannerProfile === twainProfile) && (
+            <div className="space-y-2 rounded-xl border border-teal-200 bg-teal-50/50 p-4">
+              <label className="block text-sm font-medium text-teal-950">
+                汉王 HW-3125 · 扫描画质
+                <select
+                  className="mt-2 w-full rounded-lg border border-teal-200 bg-white px-3 py-2 text-sm"
+                  value={scannerProfile === twainProfile ? 'driver' : quality}
+                  onChange={(e) => {
+                    if (e.target.value === 'software') setScannerProfile(webScanProfile);
+                    setQuality(e.target.value);
+                  }}
+                >
+                  <option value="driver">汉王 TWAIN 调图（推荐）</option>
+                  <option value="software">纸羽自动增强（不弹窗）</option>
+                </select>
+              </label>
+              {scannerProfile === twainProfile || quality === 'driver' ? (
+                <p className="text-xs leading-5 text-teal-900">
+                  保存后，每批扫描会打开汉王窗口。首次请调好亮度、对比度并在驱动中保存。{driverReference}
+                  每次核对彩色、300 DPI、纸型和单双面，关闭跳过空白页，保留完整纸边。纸羽直接使用驱动图像。
+                </p>
+              ) : (
+                <p className="text-xs leading-5 text-teal-900">纸羽控制单双面，采集 300 DPI 彩色图像并自动增强，同时保留原图。</p>
+              )}
+            </div>
+          )}
+
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-700">本机打印机检测</span>
+              <span className="text-sm font-medium text-slate-700">本机打印机与扫描仪</span>
               <button
                 type="button"
                 disabled={detecting}
@@ -451,13 +484,29 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           </div>
           <div className="grid grid-cols-2 gap-3">
             <label className="block text-sm text-slate-700">
-              勾大小（%）
+              批注位置
+              <select className="block w-full rounded-lg border p-2" value={marks.placement ?? ''} onChange={e=>setMarks({...marks,placement:e.target.value})}>
+                <option value="">原批注位置</option>
+                <option value="write_br">书写区右下角</option><option value="write_center">书写区中心</option>
+                <option value="question_br">题框右下角</option><option value="question_center">题框中心</option>
+              </select>
+            </label>
+            <label className="block text-sm text-slate-700">
+              基准大小
+              <select className="block w-full rounded-lg border p-2" value={marks.sizing ?? ''} onChange={e=>setMarks({...marks,sizing:e.target.value})}>
+                <option value="">原批注大小</option><option value="fixed">固定 6 × 4.5 mm</option>
+                <option value="write">匹配书写区</option><option value="question">匹配题框</option>
+              </select>
+            </label>
+            <p className="col-span-2 text-xs text-teal-800">保存后同步到本次已批作业和以后打开的作业，保留手动定位。已导出的 PDF 需重新导出。</p>
+            <label className="block text-sm text-slate-700">
+              勾和半对大小（%）
               <select
                 value={marks.check_pct ?? 100}
                 onChange={(e) => setMarks((m) => ({ ...m, check_pct: Number(e.target.value) }))}
                 className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
               >
-                {Array.from({ length: 21 }, (_, i) => 50 + i * 5).map((v) => (
+                {Array.from({ length: 56 }, (_, i) => 25 + i * 5).map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>
@@ -469,7 +518,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                 onChange={(e) => setMarks((m) => ({ ...m, wrong_pct: Number(e.target.value) }))}
                 className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
               >
-                {Array.from({ length: 21 }, (_, i) => 50 + i * 5).map((v) => (
+                {Array.from({ length: 56 }, (_, i) => 25 + i * 5).map((v) => (
                   <option key={v} value={v}>{v}</option>
                 ))}
               </select>

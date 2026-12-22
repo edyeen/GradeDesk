@@ -54,12 +54,12 @@ _POSITION_LOCK = Lock()
 _INDEX_LOCK = Lock()
 _RUNTIME = OrderedDict()
 _INDEX_LIMIT = 128
-_RENDER_VERSION = 1
+_RENDER_VERSION = 2
 
 
 def build_print_signature(plan, side, paper, offset, calibration):
     """Fingerprint the actual order, marks and printer transform."""
-    fields = ('id', 'page', 'verdict', 'mark_box', 'check_style', 'check_mm', 'score',
+    fields = ('id', 'page', 'verdict', '_display_box', 'mark_box', 'check_style', 'check_mm', 'score',
               'score_text', 'score_annotation', 'score_annotations',
               'answer_bbox', 'number_bbox', 'is_blank', 'reviewed', 'position_pending', 'geometry_review')
     sheets = [

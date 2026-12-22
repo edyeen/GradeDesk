@@ -76,6 +76,88 @@ def print_frames(project,bid,side):
     return project.get('batch_print_frames',{}).get(bid,{}).get(str(side),{})
 
 
+def student_projection(run, sheet, side, paper):
+    """Reuse this sheet's verified template-to-scan transform, including feed skew."""
+    key = str(side)
+    reg = run.get('registrations', {}).get(key, {})
+    if (run.get('coordinate_space') != 'template' or not reg.get('alignment_checked')
+            or not reg.get('accepted') or reg.get('mode') == 'ai_local'
+            or reg.get('print_frame') or not run.get('review_pages', {}).get(key)):
+        raise ValueError('缺少已核验的学生原卷定位。请在第 3 步检查这张原卷的页序和对齐状态。')
+    try:
+        scan = sheet['pages'][sheet['mapping'].index(side)]
+        sw, sh = reg.get('target_size') or reg['scan_size']
+        tw, th = reg.get('source_size') or reg['template_size']
+        size = scan.get('pdf_mm')
+        if min(sw, sh, tw, th) <= 0 or not np.isfinite([sw, sh, tw, th]).all():
+            raise ValueError
+        if size:
+            # 自动裁纸会带来几毫米偏差，不能把整张 A4 误当成 16K。
+            if len(size) != 2 or not all(abs(a-b) <= min(5, b*.02) for a,b in zip(size,paper)):
+                raise ValueError
+        elif abs((sw/sh)/(paper[0]/paper[1])-1) > .025:
+            raise ValueError
+        matrix = _matrix(reg)
+        if not np.isfinite(matrix).all():
+            raise ValueError
+        # 投影分母不能在纸面内过零，拒绝翻面、退化或明显缺边的数据。
+        corners = np.array([[0,0,1],[1,0,1],[1,1,1],[0,1,1]]) @ matrix.T
+        if not np.all(corners[:,2] > 1e-6):
+            raise ValueError
+        pts = corners[:,:2] / corners[:,2:]
+        if np.any(np.abs(pts - [[0,0],[1,0],[1,1],[0,1]]) > .12):
+            raise ValueError
+        return matrix.tolist()
+    except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError, OverflowError):
+        raise ValueError('扫描纸面与输出尺寸不符或定位异常，请核对第 5 步的输出纸型和原卷边缘。') from None
+
+
+def sheet_projection(template, run, sheet, side, paper, card_mode, frame, template_key=None):
+    """Resolve the same print coordinates for preview, confirmation and batch export."""
+    from core.print_geometry import check_print_frame, needs_paper_frame
+    reg = run.get('registrations',{}).get(str(side),{})
+    old = reg.get('print_frame')
+    if frame:
+        validate_frame(frame, template_key or page_key(template), paper)
+        if frame.get('student_scan'):
+            return student_projection(run,sheet,side,paper), True
+        if reg.get('mode')=='ai_local' or str(side) not in run.get('review_pages',{}):
+            raise ValueError('旧批注没有可换算的模板坐标。')
+        return projection_for(frame,old), False
+    if card_mode and not old and needs_paper_frame(template,paper):
+        return student_projection(run,sheet,side,paper), True
+    check_print_frame(run,template,side,paper)
+    return None, False
+
+
+def match_student_sheets(project, bid, side, paper):
+    """Validate all eligible sheets before changing only this face's print settings."""
+    from core.batching import latest_runs
+    from core.app_state import invalidate_print_jobs
+    runs = latest_runs(project, bid)
+    candidates = [(i,s) for i,s in enumerate(project['submissions']) if s.get('batch_id') == bid]
+    frames = {}
+    template_key = page_key(project['blank'][side-1])
+    for n,(i,sheet) in enumerate(candidates,1):
+        if sheet.get('excluded') or sheet.get('teacher_scored') or side not in sheet['mapping']:
+            continue
+        if not sheet.get('id') or sheet['id'] in frames or i not in runs:
+            raise ValueError(f'原纸 {n:03d} 缺少独立编号或本轮批改结果，请先核对批改进度。')
+        try:
+            matrix = student_projection(runs[i], sheet, side, paper)
+        except ValueError as exc:
+            raise ValueError(f'原纸 {n:03d} · {exc}') from exc
+        # 实际导出时重新读取最新批改记录，避免补扫后继续使用旧位移。
+        frames[sheet['id']] = dict(student_scan=True, paper_mm=list(paper), template_key=template_key,
+                                   homography=matrix, source_size=[1,1], target_size=[1,1])
+    if not frames:
+        raise ValueError('本批没有可定位的学生原卷。')
+    project.setdefault('batch_print_frames',{}).setdefault(bid,{})[str(side)] = frames
+    project.get('calibrations',{}).get(bid,{}).pop(str(side),None)
+    invalidate_print_jobs(project, batch_ids={bid}, faces={side}, reason='已按学生原卷重新定位')
+    return len(frames)
+
+
 def update_print_frames(project,bid,side,numbers,frame):
     sheets=batch_sheets(project,bid,side)
     if not numbers or any(n not in sheets for n in numbers):

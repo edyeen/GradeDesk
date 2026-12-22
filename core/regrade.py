@@ -39,6 +39,14 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper):
     new_verdict = row.get('verdict')
     if new_verdict not in DECIDED or row.get('is_blank'):
         return
+    if old_verdict=='incorrect' and new_verdict in CHECK_VERDICTS and not row.get('position_pending'):
+        area=(question or {}).get('write_box')
+        if row.get('manual_mark'):area=row.get('mark_box')
+        if valid_box(area) and not (row.get('single_choice') or choice_key(question or {})):
+            u,v=area[2:]
+            row['mark_box']=[max(.001,u-6/paper[0]),max(.001,v-4.5/paper[1]),u,v]
+            row.pop('corner_target',None)
+            return
     if row.get('manual_mark'):
         if old_verdict != new_verdict:
             row.pop('corner_target', None)

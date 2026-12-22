@@ -158,6 +158,8 @@ export interface EquipmentConfig {
 export interface MarkOptions {
   wrong: 'circle' | 'cross';
   hide_correct: boolean;
+  placement?: string;
+  sizing?: string;
   check_pct?: number;
   wrong_pct?: number;
   tick?: string;
@@ -386,6 +388,7 @@ export interface LayoutIssue {
 }
 
 export interface QuestionsState {
+  regrade_batches?: {id:string; name:string; mode:'precise'|'fast'; question_ids:string[]}[];
   items: QuestionItem[];
   blank_count: number;
   layout_approved: boolean;
@@ -488,6 +491,7 @@ export interface ReviewItem {
   position_pending: boolean;
   geometry_review: boolean;
   geometry_note: string;
+  symbol?: {box: NormBox; paper: number[]; paths: number[][][]; circle: boolean} | null;
   mark_box: NormBox | null;
   check_style: string;
   reading_summary: string;
@@ -538,6 +542,7 @@ export interface ReviewRunDetail {
 // ── Step 5: Print, Reports & Learning ──
 
 export interface PrintFaceStatus {
+  student_scan?: boolean;
   side: number;
   label: string;
   ready: boolean;
