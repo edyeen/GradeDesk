@@ -5,6 +5,7 @@ import secrets
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +21,7 @@ from core.app_log import (
     log_dir,
     read_recent_logs,
 )
+from core.classrooms import roster_template_bytes
 from core.native_dialog import pick_path as native_pick_path
 from core.platform_utils import open_path, open_print_settings
 from core.version import APP_VERSION
@@ -66,6 +68,16 @@ class ImportRosterBody(BaseModel):
 
 class PreviewRosterBody(BaseModel):
     path: str
+
+
+class ExportRosterTemplateBody(BaseModel):
+    path: str
+
+
+class BatchImportClassesBody(BaseModel):
+    path: str
+    sheet_names: list[str] | None = None
+    allow_conflicts: bool = False
 
 
 class EquipmentBody(BaseModel):
@@ -491,6 +503,32 @@ def create_app(
     @app.get('/api/classes')
     def list_classes(include_archived: bool = Query(default=False)):
         return {'items': session.list_classes(include_archived=include_archived)}
+
+    @app.get('/api/classes/roster-template')
+    def download_roster_template():
+        content = _run(roster_template_bytes)
+        encoded = quote('班级名单导入模板.xlsx')
+        return Response(
+            content=content,
+            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={
+                'Content-Disposition': f"attachment; filename=\"roster-template.xlsx\"; filename*=UTF-8''{encoded}",
+            },
+        )
+
+    @app.post('/api/classes/roster-template')
+    def export_roster_template(body: ExportRosterTemplateBody):
+        return _run(lambda: session.export_roster_template(body.path))
+
+    @app.post('/api/classes/batch-import/preview')
+    def preview_batch_import_classes(body: PreviewRosterBody):
+        return _run(lambda: session.preview_batch_class_import(body.path))
+
+    @app.post('/api/classes/batch-import')
+    def batch_import_classes(body: BatchImportClassesBody):
+        return _run(lambda: session.batch_import_classes(
+            body.path, body.sheet_names, allow_conflicts=body.allow_conflicts,
+        ))
 
     @app.post('/api/classes')
     def create_class(body: ClassNameBody):

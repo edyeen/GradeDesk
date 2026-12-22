@@ -42,6 +42,33 @@ class DialogTests(unittest.TestCase):
             self.assertFalse(button.instate(['disabled']))
             win.destroy()
 
+    def test_batch_import_preview_keeps_action_bar_visible(self):
+        plan = [
+            {
+                'sheet_name': f'五年级{i}班',
+                'class_name': f'五年级{i}班',
+                'status': 'ready',
+                'action': 'create',
+                'count': 2,
+                'samples': [{'number': '01', 'name': '示例甲'}, {'number': '02', 'name': '示例乙'}],
+                'conflicts': [],
+                'reason': None,
+            }
+            for i in range(1, 5)
+        ]
+        for scale in (1.33, 2.0, 2.67):
+            self.root.tk.call('tk', 'scaling', scale)
+            ClassroomWindow.preview_batch_import(self.root, plan)
+            self.root.update()
+            win = self.root.winfo_children()[-1]
+            win.geometry('540x310')
+            self.root.update()
+            button = next(c for c in children(win) if isinstance(c, ttk.Button) and c['text'] == '确认批量导入')
+            self.assertTrue(button.winfo_viewable())
+            self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), win.winfo_rooty() + 310)
+            self.assertFalse(button.instate(['disabled']))
+            win.destroy()
+
     def test_oversized(self):
         with patch.object(dialog_ui,'bounds',return_value=(610,420)):
             win=tk.Toplevel(self.root)

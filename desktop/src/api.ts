@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   BackendConfig,
+  BatchImportClassesResponse,
+  BatchImportPreviewResponse,
   BatchesState,
   ClassLearningSummary,
   Classroom,
@@ -279,6 +281,21 @@ export const api = {
       `/api/classes/${classId}/import-roster`,
       { method: 'POST', body: JSON.stringify({ path, sheet_name: sheet_name ?? null, allow_conflicts }) },
     ),
+  exportRosterTemplate: (path: string) =>
+    request<{ ok: boolean; path: string }>('/api/classes/roster-template', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  previewBatchImportClasses: (path: string) =>
+    request<BatchImportPreviewResponse>('/api/classes/batch-import/preview', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  batchImportClasses: (path: string, sheet_names?: string[], allow_conflicts = false) =>
+    request<BatchImportClassesResponse>('/api/classes/batch-import', {
+      method: 'POST',
+      body: JSON.stringify({ path, sheet_names: sheet_names ?? null, allow_conflicts }),
+    }),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),
   saveModelSettings: (fields: Partial<ModelFields>, hub?: ModelHubConfig) =>

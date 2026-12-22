@@ -1,0 +1,5 @@
+# 主分支代码、工作流和审核规则均由有写权限的维护者审核。
+* @edyeen @ASPshijiu
+# 仅对简短使用说明开放免人工审批。
+/README.md
+/docs/teachers/*.md

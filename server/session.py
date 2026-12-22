@@ -20,6 +20,7 @@ from core.app_state import (
 )
 from core.classrooms import (
     ClassRegister,
+    plan_batch_class_import,
     read_roster,
     roster_rows_with_summary,
     ordered_roster_students,
@@ -28,6 +29,7 @@ from core.classrooms import (
     register_path,
     roster_number_conflicts,
     roster_rows,
+    write_roster_template,
 )
 from core.cloud_ocr import OCR_MODELS, OCR_URL
 from core.discovery import detect as detect_local_devices
@@ -779,6 +781,110 @@ class WorkspaceSession:
                 'source_columns': details['source_columns'],
                 'conflicts': conflicts,
                 'students': ordered_roster_students(merged),
+            }
+
+    def export_roster_template(self, file_path: str):
+        if not str(file_path or '').strip():
+            raise ValueError('请选择保存路径。')
+        saved = write_roster_template(file_path)
+        return {'ok': True, 'path': str(saved)}
+
+    def _read_batch_excel(self, file_path: str):
+        target = Path(file_path).expanduser()
+        if not target.is_file():
+            raise FileNotFoundError(f'找不到名单文件：{target}')
+        suffix = target.suffix.lower()
+        if suffix == '.xls':
+            raise ValueError('暂不支持旧版 .xls 格式，请先在 Excel 或 WPS 中另存为 .xlsx 后重新导入。')
+        if suffix != '.xlsx':
+            raise ValueError(
+                '批量导入班级仅支持 Excel 工作簿（.xlsx），每个工作表对应一个班级。'
+                '单班 CSV 请选中班级后使用「导入 Excel / CSV」。'
+            )
+        sheets = read_roster(target)
+        if not sheets:
+            raise ValueError('Excel 文件中没有可读取的可见工作表。')
+        return target, sheets
+
+    def preview_batch_class_import(self, file_path: str):
+        target, sheets = self._read_batch_excel(file_path)
+        with self._lock:
+            existing = self.class_register.list(include_archived=True)
+            plan = plan_batch_class_import(sheets, existing)
+            items = [
+                {
+                    'sheet_name': item['sheet_name'],
+                    'class_name': item['class_name'],
+                    'status': item['status'],
+                    'action': item['action'],
+                    'existing_class_id': item['existing_class_id'],
+                    'existing_class_name': item['existing_class_name'],
+                    'existing_student_count': item['existing_student_count'],
+                    'count': item['count'],
+                    'samples': item['samples'],
+                    'source_columns': item['source_columns'],
+                    'duplicates_removed': item['duplicates_removed'],
+                    'conflicts': item['conflicts'],
+                    'reason': item['reason'],
+                }
+                for item in plan
+            ]
+            return {
+                'path': str(target),
+                'sheets': items,
+                'summary': {
+                    'total_sheets': len(items),
+                    'ready_count': sum(1 for item in items if item['status'] == 'ready'),
+                    'create_count': sum(1 for item in items if item['action'] == 'create'),
+                    'update_count': sum(1 for item in items if item['action'] == 'update'),
+                    'skipped_count': sum(1 for item in items if item['status'] == 'skipped'),
+                    'error_count': sum(1 for item in items if item['status'] == 'error'),
+                    'conflict_sheets': sum(1 for item in items if item['status'] == 'ready' and item['conflicts']),
+                    'total_students': sum(item['count'] for item in items if item['status'] == 'ready'),
+                },
+            }
+
+    def batch_import_classes(
+        self,
+        file_path: str,
+        sheet_names: list[str] | None = None,
+        *,
+        allow_conflicts: bool = False,
+    ):
+        _target, sheets = self._read_batch_excel(file_path)
+        with self._lock:
+            existing = self.class_register.list(include_archived=True)
+            plan = plan_batch_class_import(sheets, existing)
+            plan_by_name = {item['sheet_name']: item for item in plan}
+            if sheet_names is not None:
+                requested = list(dict.fromkeys(sheet_names))
+                if not requested:
+                    raise ValueError('请至少选择一个要导入的班级工作表。')
+                selected = []
+                for name in requested:
+                    item = plan_by_name.get(name)
+                    if item is None:
+                        raise ValueError(f'找不到工作表「{name}」，可选工作表：{", ".join(plan_by_name)}。')
+                    if item['status'] != 'ready':
+                        raise ValueError(f'工作表「{name}」无法导入：{item["reason"]}')
+                    selected.append(item)
+            else:
+                errors = [item for item in plan if item['status'] == 'error']
+                if errors:
+                    detail = '；'.join(f'「{item["sheet_name"]}」：{item["reason"]}' for item in errors[:3])
+                    extra = f' 等共 {len(errors)} 个工作表' if len(errors) > 3 else ''
+                    raise ValueError(f'存在无法导入的工作表：{detail}{extra}。请修正后重试，或在预览中取消勾选异常工作表。')
+                selected = [item for item in plan if item['status'] == 'ready']
+            if not selected:
+                raise ValueError('文件中没有可导入的班级工作表。请确认工作表包含「姓名」列及学生名单。')
+            imported = self.class_register.batch_import_classes(selected, allow_conflicts=allow_conflicts)
+            return {
+                'imported': imported,
+                'created_count': sum(1 for item in imported if item['action'] == 'created'),
+                'updated_count': sum(1 for item in imported if item['action'] == 'updated'),
+                'total_students': sum(item['count'] for item in imported),
+                'duplicates_removed': sum(item['duplicates_removed'] for item in imported),
+                'classes': self.list_classes(include_archived=True),
             }
 
     def get_model_settings(self):
