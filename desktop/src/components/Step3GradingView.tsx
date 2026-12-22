@@ -82,6 +82,7 @@ export function Step3GradingView({
   const [scanning, setScanning] = useState(false);
   const [scanDuplex, setScanDuplex] = useState(false);
   const driverHint = scanHint(info.platform, state.devices, scanDuplex);
+  const [scanMessage, setScanMessage] = useState('');
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const booklet = (data?.blank_count ?? 0) > 2;
   const scanSources = singleScanSources(info.platform, state.devices?.scanner_profile)
@@ -101,6 +102,17 @@ export function Step3GradingView({
   const grading = task?.kind === 'grade';
   const locked = busy || launching || Boolean(task);
   const pairingLocked = busy || launching || task?.kind === 'auto_pair';
+
+  useEffect(() => {
+    if (!scanning) { setScanMessage(''); return; }
+    let active = true;
+    const poll = () => void api.scanStatus().then(r => {
+      if (active) setScanMessage(r.message || '');
+    }).catch(() => {});
+    poll();
+    const timer = setInterval(poll, 800);
+    return () => { active = false; clearInterval(timer); };
+  }, [scanning]);
 
   useEffect(() => {
     mounted.current = true;
@@ -899,8 +911,11 @@ export function Step3GradingView({
         onClose={() => void updateDraft(undefined, true)}
         footer={
           <>
-            {scanning && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
-              onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>}
+            {scanning && <>
+              <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '扫描中，请等进纸停止后再整理纸张。'}</span>
+              <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
+                onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
+            </>}
             {data?.pending.active && (
               <button
                 type="button"

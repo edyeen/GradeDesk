@@ -123,7 +123,7 @@ class WindowsScannerTests(unittest.TestCase):
 
         def device(args, *unused, **kwargs):
             output = Path(args[args.index('-o') + 1])
-            Image.new('RGB', (60, 80), 'white').save(output.with_name('page-0001.png'))
+            Image.new('RGB', (60, 80), 'white').save(output.with_name('page-0001.jpg'), format='JPEG')
             return Mock(returncode=0)
 
         with patch('core.scan_control.console', side_effect=device) as run:
@@ -132,9 +132,12 @@ class WindowsScannerTests(unittest.TestCase):
                 pages = capture_scan(settings, paper, Mock(), False, None, scan_mode='flatbed')
                 self.assertEqual(pages[0]['scan_dpi'], 300)
                 args = run.call_args.args[0]
+                output = Path(args[args.index('-o') + 1])
+                self.assertEqual(output.suffix, '.jpg')
+                self.assertEqual(args[args.index('--jpegquality') + 1], '92')
                 self.assertNotIn('-p', args)
                 self.assertIn('--noprofile', args)
-                for key, value in (('--driver', driver), ('--device', 'Test:01'), ('--source', 'flatbed'),
+                for key, value in (('--driver', driver), ('--device', 'Test:01'), ('--source', 'glass'),
                                    ('--dpi', '300'), ('--bitdepth', 'color'),
                                    ('--pagesize', f'{paper[0]:g}x{paper[1]:g}mm')):
                     self.assertEqual(args[args.index(key) + 1], value)
@@ -150,7 +153,7 @@ class WindowsScannerTests(unittest.TestCase):
                 patch('core.scan_control.console', side_effect=device) as run, \
                 patch('core.scan_capture.load_pages', return_value=['page']):
             windows.name = 'nt'
-            for mode, duplex, source in ((None, False, None), (None, True, 'duplex'), ('flatbed', False, 'flatbed'),
+            for mode, duplex, source in ((None, False, None), (None, True, 'duplex'), ('flatbed', False, 'glass'),
                                          ('feeder', False, 'feeder'), ('feeder_duplex', True, 'duplex')):
                 self.assertEqual(capture_scan(settings, PAPER, Mock(), duplex, None, scan_mode=mode), ['page'])
                 args = run.call_args.args[0]

@@ -359,6 +359,7 @@ export const api = {
   // Step 1
   getSetupState: () => request<SetupState>('/api/setup/state'),
   stopScan: () => request<{active:boolean}>('/api/scan/stop', {method:'POST'}),
+  scanStatus: () => request<{active:boolean; message:string}>('/api/scan/status'),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
     scan?: boolean; duplex?: boolean; scan_mode?: ScanMode;

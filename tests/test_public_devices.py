@@ -47,7 +47,7 @@ class PublicDeviceTests(unittest.TestCase):
         with TemporaryDirectory() as d:
             exe=Path(d)/'test.exe';exe.touch()
             for driver in ['wia','twain']:
-                with patch('core.hanvon_stack.subprocess.run',return_value=Mock(returncode=1,stderr=b'jam')) as bridge:
+                with patch('core.scan_control.console',return_value=Mock(returncode=1,stderr=b'jam',stdout=b'')) as bridge:
                     with self.assertRaisesRegex(ValueError,'PDF'):
                         scan_stack(exe,d,[210,297],False,Mock(),driver+':Office ADF')
                     args=bridge.call_args.args[0]

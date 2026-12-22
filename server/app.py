@@ -657,6 +657,12 @@ def create_app(
 
     # ── Step 1: Setup & Analyze ──
 
+    @app.get('/api/scan/status')
+    def scan_status():
+        with session._lock:
+            event=getattr(session,'scan_stop',None)
+            return {'active':bool(event),'message':getattr(session,'scan_message','') or ''}
+
     @app.post('/api/scan/stop')
     def stop_scan():
         with session._lock:
