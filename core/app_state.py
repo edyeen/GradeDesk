@@ -167,9 +167,12 @@ def history(index):
                               (folder,'*.gradedesk.json')):
         try:
             for p in directory.glob(pattern):
-                key=os.path.normcase(str(p))
-                if key in seen or p.is_symlink() or not p.is_file():continue
-                try:candidates.append((p.stat().st_mtime,p))
+                if p.is_symlink() or not p.is_file():continue
+                resolved=_recent_path(str(p))
+                target=resolved if resolved is not None else p
+                key=os.path.normcase(str(target))
+                if key in seen:continue
+                try:candidates.append((target.stat().st_mtime,target))
                 except OSError:continue
                 seen.add(key)
         except OSError:continue
