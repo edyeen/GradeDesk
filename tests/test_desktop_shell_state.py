@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from core import theme
-from core.app_state import DONE, NOT_STARTED, WORKING, compute_step_states, read_recent_projects, remember_project
+from core.app_state import DONE, NOT_STARTED, WORKING, compute_step_states, history, read_recent_projects, remember_project
 
 
 class ThemeTests(unittest.TestCase):
@@ -80,6 +80,43 @@ class RecentProjectTests(unittest.TestCase):
             self.assertEqual(item['name'],'test')
             index.write_text(json.dumps([None,{'path':'\0'},item,item]),encoding='utf8')
             self.assertEqual(read_recent_projects(index),[item])
+
+    def test_history_preserves_distinct_projects_with_the_same_filename(self):
+        # Exercise parent path normalization even without Windows symlink privileges.
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = root / 'recent.json'
+            projects = [root / '纸羽作业' / unit / '练习.gradedesk.json' for unit in ('一', '二')]
+            for project in projects:
+                project.parent.mkdir(parents=True)
+                project.write_text('{}', encoding='utf8')
+            remember_project(index, projects[0])
+            with patch.object(Path, 'home', return_value=root / '纸羽作业' / '..'):
+                self.assertCountEqual([item['path'] for item in history(index)],
+                                      [str(project.resolve()) for project in projects])
+
+    def test_history_dedupes_and_normalizes_symlinked_parent_paths(self):
+        with TemporaryDirectory() as folder:
+            base=Path(folder)
+            real_home=base/'real_home'
+            alias_home=base/'alias_home'
+            delivered_dir=real_home/'纸羽作业'/'单元'
+            delivered_dir.mkdir(parents=True)
+            project=delivered_dir/'已核对.gradedesk.json'
+            project.write_text('{}',encoding='utf8')
+            try:
+                alias_home.symlink_to(real_home,target_is_directory=True)
+                (real_home/'纸羽作业'/'快捷方式.gradedesk.json').symlink_to(project)
+                (real_home/'作业').symlink_to(delivered_dir,target_is_directory=True)
+            except (OSError,NotImplementedError):
+                self.skipTest('symlink creation unavailable')
+            resolved=str(project.resolve())
+            index=alias_home/'recent.json'
+            alias_project=alias_home/'纸羽作业'/'单元'/'已核对.gradedesk.json'
+            with patch.object(Path,'home',return_value=alias_home):
+                self.assertEqual([row['path'] for row in history(index)],[resolved])
+                remember_project(index,alias_project)
+                self.assertEqual([row['path'] for row in history(index)],[resolved])
 
 
 class StepStateTests(unittest.TestCase):
