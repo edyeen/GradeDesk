@@ -1057,6 +1057,9 @@ def capture(session,paper,duplex,scan_mode=None):
         event=session.scan_stop=threading.Event()
     try:
         progress=lambda msg:setattr(session,'scan_message',msg)
+        def scan_notify(pages):
+            session.scan_message=f'已扫描 {len(pages)} 面'
+        settings['_notify_pages']=scan_notify
         if sys.platform == 'darwin':
             from core.mac_scanner import profile_value, scan_pages
             if not profile_value(settings.get('scanner_profile')).strip():
@@ -1070,7 +1073,9 @@ def capture(session,paper,duplex,scan_mode=None):
     except Exception as exc:
         raise _scan_failure(ScanStopped() if event.is_set() else exc,mode) from exc
     finally:
-        with session._lock:session.scan_stop=None
+        with session._lock:
+            session.scan_stop=None
+            session.scan_message=''
     # Drivers can still return valid pages after a stop, even during PDF decoding.
     if event.is_set():raise ValueError(str(ScanStopped()))
     return pages

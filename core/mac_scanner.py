@@ -43,7 +43,7 @@ def default_helper_path():
     return str(helper)
 
 
-def run_helper(arguments, *, timeout=180, cancel=None):
+def run_helper(arguments, *, timeout=180, cancel=None, on_line=None):
     check(cancel)
     executable = default_helper_path()
     if not executable:
@@ -55,6 +55,15 @@ def run_helper(arguments, *, timeout=180, cancel=None):
     )
     deadline = time.monotonic() + timeout
     received = 0
+    seen_lines = 0
+    def dispatch(text):
+        nonlocal seen_lines
+        if on_line is None or not text:
+            return
+        lines = text.splitlines()
+        for line in lines[seen_lines:]:
+            on_line(line.strip())
+        seen_lines = len(lines)
     try:
         while True:
             check(cancel)
@@ -63,13 +72,16 @@ def run_helper(arguments, *, timeout=180, cancel=None):
                 raise RuntimeError('扫描仪长时间没有响应，已停止本次任务。')
             try:
                 stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                dispatch(stderr)
                 check(cancel)
                 break
             except subprocess.TimeoutExpired as exc:
                 # The helper logs each page on stderr. On macOS communicate()
                 # keeps the accumulated bytes across successive timeouts.
-                if arguments[0] == 'scan' and len(exc.stderr or b'') > received:
-                    received = len(exc.stderr)
+                partial = exc.stderr or ''
+                if arguments[0] == 'scan' and len(partial) > received:
+                    received = len(partial)
+                    dispatch(partial)
                     deadline = time.monotonic() + timeout
     finally:
         if process.poll() is None:
@@ -158,11 +170,17 @@ def scan_pages(profile, paper, duplex, progress, cancel=None, *, settings=None):
     mode = 'on' if duplex else 'off'
     with tempfile.TemporaryDirectory(prefix='gradedesk_mac_scan_', ignore_cleanup_errors=True) as directory:
         progress('扫描通道 · ' + profile)
+        import re
+        page_re = re.compile(r'收到第 (\d+) 面')
+        def on_line(line):
+            match = page_re.search(line)
+            if match:
+                progress(f'已扫描 {match.group(1)} 面')
         payload = run_helper([
             'scan', '--json', '--output', directory, '--name', name,
             '--unit', unit, '--dpi', str(dpi), '--width', str(width), '--height', str(height),
             '--duplex', mode, '--wait', '3', '--settle', '3',
-        ], timeout=300, cancel=cancel)
+        ], timeout=300, cancel=cancel, on_line=on_line)
         check(cancel)
         files = _scan_files(directory, payload, unit, mode)
         progress('扫描完成，正在读取页面')

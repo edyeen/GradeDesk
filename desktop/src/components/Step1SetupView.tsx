@@ -44,6 +44,7 @@ export function Step1SetupView({
   const [pasted,setPasted]=useState("");
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [scanMessage, setScanMessage] = useState('');
   const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const source = paperSource(setup);
@@ -111,6 +112,17 @@ export function Step1SetupView({
     }).catch(e => { if (active) { setError(e.message); setMobileMode(null); } });
     return () => { active = false; clearInterval(poll); if (id) stop(id); };
   }, [mobileMode]);
+
+  useEffect(() => {
+    if (!scanning) { setScanMessage(''); return; }
+    let active = true;
+    const poll = () => void api.scanStatus().then(r => {
+      if (active) setScanMessage(r.message || '');
+    }).catch(() => {});
+    poll();
+    const timer = setInterval(poll, 800);
+    return () => { active = false; clearInterval(timer); };
+  }, [scanning]);
 
   async function importGroup(method:'scan'|'files'|'mobile') {
     if (!setup || unavailable) return;
@@ -425,7 +437,7 @@ export function Step1SetupView({
 
       {scanning && (
         <div className="flex items-center justify-between gap-3 rounded-lg bg-teal-50 px-4 py-2 text-sm text-teal-900">
-          <span role="status">扫描中，请等进纸停止后再整理纸张。</span>
+          <span role="status">{scanMessage || '扫描中，请等进纸停止后再整理纸张。'}</span>
           <button type="button" className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-red-700"
             onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
         </div>
