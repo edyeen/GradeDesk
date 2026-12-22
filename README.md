@@ -14,13 +14,13 @@
 
 **① 导入试卷 → ② 核对答案与题框 → ③ 选模式批改、配名单 → ④ 快刷疑点 → ⑤ 打印与讲评**
 
-## 教师下载与使用 · 3.0 第八次预览版
+## 教师下载与使用 · Windows 第九次预览版 · Mac 第八次预览版
 
 两版都已内置运行环境，无需安装 Python。
 
 | 电脑 | 下载与启动 |
 | --- | --- |
-| Windows 64 位 | [下载单文件 EXE](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-Windows-x64.exe)，双击启动，首次加载请稍候。无需解压或复制旧版文件夹。 |
+| Windows 64 位 | [下载单文件 EXE](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.9/GradeDesk-3.0.0-alpha.9-Windows-x64.exe)，双击启动，首次加载请稍候。无需解压或复制旧版文件夹。 |
 | Mac 苹果芯片（M 系列） | [下载 DMG](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-macOS-arm64.dmg)，打开后将 GradeDesk 拖入「应用程序」。请用「图像捕捉」或厂商软件扫描后导入，打印可先导出 PDF。 |
 
 Windows 版尚未签署发布者证书，Mac 版未经 Apple 公证。请核实下载来源，学校电脑遵循管理员要求。升级前先保存项目，备份项目文件及同名的 `.assets` 文件夹。GitHub 的 Source code 压缩包仅供开发。

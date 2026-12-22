@@ -2,7 +2,7 @@
 import {useState,useRef} from "react";
 import {Monitor,Smartphone,ScanLine,Printer,PrinterCheck,Download,Check,ChevronRight,BookOpen,MessageSquareText,Layers,ChartNoAxesCombined,FileCheck2,ExternalLink,Menu,X} from "lucide-react";
 const repo="https://github.com/edyeen/GradeDesk";
-const exe=repo+"/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-Windows-x64.exe";
+const exe=repo+"/releases/download/v3.0.0-alpha.9/GradeDesk-3.0.0-alpha.9-Windows-x64.exe";
 const mac=repo+"/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-macOS-arm64.dmg";
 const mirror="";
 const devices=["电脑","手机","独立扫描仪","彩色打印机","打印扫描一体机"];
@@ -39,12 +39,12 @@ export default function Home(){
  <h1>AI 批改作业，<br/><em>红勾印回原卷。</em></h1>
  <p>把整班纸质作业交给纸羽，集中核对有疑问的题目。<br className="large"/>从批改到讲评，学生依然能拿到自己的那张练习纸。</p>
  <div className="actions"><a className="btn" href={exe}><Download size={20}/>Windows 64 位</a><a className="btn light" href={mac}><Download size={20}/>Mac 苹果芯片</a><a className="btn light" href="#setup"><BookOpen size={19}/>查看搭建教程</a>{mirror&&<a className="btn light" href={mirror}>备用下载</a>}</div>
- <small>3.0 第八次预览版 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>Windows 未签名，Mac 未经 Apple 公证。请核实来源，先用样卷试批。</small></div>
+ <small>Windows 第九次预览版 · Mac 第八次预览版 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>Windows 未签名，Mac 未经 Apple 公证。请核实来源，先用样卷试批。</small></div>
  <div className="art" role="img" aria-label="纸羽识别英语练习上的手写单词和选择题，并在原卷上标出红勾与错题圈"/></section></div>
 <section className="wrap" id="preview"><h2>从核对到出纸</h2><p>真实英语作业匿名演示（点击可放大查看细节）</p>
 <div className="gallery">{gallery.map(item=><button key={item[0]} onClick={()=>{show(item);dialog.current?.showModal();dialog.current?.scrollTo(0,0)}}><img loading="lazy" src={"./"+item[0]+".png"} alt={item[2]}/><strong>{item[1]}</strong><span>放大 ↗</span></button>)}</div>
 <dialog aria-label={photo[1]} ref={dialog} onClick={e=>{if(e.target===dialog.current)dialog.current.close()}}><button aria-label="关闭预览" onClick={()=>dialog.current?.close()}><X/></button>{photo.length>0&&<img key={photo[0]} alt={photo[2]} src={"./"+photo[0]+".png"} onClick={e=>e.currentTarget.classList.toggle("actual")}/>}</dialog>
-</section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v3.0.0-alpha.8"}><b>3.0 第八次预览版 更新说明 ↗</b></a>　Windows 改为单文件，修复部分电脑解压后启动失败。苹果芯片 Mac 可直接下载独立应用，请扫描后导入 PDF 或照片。</p></section></div>
+</section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v3.0.0-alpha.9"}><b>Windows 第九次预览版更新说明 ↗</b></a>　Windows 新增批量导入班级名单、按题重批和快刷定位。批注样式可应用到已批作业。升级前请备份项目与同名资源文件夹。</p></section></div>
  <section id="setup" className="wrap setup">
  <h2>你手边有哪些设备？</h2><p>勾选已有设备，可多选。下方会显示适合你的搭建步骤。</p>
  <div className="equipment">{devices.map((name,i)=>{const Icon=icons[i];return <button key={name} aria-pressed={d[i]} onClick={()=>change(i)}><Icon size={30} strokeWidth={1.6}/>{name}<span>{d[i]&&<Check size={14} strokeWidth={3}/>}</span></button>})}</div>
