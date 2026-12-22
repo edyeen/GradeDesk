@@ -135,6 +135,7 @@ export function Step2AnswersView({
         answer: draft.answer ?? '',
         rubric: draft.rubric ?? '',
         needs_context: Boolean(draft.needs_context),
+        regrade_one: true,
         confirm: confirmNow,
       });
       setData(res.questions);

@@ -806,6 +806,15 @@ class WorkspaceSession:
             raise ValueError('Excel 文件中没有可读取的可见工作表。')
         return target, sheets
 
+    @staticmethod
+    def _roster_snapshot(plan, existing):
+        import hashlib,json
+        # Bind the preview to the actual parsed rows and destination rosters.
+        ids={s.get('existing_class_id') for s in plan}
+        prior=[c for c in existing if c.get('id') in ids]
+        raw=json.dumps([plan,prior],sort_keys=True,ensure_ascii=False)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
     def preview_batch_class_import(self, file_path: str):
         target, sheets = self._read_batch_excel(file_path)
         with self._lock:
@@ -832,6 +841,7 @@ class WorkspaceSession:
             return {
                 'path': str(target),
                 'sheets': items,
+                'preview_id': self._roster_snapshot(plan,existing),
                 'summary': {
                     'total_sheets': len(items),
                     'ready_count': sum(1 for item in items if item['status'] == 'ready'),
@@ -850,11 +860,14 @@ class WorkspaceSession:
         sheet_names: list[str] | None = None,
         *,
         allow_conflicts: bool = False,
+        preview_id: str | None = None,
     ):
         _target, sheets = self._read_batch_excel(file_path)
         with self._lock:
             existing = self.class_register.list(include_archived=True)
             plan = plan_batch_class_import(sheets, existing)
+            if preview_id is not None and preview_id!=self._roster_snapshot(plan,existing):
+                raise ValueError('名单文件或目标班级在预览后发生变化，请重新选择文件预览，原名单未修改。')
             plan_by_name = {item['sheet_name']: item for item in plan}
             if sheet_names is not None:
                 requested = list(dict.fromkeys(sheet_names))

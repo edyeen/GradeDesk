@@ -707,7 +707,8 @@ def update_question(session, question_id: str, payload: dict):
         if not changed:
             return {'questions': get_questions_state(session), 'state': session.state_summary()}
         changes = []
-        answer_only=(content_changed and not geometry_changed
+        # 旧客户端仍使用整卷修订协议，工作台显式选择按题重批。
+        answer_only=(payload.get('regrade_one') is True and content_changed and not geometry_changed
                      and any(updated.get(k)!=target.get(k) for k in ('answer','rubric'))
                      and all(updated.get(k)==target.get(k) for k in ('prompt','type','page','needs_context')))
         if answer_only or (region_changed and not content_changed):
@@ -773,7 +774,7 @@ def update_question(session, question_id: str, payload: dict):
                     session.project,
                     faces={int(updated.get('page', 1))},
                     batch_ids=affected_batches,
-                    reason='批注位置已同步，请重新导出' if sync_only else '题框已调整，需重批并重新打印',
+                    reason='参考答案已改，请重批此题再打印' if answer_only else ('批注位置已同步，请重新导出' if sync_only else '题框已调整，需重批并重新打印'),
                 )
             session.dirty = True
         _checkpoint(session)
@@ -1492,7 +1493,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         from core.subjects import apply_rules
         qs = apply_rules(session.project, qs)
         grader, reviewer, scope = _build_grade_connections(session, mode)
-        if not question_id and session.project.get('layout_engine_version', 0) < 86:
+        if question_id is None and session.project.get('layout_engine_version', 0) < 86:
             _invalidate(session)
             session.project['calibrations'] = {}
             session.project['layout_engine_version'] = 86
@@ -2012,6 +2013,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     first['initial_signature'] = signatures[0]
                 for item in ((raw_result.get('dual_review') or {}).get('items') or {}).values():
                     item['review_signature'] = signatures[1]
+                raw_result.setdefault('auto_review_summary',{'attempted':len(raw_result.get('results',[])), 'resolved':0})
                 result = merge_results(old, raw_result, targets, qs, paper, preserve_teacher=preserve_teacher)
                 q_versions = {q['id']: q.get('region_version', 0) for q in qs}
                 refreshed_ids = set(targets) if targets is not None else {r['id'] for r in result.get('results', [])}
@@ -2022,7 +2024,6 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                         if r['id'] in q_versions:
                             r['region_version'] = q_versions[r['id']]
                 if targets is not None and old:
-                    result.setdefault('auto_review_summary',{'attempted':len(targets),'resolved':0})
                     result['auto_review_summary']['attempted'] += local_fixed
                     result['auto_review_summary']['resolved'] += local_fixed
                 dual_items = ((result.get('dual_review') or {}).get('items')) or {}

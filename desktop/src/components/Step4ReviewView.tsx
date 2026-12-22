@@ -220,7 +220,7 @@ export function Step4ReviewView({
         setReview(res.review);
         if (targetRunIdx === runIndex) setRunDetail(res.run);
         onStateChange(res.state);
-        if (advanceAfter) {
+        if (advanceAfter && !res.run.items.find(it=>it.id===qid)?.issue) {
           if (mode === 'whole') {
             const nextIssue = res.run.items.find((it) => it.issue && it.id !== qid);
             if (nextIssue) {
@@ -416,7 +416,11 @@ export function Step4ReviewView({
           <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
             <button
               type="button"
-              disabled={saving} onClick={() => setMode('whole')}
+              disabled={saving} onClick={() => {
+                const first=runs.find(r=>r.batch_id===activeBatch);
+                if(mode==='fast' && first) setRunIndex(currentFastIssue?.run_index ?? first.run_index);
+                setMode('whole');
+              }}
               className={`rounded-md px-3 py-1 font-medium transition ${
                 mode === 'whole' ? 'bg-[#0D9488] text-white shadow-2xs' : 'text-slate-500 hover:text-slate-800'
               }`}

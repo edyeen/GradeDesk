@@ -75,6 +75,7 @@ class ExportRosterTemplateBody(BaseModel):
 
 
 class BatchImportClassesBody(BaseModel):
+    preview_id: str | None = None
     path: str
     sheet_names: list[str] | None = None
     allow_conflicts: bool = False
@@ -527,7 +528,7 @@ def create_app(
     @app.post('/api/classes/batch-import')
     def batch_import_classes(body: BatchImportClassesBody):
         return _run(lambda: session.batch_import_classes(
-            body.path, body.sheet_names, allow_conflicts=body.allow_conflicts,
+            body.path, body.sheet_names, allow_conflicts=body.allow_conflicts, preview_id=body.preview_id,
         ))
 
     @app.post('/api/classes')

@@ -2110,6 +2110,47 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(st_side, 409)
         self.assertEqual(body_side.get('code'), 'review_sidecar_conflict')
 
+    def test_regrade_one_leaves_other_manual_scores_and_failed_attempts_intact(self):
+        from unittest.mock import patch
+        from copy import deepcopy
+        blank=self._make_blank_pdf('two.pdf',1)
+        def post(path,body,method='POST'):
+            status,result=_http_json(self.base_url,'/api/'+path,method=method,token=self.token,body=body)
+            self.assertEqual(status,200,result)
+            return result
+        post('setup/import',{'kind':'blank','paths':[str(blank)]})
+        for i in (1,2):
+            post('questions',dict(id=f'Q{i}',page=1,label=str(i),type='填空',answer='A',rubric='A',
+                                  write_box=[.1,.2*i,.3,.2*i+.07],confirm=True))
+        post('questions/approve-layout',{})
+        post('batches/pending/import',dict(side='fronts',paths=[str(blank)]))
+        bid=post('batches/pending/commit',{'name':'匿名'})['batch_id']
+        project=self.app.state.session.project
+        rows=[dict(id=f'Q{i}',page=1,verdict='correct',reviewed=True,teacher_verdict=i==2,
+                   auto_approved=i==1,transcription='A',mark_box=[.1,.2*i,.13,.2*i+.01]) for i in (1,2)]
+        other=deepcopy(rows[1])
+        project['runs']=[dict(submission=0,revision=project['revision'],coordinate_space='template',
+            pipeline_version=121,review_pages={'1':project['submissions'][0]['pages'][0]},
+            registrations={'1':{'alignment_checked':True}},results=rows,
+            auto_review_summary={'attempted':0,'resolved':0,'remaining':0})]
+        response=post('questions/Q1',dict(answer='B',rubric='B',confirm=True,regrade_one=True),'PUT')
+        self.assertEqual(response['questions']['regrade_batches'][0]['question_ids'],['Q1'])
+        def grade(*args,**kw):
+            self.assertEqual(kw['only_ids'],{'Q1'})
+            return dict(coordinate_space='template',pipeline_version=121,
+                        results=[dict(rows[0],verdict='incorrect',reviewed=False,auto_approved=False)])
+        for mock in (RuntimeError('未完成'),grade):
+            conn=({'provider':'mock','url':'https://mock.local/v1','model':'m','key':'k',
+                   '_grading_mode':'fast','max_calls':10,'_auto_max_calls':False,'parallel_limit':1},None,'issues')
+            with patch('server.workflow_ops._build_grade_connections',return_value=conn), patch('server.workflow_ops.grade_with_review',side_effect=mock):
+                task=post(f'batches/{bid}/grade',dict(mode='fast',question_id='Q1'))
+                result=self._wait_task(task['id'])
+            self.assertEqual(result['status'],'done',result)
+            first,second=project['runs'][-1]['results']
+            self.assertEqual(second,other)
+            self.assertEqual(bool(first.get('answer_stale')),mock!=grade,result)
+        self.assertEqual(first['verdict'],'incorrect')
+
     def test_p0_same_question_regrade_preserves_teacher_verdict_transcription_and_mark(self):
         from unittest.mock import patch
 

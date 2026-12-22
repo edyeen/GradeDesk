@@ -314,6 +314,8 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if 'check_style' in payload and payload['check_style']:
             row['check_style'] = str(payload['check_style'])
         position_confirmed = False
+        if payload.get('confirm_position') and row.get('position_pending') and 'mark_box' not in payload and not valid_box(row.get('answer_bbox')):
+            raise ValueError('请先点击原卷上的实际批注位置。')
         if 'mark_box' in payload:
             box = payload['mark_box']
             if not valid_box(box):

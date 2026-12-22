@@ -278,6 +278,7 @@ export interface BatchImportPreviewSummary {
 }
 
 export interface BatchImportPreviewResponse {
+  preview_id: string;
   path: string;
   sheets: BatchImportSheetPreview[];
   summary: BatchImportPreviewSummary;
