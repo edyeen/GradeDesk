@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>开发与实测认领 · 纸羽</title>
+<link rel="icon" href="logo.png">
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1550px;padding:32px clamp(16px,3vw,48px);color:#112f39;background:#f4f7f8;font:16px/1.6 system-ui,sans-serif}
+header,nav,h2,footer{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+header,footer,h2{justify-content:space-between}
+a{color:#006b62;text-decoration:none}a:hover{text-decoration:underline}
+header>a{display:flex;align-items:center;gap:10px;font-weight:bold;color:#102831}
+nav a:last-child{background:#006b62;color:white;border-radius:10px;padding:8px 16px}
+h1{margin:42px 0 4px;font-size:clamp(26px,3vw,40px)}p{margin:0 0 28px;color:#526872}
+main{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+section{background:#e8eff1;border-radius:14px;padding:12px}
+h2{font-size:17px;margin:0 2px 12px}h2 a{color:#153743}
+article{background:#fff;border:1px solid #dae5e7;border-radius:10px;margin-bottom:10px;padding:14px;overflow-wrap:anywhere}
+article a{display:block;font-weight:600;color:#173543;margin:7px 0 12px}
+small,footer{font-size:14px;color:#536971}strong{color:#9d4100;font-size:14px}
+button{font:inherit;cursor:pointer;background:white;border:1px solid #bdd1d3;padding:6px 14px;border-radius:8px;color:#006b62}
+footer{margin-top:24px}
+@media(max-width:1050px){main{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:620px){main{grid-template-columns:1fr}h1{margin-top:24px}}
+</style>
+<header><a href="./"><img src="logo.png" width="36" height="36" alt="">纸羽 · GradeDesk</a>
+<nav><a href="https://github.com/edyeen/GradeDesk/blob/main/CONTRIBUTING.md">协作说明</a><a href="https://github.com/edyeen/GradeDesk/issues/new?template=task.md">＋ 新建任务</a></nav></header>
+<h1>开发与实测认领</h1>
+<p>优先处理 P0。点击任务标题，在 GitHub 单独评论「认领」，看到自己成为负责人后再开始。<br>负责人可单独评论「待审核」「待实测」「开发中」或「交还」。只分享匿名样例。</p>
+<main></main>
+<footer><span role="status">正在读取公开任务…</span><a href="https://github.com/edyeen/GradeDesk/issues">在 GitHub 查看全部任务</a><button type="button">刷新看板</button></footer>
+<script>
+const repo = 'edyeen/GradeDesk'
+const phases = ['待认领','开发中','待审核','待实测','已完成']
+const board = document.querySelector('main')
+const info = document.querySelector('[role=status]')
+const button = document.querySelector('button')
+function add(parent,tag,text,link) {
+  const el = document.createElement(tag)
+  el.textContent = text
+  if (link) el.href = link
+  parent.append(el)
+  return el
+}
+function render(tasks) {
+  board.replaceChildren()
+  for (const phase of phases) {
+    const column = add(board,'section','')
+    const heading = add(column,'h2','')
+    const query = encodeURIComponent('is:issue label:开发任务 label:' + phase)
+    add(heading,'a',phase,'https://github.com/' + repo + '/issues?q=' + query)
+    const rows = tasks.filter(t => t.phase === phase)
+    rows.sort((a,b) => b.urgent - a.urgent || a.number - b.number)
+    add(heading,'small',rows.length)
+    for (const t of rows) {
+      const item = add(column,'article','')
+      add(item,t.urgent ? 'strong' : 'small','#' + t.number + '  ' + t.priority)
+      add(item,'a',t.title,'https://github.com/' + repo + '/issues/' + t.number)
+      add(item,'small',t.owner || (phase === '待认领' ? '可认领' : '未指定负责人'))
+    }
+    if (!rows.length) add(column,'small','暂无任务')
+  }
+}
+async function refresh() {
+  button.disabled = true
+  info.textContent = '正在读取公开任务…'
+  const tasks = []
+  try {
+    for (let page=1; ;page++) {
+      const url = new URL('https://api.github.com/repos/' + repo + '/issues')
+      url.search = new URLSearchParams({labels:'开发任务',state:'all',per_page:100,page})
+      const response = await fetch(url,{credentials:'omit'})
+      if (!response.ok) throw Error()
+      const rows = await response.json()
+      for (const t of rows) {
+        if (t.pull_request) continue
+        const labels = t.labels.map(l => l.name)
+        const priority = labels.find(l => /^P[0-9]$/.test(l)) || ''
+        const owner = t.assignees.map(a => '@'+a.login).join('、')
+        const phase = t.state === 'closed' ? '已完成' :
+          phases.slice(1,4).find(p => labels.includes(p)) || (owner ? '开发中' : '待认领')
+        tasks.push({number:t.number,title:t.title,priority,urgent:priority==='P0',owner,phase})
+      }
+      if (rows.length < 100) break
+    }
+    render(tasks)
+    info.textContent = '共 ' + tasks.length + ' 项 · 更新于 ' + new Date().toLocaleTimeString('zh-CN')
+  } catch {
+    info.textContent = '刷新失败，请直接在 GitHub 查看最新状态。'
+  } finally { button.disabled = false }
+}
+button.addEventListener('click',refresh)
+refresh()
+</script>
+</html>

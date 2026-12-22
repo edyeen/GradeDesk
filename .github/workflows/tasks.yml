@@ -1,0 +1,63 @@
+name: 开发任务认领
+on:
+  issues:
+    types: [opened, labeled, assigned, unassigned, closed, reopened]
+  issue_comment:
+    types: [created]
+permissions:
+  issues: write
+concurrency:
+  group: task-${{ github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  update:
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, '开发任务') &&
+      (github.event_name != 'issues' || github.event.action != 'labeled' || github.event.label.name == '开发任务')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const api = github.rest.issues
+            const key = {...context.repo, issue_number: context.payload.issue.number}
+            const read = async () => (await api.get(key)).data
+            const task = await read()
+            if (task.pull_request || !task.labels.some(x => x.name === '开发任务')) return
+            const phases = ['待认领','开发中','待审核','待实测','已完成']
+            const comment = context.payload.comment
+            let phase
+            if (task.state === 'closed') {
+              phase = '已完成'
+            } else if (comment) {
+              if (comment.user.type !== 'User') return
+              const login = comment.user.login
+              const cmd = comment.body.trim()
+              if (cmd === '认领' && !task.assignees.length) {
+                await api.addAssignees({...key, assignees: [login]})
+                if (!(await read()).assignees.some(a => a.login === login)) {
+                  core.setFailed('未能指定负责人，请维护者在任务页确认。')
+                  return
+                }
+                phase = '开发中'
+              } else if (task.assignees.some(a => a.login === login)) {
+                if (cmd === '交还') {
+                  await api.removeAssignees({...key, assignees: [login]})
+                  phase = (await read()).assignees.length ? '开发中' : '待认领'
+                } else if (phases.slice(1,4).includes(cmd)) phase = cmd
+              }
+            } else {
+              phase = task.assignees.length ? '开发中' : '待认领'
+            }
+            if (!phase) return
+            const now = await read()
+            if (now.state === 'closed') phase = '已完成'
+            else if (!now.assignees.length) phase = '待认领'
+            else if (phase === '待认领' || phase === '已完成') phase = '开发中'
+            const labels = now.labels.map(x => x.name)
+            if (!labels.includes('开发任务')) return
+            if (!labels.includes(phase)) await api.addLabels({...key,labels:[phase]})
+            for (const name of labels) {
+              if (name !== phase && phases.includes(name)) await api.removeLabel({...key,name})
+            }

@@ -1,0 +1,38 @@
+name: 使用说明自动合并
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, synchronize]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  docs:
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      # 仅查询 GitHub 元数据，绝不检出、执行或插入提交者提供的内容。
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const key = {...context.repo, pull_number: context.payload.number}
+            const pr = (await github.rest.pulls.get(key)).data
+            if (pr.state !== 'open' || pr.draft || pr.auto_merge || pr.base.ref !== 'main' ||
+                pr.head.repo?.full_name !== pr.base.repo.full_name ||
+                pr.head.sha !== context.payload.pull_request.head.sha ||
+                pr.changed_files > 5 || pr.additions + pr.deletions > 100) return
+            const files = (await github.rest.pulls.listFiles({...key,per_page:100})).data
+            if (!files.length || files.length !== pr.changed_files ||
+                !files.every(f => ['added','modified'].includes(f.status) &&
+                  /^(README\.md|docs\/teachers\/[^/]+\.md)$/.test(f.filename))) return
+            const {data} = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,username:pr.user.login
+            })
+            if (!['admin','write'].includes(data.permission)) return
+            await github.graphql(`mutation($id:ID!, $sha:GitObjectID!) {
+              enablePullRequestAutoMerge(input:{pullRequestId:$id, expectedHeadOid:$sha, mergeMethod:SQUASH}) {
+                pullRequest { number }
+              }
+            }`, {id:pr.node_id,sha:pr.head.sha})
