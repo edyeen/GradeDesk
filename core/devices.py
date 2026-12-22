@@ -9,6 +9,7 @@ def scan(executable,profile,output,paper,*,duplex=False,cancel=None,source=None)
     if not profile.strip():raise ValueError('请先在NAPS2建立单面扫描配置并填写配置名称')
     args=[str(executable),'-p',profile,'-o',str(output),'--pagesize',f'{paper[0]}x{paper[1]}mm']
     source_mode=source or ('duplex' if duplex else 'profile')
+    if source_mode=='flatbed':source_mode='glass'
     if source_mode!='profile':args.extend(["--source",source_mode])
     from core.scan_control import console
     result=console(args,cancel,text=True,timeout=600,**subprocess_window_kwargs())

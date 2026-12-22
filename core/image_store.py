@@ -140,7 +140,13 @@ def image_base64_hash(page):
 
 def image_mime(page):
     if 'image' in page:
-        return 'image/png'  # All in-memory imports and answer crops are PNG.
+        inline = page.get('image_mime')
+        if inline in _IMAGE_MIMES.values():
+            return inline
+        try:
+            return _IMAGE_MIMES[_image_suffix(image_bytes(page), page.get('name'))]
+        except ImageAssetError:
+            return 'image/png'
     return _IMAGE_MIMES[Path(page['image_ref']).suffix[1:]]
 
 
