@@ -40,7 +40,11 @@ class DeviceSheet(unittest.TestCase):
             with patch('server.workflow_ops.capture',return_value=[]) as scan:
                 with self.assertRaises(ValueError):
                     device_sheet(session,'scan',*args,measured=True)
-                scan.assert_called_once_with(session,[195,270],False)
+                import sys
+                if sys.platform == 'darwin':
+                    scan.assert_called_once_with(session,[195,270],False,scan_mode='flatbed')
+                else:
+                    scan.assert_called_once_with(session,[195,270],False)
             self.assertEqual(profile(dev,0,[195,270]),values)
             with patch('server.review_print_ops.print_pdf') as send:
                 device_sheet(session,'print',*args)

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { api, pickOpenFile, pickSaveFile } from '../api';
 
-type Props = { size:string; printer:string; platform?:string; setBusy:(busy:boolean)=>void };
+type Props = { size:string; printer:string; platform?:string; scanCapabilities?:{flatbed:boolean;feeder:boolean;feeder_duplex:boolean}; setBusy:(busy:boolean)=>void };
 type Status = { length:number; calibrated:boolean; shifts?:number[]|null; source?:string; rotated?:number };
 
-export function DeviceCalibration({size,printer,platform,setBusy}:Props) {
+export function DeviceCalibration({size,printer,platform,scanCapabilities,setBusy}:Props) {
   const [status,setStatus]=useState<Status>();
   const [checked,setChecked]=useState(false);
   const [action,setAction]=useState('');
@@ -15,6 +15,11 @@ export function DeviceCalibration({size,printer,platform,setBusy}:Props) {
 
   useEffect(()=>{
     let active=true;
+    setChecked(false);
+    setMessage('');
+    setError('');
+    setAction('');
+    setManual(['0','0','0','0']);
     const timer=setTimeout(()=>api.deviceSheet('status',size,printer)
       .then(res=>{
         if(!active)return;
@@ -27,7 +32,7 @@ export function DeviceCalibration({size,printer,platform,setBusy}:Props) {
     return ()=>{active=false;clearTimeout(timer);};
   },[size,printer]);
 
-  async function run(kind:string) {
+  async function run(kind:string,scanMode?:'flatbed'|'feeder') {
     setAction(kind);setBusy(true);setError('');setMessage('');
     try {
       let path:string|null=null;
@@ -44,7 +49,7 @@ export function DeviceCalibration({size,printer,platform,setBusy}:Props) {
         if(parsed.some(v=>!Number.isFinite(v))) throw new Error('请输入有效的毫米数字（范围 −25 到 25）。');
         shifts=parsed as [number,number,number,number];
       }
-      const res=await api.deviceSheet(kind,size,printer,path,checked,shifts);
+      const res=await api.deviceSheet(kind,size,printer,path,checked,shifts,scanMode);
       setStatus(res);
       if(res.shifts && res.shifts.length>=4){
         setManual([0,1,2,3].map(i=>String(res.shifts![i])) as [string,string,string,string]);
@@ -105,14 +110,21 @@ export function DeviceCalibration({size,printer,platform,setBusy}:Props) {
       </label>
       <p>
         {isMac
-          ? '③ 导入扫描件或手机拍照图（支持 PDF / JPG / PNG / HEIC）。手机拍照请平放在深色或木色桌面、拍全四个纸角且勿裁切，系统会自动拉正并纠偏方向；请勿直接导入原始测试 PDF。'
-          : '③ 双点朝左上，只扫正面；也可导入扫描件或手机拍照图（手机拍照请平放在深色或木色桌面、拍全四个纸角，系统会自动拉正）。请勿直接导入原始测试 PDF。'}
+          ? '③ 一张校准纸正面朝下放到稿台，点「稿台扫描并校准」；若走输稿器，把纸放入进纸盒点「输稿器扫描并校准」。也可导入扫描件或手机拍照图（支持 PDF / JPG / PNG / HEIC）。手机拍照请平放在深色或木色桌面、拍全四个纸角且勿裁切，系统会自动拉正并纠偏方向；请勿直接导入原始测试 PDF。'
+          : '③ 双点朝左上，只扫正面：一张纸放稿台点「稿台扫描并校准」，放输稿器点「输稿器扫描并校准」。也可导入扫描件或手机拍照图（手机拍照请平放在深色或木色桌面、拍全四个纸角，系统会自动拉正）。请勿直接导入原始测试 PDF。'}
       </p>
       <div className="flex flex-wrap gap-2">
-        {!isMac && (
-          <button type="button" disabled={!checked||!!action} className={primary} onClick={()=>void run('scan')}>扫描并校准</button>
+        {scanCapabilities?.flatbed !== false && (
+          <button type="button" disabled={!checked||!!action} className={primary} onClick={()=>void run('scan','flatbed')}>
+            稿台扫描并校准
+          </button>
         )}
-        <button type="button" disabled={!checked||!!action} className={isMac?primary:btn} onClick={()=>void run('import')}>
+        {scanCapabilities?.feeder !== false && (
+          <button type="button" disabled={!checked||!!action} className={scanCapabilities?.flatbed === false ? primary : btn} onClick={()=>void run('scan','feeder')}>
+            输稿器扫描并校准
+          </button>
+        )}
+        <button type="button" disabled={!checked||!!action} className={btn} onClick={()=>void run('import')}>
           导入照片或扫描件并校准
         </button>
         {action==='scan' && <button type="button" className={btn} onClick={()=>void api.stopScan()}>停止扫描</button>}

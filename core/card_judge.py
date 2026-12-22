@@ -103,8 +103,74 @@ def independent_card_review(run, qid, model):
     return True
 
 
+def _supported_read(pair, reply):
+    answer = str(reply.get('answer') or '').strip()
+    return bool(answer) and any(
+        read.get('verdict') == reply.get('verdict')
+        and not read.get('is_blank') and not read.get('model_request_failed')
+        and str(read.get('transcription') or '').strip() == answer
+        for read in (pair.get('first') or {}, pair.get('second') or {})
+    )
+
+
+def _third_read(candidate, model):
+    from core.dual_review import compact
+    keys = ('id', 'page', 'transcription', 'verdict', 'reason', 'score_ratio',
+            'mark_box', 'is_blank', 'uncertain')
+    return compact({k: candidate[k] for k in keys if k in candidate}, default_model=model)
+
+
+def restore_verified_cards(run, questions, paper):
+    """Recover missing third-read records from older precise projects, never infer a new grade."""
+    from core.choices import has_choice_rubric
+    from core.dual_review import locked_choice_conflicts
+    from core.spelling import spelling_spec
+    if run.get('grading_mode') != 'precise' or not run.get('dual_review'):
+        return
+    pairs = run['dual_review'].get('items') or {}
+    existing = (run.get('precision_review') or {}).get('items') or {}
+    by_id = {q['id']:q for q in questions if isinstance(q,dict) and q.get('id')}
+    locked = None
+    for row in run.get('results', ()):
+        if not isinstance(row, dict) or row.get('auto_review') != 'resolved':
+            continue
+        qid = row.get('id')
+        q, saved, pair = by_id.get(qid), row.get('card_judge'), pairs.get(qid) or {}
+        if (not q or qid in existing or pair.get('state') != 'conflict' or not isinstance(saved,dict)
+                or saved.get('accepted') is not True or saved.get('confidence') != 'high'
+                or row.get('is_blank') is not False or not valid_box(row.get('mark_box'))
+                or row.get('page') != q.get('page') or 'omr_levels' in row
+                or any(row.get(k) for k in ('revision_state','geometry_review','position_pending',
+                                           'region_stale','teacher_verdict','teacher_transcription','manual_mark',
+                                           'uncertain','model_request_failed'))):
+            continue
+        verdict, model, answer = saved.get('verdict'), saved.get('model'), saved.get('answer')
+        if (verdict not in ('correct','incorrect') or row.get('score_ratio') != int(verdict=='correct')
+                or not isinstance(answer,str) or len(answer) >= 220 or answer != row.get('transcription')
+                or not (row.get('verdict') == verdict and row.get('reviewed') or
+                        row.get('verdict') == 'needs_review' and row.get('incomplete_review_hold'))
+                or not independent_card_review(run,qid,model) or not _supported_read(pair,saved)
+                or not (has_choice_rubric(q) or spelling_spec(q))):
+            continue
+        if locked is None:
+            locked = locked_choice_conflicts(run,list(by_id.values()))
+        if qid in locked:
+            continue
+        candidate = dict(row,reviewed=False)
+        candidate.pop('incomplete_review_hold',None)
+        if not adjudicate(candidate,q,dict(saved,blank=False),paper):
+            continue
+        # Preserve the stored print location and score. Only the missing evidence and hold change.
+        candidate['mark_box'] = row['mark_box']
+        audit = run.setdefault('precision_review',{})
+        audit.setdefault('items',{})[qid] = dict(state='resolved',third=_third_read(candidate,model),
+                                                 restored_from_card=True)
+        row.update(verdict=verdict,reviewed=True,reason=candidate['reason'])
+        row.pop('incomplete_review_hold',None)
+
+
 def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targets=None):
-    from core.dual_review import shared_reviewer,compact,model_info,locked_choice_conflicts
+    from core.dual_review import shared_reviewer,model_info,locked_choice_conflicts
     from core.spending import SpendingStop,request_stopped
     from core.layout import review_issue
     byid={q['id']:q for q in questions}
@@ -138,7 +204,11 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
             candidate=dict(row)
             if (run.get('dual_review') or {}).get('items',{}).get(row['id']):
                 candidate.pop('incomplete_review_hold',None)
-            accepted=independent_card_review(run,row['id'],actual) and adjudicate(candidate,q,reply,paper)
+            pair = ((run.get('dual_review') or {}).get('items') or {}).get(row['id']) or {}
+            # A third, different reading alone cannot justify deducting points.
+            supported = (pair.get('state') != 'conflict' or reply.get('verdict') == 'correct'
+                         or _supported_read(pair, reply))
+            accepted = supported and independent_card_review(run,row['id'],actual) and adjudicate(candidate,q,reply,paper)
             row['card_judge']=dict(model=actual,accepted=accepted,
                 **{k:str(reply.get(k,''))[:220] for k in ('verdict','answer','confidence','reason')})
             if accepted:
@@ -146,8 +216,7 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
                 audit=run.setdefault('precision_review',{})
                 audit.setdefault('model',model_info(client))
                 # Never attribute the first model's literal characters to the arbiter.
-                third=compact({k:candidate[k] for k in ('id','page','transcription','verdict','reason',
-                               'score_ratio','mark_box','is_blank','uncertain') if k in candidate},default_model=actual)
+                third=_third_read(candidate,actual)
                 audit.setdefault('items',{})[row['id']]={'state':'resolved','third':third}
                 candidate.update(card_judge=row['card_judge'],reviewed=True,auto_review='resolved')
                 row.clear()

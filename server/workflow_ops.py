@@ -440,7 +440,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             pg['tag'] = f'电子参考答案{i}（仅供匹配）' if pg.get('answer_key') else f'补充资料{i}（不是题目）'
             source.append(pg)
 
-        prompt = ANSWER_PROMPT + '\n教师要求：' + note_text
+        from core.subjects import hint as subject_hint
+        prompt = ANSWER_PROMPT + '\n教师要求：' + note_text + subject_hint(project_snapshot)
         if student:
             prompt += ('\n最高优先级：标为“空白卷”的试题实际是学生已作答卷。所有手写、填涂、勾画、批改和涂改均不可信，'
                        '不得抄录、推断或据此修正参考答案，也不要转录姓名学号。只按印刷题干、图示、跨页材料和另附的正式答案独立解题。'
@@ -829,6 +830,83 @@ def approve_question_layout(session):
         return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
 
+def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
+                  duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
+                  class_id: str | None = None, progress=None):
+    """Import one full stack: first sheet as teacher copy, the rest as a student batch.
+
+    Compatible with the classic '整叠作业' flow. Sources: scan / pdf / photos / mobile.
+    """
+    from core.hanvon_stack import split_stack, read_stack_pdf
+    from core.equipment import read_photos, photo_order
+    from core.scan_size import check_feed
+    from server.session import ProjectConflictError
+    if source not in ('scan', 'pdf', 'photos', 'mobile'):
+        raise ValueError('不支持的整叠导入来源。')
+    if source in ('pdf', 'photos', 'mobile') and not paths:
+        raise ValueError('请选择要导入的文件。')
+    if source == 'pdf' and (len(paths) != 1 or Path(paths[0]).suffix.lower() != '.pdf'):
+        raise ValueError('每次请选择一个整叠 PDF。多个班请分批导入。')
+    if source == 'scan' and scan_mode == 'flatbed':
+        raise ValueError('稿台请使用单份扫描，整叠扫描需要输稿器。')
+    if answer_source not in ('teacher', 'student', 'blank'):
+        raise ValueError('请选择第一份是教师卷、空白卷还是学生卷。')
+    progress = progress or (lambda msg: None)
+
+    def check_target():
+        session._ensure_no_active_project_task('整叠导入', exclude=op_token)
+        if target_project.get('card_mode'):
+            raise ValueError('答题卡请先导入空白卡，再在第 3 步导入学生卡。')
+        if any(target_project.get(k) for k in ('blank','questions','submissions','runs','batches','pending_scan')):
+            raise ValueError('已有试题、学生卷或配对草稿。请新建作业后再整叠导入，原项目已保留。')
+
+    with session.project_operation() as (target_project, target_gen, target_pid, op_token):
+        with session._lock:
+            check_target()
+            paper = target_project.get('settings', {}).get('paper') or session.equipment['paper']
+            cid = class_id if class_id is not None else session.local_preferences.working_class_id() or ''
+        if source == 'scan':
+            pages = capture(session, paper, duplex, scan_mode=scan_mode)
+        elif source == 'pdf':
+            pages = read_stack_pdf(paths[0], duplex, progress)
+        else:
+            if any(Path(p).suffix.lower()=='.pdf' for p in paths):
+                raise ValueError('照片与 PDF 请分开导入。')
+            pages = read_photos(photo_order(paths), paper)
+        faces = 2 if duplex else 1
+        if answer_source == 'student':
+            if not pages or len(pages) % faces:
+                raise ValueError('请核对学生卷页数，双面必须正背交替且页数为偶数。')
+            teachers = copy.deepcopy(pages[:faces])
+            rows = pair_pages(pages[::faces], pages[1::2] if duplex else None)
+        else:
+            teachers, rows = split_stack(pages, duplex)
+        suspects = check_feed(rows)
+        with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                raise ProjectConflictError('项目已切换，整叠导入结果未写入当前项目。')
+            check_target()
+            # Validate and checkpoint the complete batch together. Never save an intermediate empty project.
+            original = dict(target_project)
+            was_dirty = session.dirty
+            try:
+                target_project.update(blank=teachers, submissions=[], batches=[], pending_scan={
+                    'fronts': [r['pages'][0] for r in rows],
+                    'backs': [r['pages'][1] for r in rows] if duplex else [],
+                    'reverse': False, 'name': name, 'class_id': cid})
+                _set_source(target_project, answer_source == 'teacher', answer_source == 'student')
+                _invalidate(session)
+                result = commit_pending_batch(session, name=name, class_id=cid)
+            except Exception:
+                target_project.clear()
+                target_project.update(original)
+                session.dirty = was_dirty
+                raise
+            session.project_generation += 1
+            result.update(teacher_pages=len(teachers), feed_warnings=suspects, setup=get_setup_state(session))
+            return result
+
+
 # ───────────────────────── Step 3: Batches, Pairing & Grading ─────────────────────────
 
 
@@ -968,6 +1046,11 @@ def capture(session,paper,duplex,scan_mode=None):
     from core.scan_capture import capture_scan, normalize_scan_mode
     from core.scan_control import ScanStopped
     mode=normalize_scan_mode(scan_mode,duplex)
+    profile=str(session.local_preferences.devices.get('scanner_profile','') or '')
+    caps=session._scan_capabilities(profile) if hasattr(session, '_scan_capabilities') else None
+    if caps and mode in ('flatbed','feeder','feeder_duplex') and not caps.get(mode):
+        names={'flatbed':'稿台','feeder':'输稿器单面','feeder_duplex':'输稿器双面'}
+        raise ValueError(f'当前扫描仪不支持{names[mode]}扫描，请改用设备支持的方式。')
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
         settings=dict(session.local_preferences.devices)
@@ -1378,6 +1461,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 raise ValueError(f'有 {len(issues)} 道题的书写框需要调整，请先到第 2 步核对并点击「确认全部题框」。')
             approve_layout_signature(session.project)
 
+        from core.subjects import apply_rules
+        qs = apply_rules(session.project, qs)
         grader, reviewer, scope = _build_grade_connections(session, mode)
         if session.project.get('layout_engine_version', 0) < 86:
             _invalidate(session)

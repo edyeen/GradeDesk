@@ -35,7 +35,11 @@ def hint(project):
 def apply_rules(project,questions):
     extra=hint(project)
     if not extra:return questions
-    return [dict(q,rubric=(q.get('rubric') or '')+extra) for q in questions]
+    out=[]
+    for q in questions:
+        rubric=q.get('rubric') or ''
+        out.append(dict(q,rubric=rubric) if extra in rubric else dict(q,rubric=rubric+extra))
+    return out
 
 def title(pack):
     return pack['name']+' v'+pack['version']

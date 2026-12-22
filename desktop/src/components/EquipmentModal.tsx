@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
-import { api } from '../api';
-import type { DeviceDetection, MarkOptions, SystemInfo } from '../types';
+import { api, pickOpenFile } from '../api';
+import type { DeviceDetection, MarkOptions, MarkPreviewGeometry, SystemInfo } from '../types';
 import { DeviceCalibration } from './DeviceCalibration';
 import { Modal } from './Modal';
 
@@ -21,11 +21,13 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [customH, setCustomH] = useState('297');
   const [printerName, setPrinterName] = useState('');
   const [scannerProfile, setScannerProfile] = useState('');
+  const [scannerExe, setScannerExe] = useState('');
   const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
   const [detecting, setDetecting] = useState(false);
 
   const [marks, setMarks] = useState<MarkOptions>({ wrong: 'circle', hide_correct: false });
+  const [markPreview, setMarkPreview] = useState<MarkPreviewGeometry | null>(null);
   const [calBusy,setCalBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -42,12 +44,21 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
         const matched = Object.entries(info.papers).find(([, dims]) => dims[0] === w && dims[1] === h);
         setPaperPreset(matched ? matched[0] : '__custom__');
         setPrinterName(eqRes.devices.printer_name ?? '');
-        setScannerProfile(eqRes.devices.scanner_profile?.startsWith('mac-ic:') ? eqRes.devices.scanner_profile : '');
+        setScannerProfile(eqRes.devices.scanner_profile ?? '');
+        setScannerExe(eqRes.devices.scanner_exe ?? '');
         setScanDpi(eqRes.devices.scan_dpi ?? '300');
         setMarks(markRes);
       })
       .catch((e) => setError((e as Error).message));
   }, [open, info.papers]);
+
+  useEffect(() => {
+    if (!open || tab !== 'marks') return;
+    let cancelled=false;
+    api.markPreview(marks).then((res) => { if (!cancelled) setMarkPreview(res.geometry); })
+      .catch((e: unknown) => { if (!cancelled) setError((e as Error).message); });
+    return () => { cancelled=true; };
+  }, [open, tab, marks]);
 
   function toggleItem(key: string) {
     setItems((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
@@ -62,7 +73,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
       if (!printerName && res.printers.length > 0) {
         setPrinterName(res.printers[0].name);
       }
-      if (info.platform === 'macos' && !scannerProfile && res.scanners.length > 0) {
+      if (!scannerProfile && res.scanners.length > 0 && info.platform === 'macos') {
         setScannerProfile(res.scanners[0].name);
       }
     } catch (e) {
@@ -85,9 +96,12 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           deviceUpdates.print_exe = '/usr/bin/lp';
         }
       }
-      if (info.platform === 'macos' && scannerProfile.trim()) {
+      if (scannerProfile.trim()) {
         deviceUpdates.scanner_profile = scannerProfile.trim();
         deviceUpdates.scan_dpi = String(Math.max(50, Math.min(600, Number(scanDpi) || 300)));
+        if (info.platform !== 'macos' && scannerExe.trim()) {
+          deviceUpdates.scanner_exe = scannerExe.trim();
+        }
       }
       await api.saveEquipmentSettings(items, paperVal, Object.keys(deviceUpdates).length ? deviceUpdates : undefined);
       await api.saveMarkSettings(marks);
@@ -248,48 +262,9 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
               />
             </div>
-            {info.platform === 'macos' && detected && (
-              <div className="mt-3 space-y-1.5 text-xs">
-                <div className="font-medium text-slate-600">扫描仪</div>
-                {detected.scanners.length === 0 ? (
-                  <p className="text-slate-400">未检测到扫描仪，仍可导入已扫描的 PDF 或图片。</p>
-                ) : (
-                  detected.scanners.map((s) => (
-                    <button
-                      key={s.name}
-                      type="button"
-                      onClick={() => setScannerProfile(s.name)}
-                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-left transition ${
-                        scannerProfile === s.name
-                          ? 'border-teal-400 bg-teal-50 text-teal-900'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <span>{s.name}</span>
-                      <span className="text-slate-400">{s.note}</span>
-                    </button>
-                  ))
-                )}
-                {scannerProfile && (
-                  <div className="pt-1">
-                    <p className="mb-1 text-xs text-slate-400">扫描入口由页面上的三个扫描按钮决定，这里只需选择扫描仪与 DPI。</p>
-                    <label className="block text-xs text-slate-500">
-                      分辨率 DPI
-                      <input
-                        type="number"
-                        min={50}
-                        max={600}
-                        value={scanDpi}
-                        onChange={(e) => setScanDpi(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
-                      />
-                    </label>
-                  </div>
-                )}
-              </div>
-            )}
             {detected && (
               <div className="mt-3 space-y-1.5 text-xs">
+                <div className="font-medium text-slate-600">打印机</div>
                 {detected.printers.length === 0 ? (
                   <p className="text-slate-400">未检测到本机打印机，仍可导出批注 PDF 打印。</p>
                 ) : (
@@ -311,54 +286,149 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                 )}
               </div>
             )}
+            {detected && (
+              <div className="mt-3 space-y-1.5 text-xs">
+                <div className="font-medium text-slate-600">扫描仪</div>
+                {detected.scanners.length === 0 ? (
+                  <p className="text-slate-400">未检测到扫描仪，仍可导入已扫描的 PDF 或图片。</p>
+                ) : (
+                  detected.scanners.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => setScannerProfile(s.name)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-left transition ${
+                        scannerProfile === s.name
+                          ? 'border-teal-400 bg-teal-50 text-teal-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>{s.name}</span>
+                      <span className="text-slate-400">{s.note}</span>
+                    </button>
+                  ))
+                )}
+                {info.platform === 'windows' && (
+                  <>
+                    <label className="mt-2 block text-xs text-slate-500">
+                      NAPS2.Console.exe（WIA/TWAIN 直连需要）
+                      <div className="mt-1 flex gap-2">
+                        <input
+                          type="text"
+                          value={scannerExe}
+                          onChange={(e) => setScannerExe(e.target.value)}
+                          placeholder="C:\\Program Files\\NAPS2\\NAPS2.Console.exe"
+                          className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void pickOpenFile('选择 NAPS2.Console.exe',['exe']).then((p: string | null) => { if (p) setScannerExe(p); }).catch((e: unknown) => setError((e as Error).message))}
+                          className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+                        >
+                          选择
+                        </button>
+                      </div>
+                    </label>
+                    <label className="mt-2 block text-xs text-slate-500">
+                      扫描设备或已有的 NAPS2 配置名称
+                      <input
+                        type="text"
+                        value={scannerProfile}
+                        onChange={(e) => setScannerProfile(e.target.value)}
+                        placeholder="wia:扫描仪名 / twain:扫描仪名 / NAPS2 配置名 / 汉王通道"
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
+                      />
+                    </label>
+                    <p className="text-slate-400">汉王 WebScan 请使用输稿器，按实际设备选择单面或双面。WIA/TWAIN 直连需要 NAPS2，非默认安装位置请填写程序路径。</p>
+                  </>
+                )}
+                {scannerProfile && info.platform === 'macos' && (
+                  <div className="pt-1">
+                    <p className="mb-1 text-xs text-slate-400">扫描入口由页面上的三个扫描按钮决定，这里只需选择扫描仪与 DPI。</p>
+                    <label className="block text-xs text-slate-500">
+                      分辨率 DPI
+                      <input
+                        type="number"
+                        min={50}
+                        max={600}
+                        value={scanDpi}
+                        onChange={(e) => setScanDpi(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
           </fieldset>
-          <DeviceCalibration key={JSON.stringify([paperPreset,customW,customH,printerName])}
+          <DeviceCalibration
+            key={JSON.stringify([printerName.trim(), paperPreset, customW, customH])}
             size={paperPreset==='__custom__' ? customW+'x'+customH : info.papers[paperPreset]?.join('x') || ''}
-            printer={printerName.trim()} platform={info.platform} setBusy={setCalBusy} />
+            printer={printerName.trim()} platform={info.platform} scanCapabilities={info.scan_capabilities} setBusy={setCalBusy} />
         </div>
       ) : (
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-sm font-medium text-slate-700">错题标记样式</label>
-            <div className="flex gap-3">
-              {[
-                ['circle', '红圈（○）'],
-                ['cross', '红叉（×）'],
-              ].map(([val, label]) => (
-                <label
-                  key={val}
-                  className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-2 text-sm ${
-                    marks.wrong === val
-                      ? 'border-teal-400 bg-teal-50/70 text-teal-900'
-                      : 'border-slate-200 bg-white text-slate-700'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="wrong-style"
-                    checked={marks.wrong === val}
-                    onChange={() => setMarks((m) => ({ ...m, wrong: val as 'circle' | 'cross' }))}
-                    className="accent-[#0D9488]"
-                  />
-                  {label}
-                </label>
-              ))}
+          <div className="grid grid-cols-2 items-center gap-4">
+            <div>
+              <label className="mb-1.5 block text-sm font-medium text-slate-700">正确标记样式</label>
+              <div className="flex gap-3">
+                {[
+                  [false, '留痕'],
+                  [true, '不留痕'],
+                ].map(([val, label]) => (
+                  <label
+                    key={String(val)}
+                    className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-2 text-sm ${
+                      marks.hide_correct === val
+                        ? 'border-teal-400 bg-teal-50/70 text-teal-900'
+                        : 'border-slate-200 bg-white text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="correct-trace"
+                      checked={marks.hide_correct === val}
+                      onChange={() => setMarks((m) => ({ ...m, hide_correct: val as boolean }))}
+                      className="accent-[#0D9488]"
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-sm font-medium text-slate-700">错误标记样式</label>
+              <div className="flex gap-3">
+                {[
+                  ['circle', '红圈（○）'],
+                  ['cross', '红叉（×）'],
+                ].map(([val, label]) => (
+                  <label
+                    key={val}
+                    className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-2 text-sm ${
+                      marks.wrong === val
+                        ? 'border-teal-400 bg-teal-50/70 text-teal-900'
+                        : 'border-slate-200 bg-white text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="wrong-style"
+                      checked={marks.wrong === val}
+                      onChange={() => setMarks((m) => ({ ...m, wrong: val as 'circle' | 'cross' }))}
+                      className="accent-[#0D9488]"
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
-            <input
-              type="checkbox"
-              checked={marks.hide_correct}
-              onChange={(e) => setMarks((m) => ({ ...m, hide_correct: e.target.checked }))}
-              className="accent-[#0D9488]"
-            />
-            只标错题与半对，隐藏全对红勾
-          </label>
-
           <div>
-            <label className="mb-1.5 block text-sm font-medium text-slate-700">红勾笔形</label>
+            <label className="mb-1.5 block text-sm font-medium text-slate-700">正确与半对勾形</label>
             <select
               value={marks.tick ?? ''}
               onChange={(e) =>
@@ -371,7 +441,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
               }
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
             >
-              <option value="">按题目自动变化（默认）</option>
+              <option value="">沿用原勾形</option>
               {info.check_styles.map((style) => (
                 <option key={style} value={style}>
                   {style}
@@ -379,6 +449,69 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
               ))}
             </select>
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block text-sm text-slate-700">
+              勾大小（%）
+              <select
+                value={marks.check_pct ?? 100}
+                onChange={(e) => setMarks((m) => ({ ...m, check_pct: Number(e.target.value) }))}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
+              >
+                {Array.from({ length: 21 }, (_, i) => 50 + i * 5).map((v) => (
+                  <option key={v} value={v}>{v}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-sm text-slate-700">
+              错题符号大小（%）
+              <select
+                value={marks.wrong_pct ?? 100}
+                onChange={(e) => setMarks((m) => ({ ...m, wrong_pct: Number(e.target.value) }))}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
+              >
+                {Array.from({ length: 21 }, (_, i) => 50 + i * 5).map((v) => (
+                  <option key={v} value={v}>{v}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p className="text-xs text-slate-500">100% 时错题画圈贴合整个答题框；对勾与错题打叉大小固定、位于答题框右下角。</p>
+          {markPreview && (
+            <svg viewBox="0 0 360 90" className="w-full rounded-xl border border-slate-200 bg-white">
+              {(['correct', 'partial', 'incorrect'] as const).map((key) => {
+                const item = markPreview[key];
+                return (
+                  <g key={key}>
+                    {item.outline && (
+                      <rect
+                        x={item.outline[0]} y={item.outline[1]}
+                        width={item.outline[2] - item.outline[0]} height={item.outline[3] - item.outline[1]}
+                        fill="none" stroke="#cbd5e1" strokeDasharray="3,2"
+                      />
+                    )}
+                    {item.hide ? (
+                      <text x={item.center} y={30} textAnchor="middle" fontSize="12" fill="#334155">不留痕</text>
+                    ) : item.strokes.map((stroke, i) => {
+                      if (stroke[0] === 'ellipse') {
+                        return <ellipse key={i} cx={stroke[1]} cy={stroke[2]} rx={stroke[3]} ry={stroke[4]}
+                          fill="none" stroke="#dc2626" strokeWidth="2" />;
+                      }
+                      if (stroke[0] === 'line') {
+                        return <line key={i} x1={stroke[1]} y1={stroke[2]} x2={stroke[3]} y2={stroke[4]}
+                          stroke="#dc2626" strokeWidth="2" strokeLinecap="round" />;
+                      }
+                      return <polyline key={i} points={stroke[1].map(([x, y]) => `${x},${y}`).join(' ')}
+                        fill="none" stroke="#dc2626" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />;
+                    })}
+                    <text x={item.center} y={74} textAnchor="middle" fontSize="12" fill="#334155">
+                      {{ correct: '正确', partial: '半对', incorrect: '错误' }[key]}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          )}
+          <p className="text-xs text-slate-500">已导出的 PDF 不会改变，请重新导出。若正确题不留痕，套印时请关闭打印机的「跳过空白页」。</p>
         </div>
       )}
     </Modal>

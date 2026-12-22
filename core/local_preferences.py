@@ -41,6 +41,11 @@ def _complete_devices(settings):
         values=[settings.get(field) for field in fields]
         if all(isinstance(value,str) and value.strip() for value in values):
             pairs.update(zip(fields,(value.strip() for value in values)))
+    # WebScan connects directly and has no paired console executable.
+    if 'scanner_profile' not in pairs and settings.get('scanner_profile'):
+        from core.hanvon_webscan import PROFILE, DRIVER_UI
+        if settings['scanner_profile'] in (PROFILE, DRIVER_UI):
+            pairs['scanner_profile'] = settings['scanner_profile']
     for field in DEVICE_FIELDS:
         value=settings.get(field)
         if isinstance(value,str) and value.strip():
@@ -311,7 +316,7 @@ class LocalPreferences:
         available=_complete_devices(settings)
         inherited={}
         for exe,name in DEVICE_PAIRS:
-            if exe not in self.devices and exe in available and Path(available[exe]).is_file():
+            if name not in self.devices and exe not in self.devices and exe in available and Path(available[exe]).is_file():
                 inherited.update({exe:available[exe],name:available[name]})
         if inherited:
             self.save_devices(inherited)

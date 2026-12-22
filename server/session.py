@@ -4,6 +4,7 @@ import copy
 from contextlib import contextmanager
 from pathlib import Path
 import sys
+import tempfile
 from threading import RLock
 import uuid
 import unicodedata
@@ -135,7 +136,7 @@ class WorkspaceSession:
         self.recent_path = base / 'recent_projects.json'
         self.autosave_path = base / 'autosave.gradedesk.json'
         self.workspace_folder = base / '作业'
-        self.project = new_project()
+        self.project = self._new_with_subject()
         self.path: Path | None = None
         self.dirty = False
         self.project_generation = 0
@@ -304,9 +305,19 @@ class WorkspaceSession:
         except Exception:
             return False
 
+    def _scan_capabilities(self, profile):
+        from core.hanvon_stack import HANVON_PROFILE
+        from core.hanvon_webscan import DRIVER_UI, PROFILE
+        if profile in (HANVON_PROFILE, PROFILE, DRIVER_UI):
+            return {'flatbed': False, 'feeder': True, 'feeder_duplex': True}
+        # Discovery notes describe a preferred source, not a complete list of capabilities.
+        return {'flatbed': True, 'feeder': True, 'feeder_duplex': True}
+
     def system_info(self):
+        profile = str(self.local_preferences.devices.get('scanner_profile', '') or '')
         return {
             'platform': 'macos' if is_macos() else 'windows' if is_windows() else 'linux',
+            'scan_capabilities': self._scan_capabilities(profile),
             'app_name': APP_DISPLAY_NAME,
             'version': APP_VERSION,
             'steps': list(STEPS),
@@ -481,7 +492,7 @@ class WorkspaceSession:
             self._ensure_no_active_project_task('新建作业')
             if not discard_unsaved:
                 self._persist_before_switch()
-            self.project = new_project()
+            self.project = self._new_with_subject()
             self.project['settings'] = {
                 'paper': self.equipment['paper'][:],
                 'printer_offset': [0, 0],
@@ -922,6 +933,125 @@ class WorkspaceSession:
             vendor_id=vid, url=url, key=key, protocol=protocol, current_model=current_model,
         )
 
+    def start_mobile_receiver(self):
+        from core.mobile import Receiver
+        from core.platform_utils import lan_ipv4
+        import threading, io, cv2
+        from PIL import Image
+        with self._lock:
+            if getattr(self, '_mobile_receiver', None):
+                raise ValueError('已有手机上传窗口，请先关闭。')
+            folder = tempfile.TemporaryDirectory(prefix='gradedesk_upload_')
+            receiver = None
+            try:
+                receiver = Receiver(lan_ipv4(), folder.name)
+                matrix = cv2.QRCodeEncoder_create().encode(receiver.url)
+                buf = io.BytesIO()
+                Image.fromarray(matrix).resize((256, 256), Image.Resampling.NEAREST).save(buf, format='PNG')
+                receiver.session_id = uuid.uuid4().hex
+                receiver.temp_folder = folder
+                receiver.listening = True
+                threading.Thread(target=receiver.serve_forever, args=(.1,), daemon=True).start()
+                self._mobile_receiver = receiver
+            except Exception:
+                if receiver:receiver.server_close()
+                folder.cleanup()
+                raise
+            qr = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+            return {'id': receiver.session_id, 'qr': qr, 'count': 0}
+
+    def mobile_receiver_status(self, key):
+        with self._lock:
+            receiver = getattr(self, '_mobile_receiver', None)
+            if not receiver or key != receiver.session_id:
+                return {'active': False, 'count': 0}
+            return {'active': receiver.listening, 'count': len(receiver.files)}
+
+    def stop_mobile_receiver(self, key=None, *, collect=False):
+        with self._lock:
+            receiver = getattr(self, '_mobile_receiver', None)
+            if not receiver or (key is not None and key != receiver.session_id):
+                return []
+            if receiver.listening:
+                receiver.shutdown()
+                receiver.server_close()
+                receiver.listening = False
+            if collect:
+                return [str(p) for p in receiver.files]
+            self._mobile_receiver = None
+            receiver.temp_folder.cleanup()
+            return []
+
+    def _subjects(self):
+        from core.subjects import BUILTINS, title, validate
+        from core.local_preferences import _read_dict
+        prefs = _read_dict(self.local_preferences.path)
+        packs = {title(p): p for p in BUILTINS}
+        custom = prefs.get('subject_packs')
+        for item in custom if isinstance(custom, list) else []:
+            try:
+                pack = validate(item)
+                packs.setdefault(title(pack), pack)
+            except ValueError:
+                continue
+        return prefs, packs
+
+    def _new_with_subject(self):
+        prefs, packs = self._subjects()
+        project = new_project()
+        key = prefs.get('default_subject')
+        project['subject_pack'] = dict(packs.get(key, next(iter(packs.values()))) if isinstance(key,str) else next(iter(packs.values())))
+        return project
+
+    def get_subject_settings(self):
+        from core.subjects import title
+        with self._lock:
+            prefs, packs = self._subjects()
+            default = prefs.get('default_subject')
+            current = self.project.get('subject_pack')
+            return {
+                'packs': [dict(title=key, name=p['name'], version=p['version'], rule=p['rule']) for key,p in packs.items()],
+                'default': default if isinstance(default,str) and default in packs else next(iter(packs)),
+                'current': title(current) if isinstance(current,dict) and current.get('version') and current.get('name') else None,
+            }
+
+    def import_subject_pack(self, path: str):
+        from core.subjects import load, title
+        with self._lock:
+            pack = load(path)
+            return self._set_subject(title(pack), pack)
+
+    def select_subject(self, title_value: str):
+        with self._lock:
+            return self._set_subject(title_value)
+
+    def _set_subject(self, key, imported=None):
+        from core.project_store import write_json_atomic
+        self._ensure_no_active_project_task('修改本次学科')
+        if any(self.project.get(k) for k in ('questions','records','runs')):
+            raise ValueError('已有题目或批改结果，不能再修改本次学科。')
+        prefs, packs = self._subjects()
+        if imported:
+            if key in packs and packs[key] != imported:
+                raise ValueError('同名同版本的规则内容不同，请先升级版本。')
+            if key not in packs:
+                custom = prefs.get('subject_packs')
+                prefs['subject_packs'] = (custom if isinstance(custom,list) else []) + [imported]
+                packs[key] = imported
+        if key not in packs:
+            raise ValueError('找不到该学科规则包。')
+        previous = self.project.get('subject_pack')
+        self.project['subject_pack'] = dict(packs[key])
+        try:
+            self.checkpoint()
+        except Exception:
+            if previous is None:self.project.pop('subject_pack', None)
+            else:self.project['subject_pack'] = previous
+            raise
+        prefs['default_subject'] = key
+        write_json_atomic(self.local_preferences.path, prefs)
+        return self.get_subject_settings()
+
     def get_equipment_settings(self):
         with self._lock:
             return {
@@ -937,6 +1067,14 @@ class WorkspaceSession:
         else:
             size = paper_mm(str(paper))
         with self._lock:
+            if sys.platform == 'win32' and isinstance(devices,dict) and devices.get('scanner_profile'):
+                from core.hanvon_webscan import PROFILE, DRIVER_UI
+                from core.hanvon_stack import DEFAULT_CONSOLE
+                if devices['scanner_profile'] not in (PROFILE, DRIVER_UI):
+                    console = devices.get('scanner_exe') or self.local_preferences.devices.get('scanner_exe') or DEFAULT_CONSOLE
+                    if not Path(console).is_file():
+                        raise ValueError('所选扫描仪需要 NAPS2，请选择 NAPS2.Console.exe，或改用文件导入。')
+                    devices = {**devices, 'scanner_exe': console}
             self.local_preferences.save_equipment(cleaned_items, size)
             if isinstance(devices, dict) and devices:
                 profile = str(devices.get('scanner_profile', ''))
@@ -962,11 +1100,17 @@ class WorkspaceSession:
     def detect_devices(self):
         with self._lock:
             exe = self.local_preferences.devices.get('scanner_exe', '')
+        if not exe and sys.platform == 'win32':
+            from core.hanvon_stack import DEFAULT_CONSOLE
+            exe = DEFAULT_CONSOLE
         scanners, printers = detect_local_devices(exe)
-        return {
+        detected = {
             'scanners': [{'name': n, 'note': note} for n, note in scanners],
             'printers': [{'name': n, 'note': note} for n, note in printers],
         }
+        with self._lock:
+            self._detected_scanners = detected['scanners']
+        return detected
 
     def get_mark_settings(self):
         with self._lock:

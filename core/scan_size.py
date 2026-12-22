@@ -68,13 +68,15 @@ def paper_status(sub):
 
 def check_feed(rows):
     from statistics import median
-    dims=[s['pages'][0]['scan_mm'] for s in rows if s['pages'][0].get('scan_mm')]
+    def size(page):
+        return page.get('scan_mm') or page.get('pdf_mm')
+    dims=[size(s['pages'][0]) for s in rows if size(s['pages'][0])]
     if len(dims)<5:return []
     width,height=map(median,zip(*dims))
     bad=[]
     for i,s in enumerate(rows,1):
         for page in s['pages']:
-            w,h=page.get('scan_mm',(0,0))
+            w,h=size(page) or (0,0)
             if abs(w-width)<width*.05 and h>height*1.10:
                 page['suspect_feed']=True
         if any(p.get('suspect_feed') for p in s['pages']):bad.append(f'{i:03d}')

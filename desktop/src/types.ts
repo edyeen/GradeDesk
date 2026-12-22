@@ -119,6 +119,7 @@ export interface ModelDiscoverResult {
 
 export interface SystemInfo {
   platform: 'macos' | 'windows' | 'linux';
+  scan_capabilities: { flatbed: boolean; feeder: boolean; feeder_duplex: boolean };
   app_name: string;
   version: string;
   steps: string[];
@@ -160,6 +161,24 @@ export interface MarkOptions {
   check_pct?: number;
   wrong_pct?: number;
   tick?: string;
+}
+
+export type MarkPreviewStroke =
+  | ['ellipse', number, number, number, number]
+  | ['line', number, number, number, number]
+  | ['polyline', [number, number][]];
+
+export interface MarkPreviewItem {
+  center: number;
+  outline: [number, number, number, number] | null;
+  strokes: MarkPreviewStroke[];
+  hide: boolean;
+}
+
+export interface MarkPreviewGeometry {
+  correct: MarkPreviewItem;
+  partial: MarkPreviewItem;
+  incorrect: MarkPreviewItem;
 }
 
 export interface WorkspaceState {
@@ -308,6 +327,19 @@ export interface SetupPageMeta {
   answer_mode: string | null;
   paper_reference: boolean;
   teacher_layout: string | null;
+}
+
+export interface SubjectPack {
+  title: string;
+  name: string;
+  version: string;
+  rule: string;
+}
+
+export interface SubjectSettings {
+  packs: SubjectPack[];
+  default: string;
+  current: string | null;
 }
 
 export interface SetupState { card_mode?:boolean;

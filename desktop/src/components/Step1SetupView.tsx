@@ -13,7 +13,7 @@ import { api, mediaUrl, pickOpenFiles, pickSaveFile, singleScanSources, subscrib
 import {
   answerOptions, canAppend, hasExistingWork, importOptions, pageLabel, paperSource, paperSources, type PaperSource,
 } from '../paperSource';
-import type { BackendConfig, SetupState, SystemInfo, TaskSnapshot, WorkspaceState } from '../types';
+import type { BackendConfig, SetupState, SubjectSettings, SystemInfo, TaskSnapshot, WorkspaceState } from '../types';
 
 interface Step1SetupViewProps {
   backend: BackendConfig;
@@ -66,6 +66,109 @@ export function Step1SetupView({
     void load();
   }, [load, state.project.id, state.project.revision]);
 
+  const [subjects,setSubjects] = useState<SubjectSettings | null>(null);
+  const [duplex,setDuplex] = useState(true);
+  const [stackMode,setStackMode] = useState(false);
+  const [mobileMode,setMobileMode] = useState<'stack'|'template'|'demo'|null>(null);
+  const [mobile,setMobile] = useState<Awaited<ReturnType<typeof api.mobileStart>> | null>(null);
+  useEffect(() => {
+    let active = true;
+    void api.getSubjects().then(data => { if (active) setSubjects(data); })
+      .catch(e => { if (active) setError(e.message); });
+    return () => { active = false; };
+  }, [state.project.id]);
+
+  async function changeSubject(title?: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      if (title) setSubjects(await api.selectSubject(title));
+      else {
+        const [file] = await pickOpenFiles('选择学科规则包', ['json']);
+        if (!file) return;
+        setSubjects(await api.importSubject(file));
+      }
+      onNotify('已保存本次学科，新作业也将默认使用该规则。');
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  useEffect(() => {
+    if (!mobileMode) return;
+    let active = true;
+    let id = '';
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const stop = (key:string) => void api.mobileStop(key).catch(() => {});
+    void api.mobileStart().then(data => {
+      if (!active) { stop(data.id); return; }
+      id = data.id;
+      setMobile(data);
+      poll = setInterval(() => {
+        void api.mobileStatus(id).then(r => {
+          if (active && r.active) setMobile({ ...data, count:r.count });
+        }).catch(e => { if (active) setError(e.message); });
+      }, 1200);
+    }).catch(e => { if (active) { setError(e.message); setMobileMode(null); } });
+    return () => { active = false; clearInterval(poll); if (id) stop(id); };
+  }, [mobileMode]);
+
+  async function importGroup(method:'scan'|'files'|'mobile') {
+    if (!setup || unavailable) return;
+    setBusy(true);
+    setScanning(method === 'scan');
+    setError(null);
+    try {
+      let paths: string[] = [];
+      if (method === 'files') {
+        paths = await pickOpenFiles('选择一个整叠 PDF 或一组按顺序编号的照片', ['pdf','png','jpg','jpeg']);
+        if (!paths.length) return;
+      }
+      if (method === 'mobile') {
+        if (!mobile) return;
+        paths = (await api.mobileCollect(mobile.id)).paths;
+        if (!paths.length) throw new Error('未收到文件，请重新扫码。');
+      }
+      if (method === 'mobile' && mobileMode !== 'stack') {
+        const demo = mobileMode === 'demo';
+        const kind = demo ? 'context' : 'blank';
+        const res = await api.importSetupFiles({ kind, paths, ...importOptions(source, kind),
+          teacher_demo:demo, answer_key:demo });
+        setSetup(res.setup);
+        onStateChange(res.state);
+        setActiveTab(kind);
+        onNotify('已导入手机照片，请核对页序。');
+      } else {
+        const res = await api.importStack({
+          source:method === 'files' ? (paths.some(path => /\.pdf$/i.test(path)) ? 'pdf' : 'photos') : method,
+          paths, duplex, scan_mode:duplex ? 'feeder_duplex' : 'feeder', answer_source:source,
+        });
+        setSetup(res.setup);
+        onStateChange(res.state);
+        setActiveTab('blank');
+        onNotify('已导入 ' + res.count + ' 份学生卷，请识别题目并核对答案。');
+        if (res.feed_warnings.length) setError('疑似多张一起进纸，请在第 3 步检查第 ' + res.feed_warnings.join('、') + ' 份。');
+      }
+      setSelectedIndex(0);
+      setImgVersion(v => v + 1);
+    } catch (e) { setError((e as Error).message); }
+    finally {
+      if (method === 'mobile') { setMobileMode(null); setMobile(null); }
+      setBusy(false);
+      setScanning(false);
+    }
+  }
+
+  const canStartStack = setup && !templateCount && !hasExistingWork(setup);
+  const showStack = canStartStack && stackMode;
+  const perCopy = duplex ? 2 : 1;
+
+  function confirmAnswerReplacement() {
+    return !setup?.card_mode || !setup.context.some(p=>p.answer_key) ||
+      window.confirm('这会替换已导入的示范卡或电子答案。确认使用新文件吗？');
+  }
+  const incomplete = mobileMode === 'stack' && mobile &&
+    (mobile.count % perCopy !== 0 || mobile.count < perCopy * (source === 'student' ? 1 : 2));
+
   async function handleImport(kind: 'blank' | 'context', opts?: { demo?: boolean; scan?: boolean; scanMode?: ScanMode; append?: boolean; answerKey?: boolean }) {
     if (!setup || unavailable || (opts?.append && (!allowAppend || kind !== 'blank'))) return;
     const title =
@@ -77,8 +180,12 @@ export function Step1SetupView({
     const paths = opts?.scan ? [] : await pickOpenFiles(title, ['pdf', 'png', 'jpg', 'jpeg']);
     if (!opts?.scan && paths.length === 0) return;
     if (kind === 'blank' && !opts?.append && (templateCount || hasExistingWork(setup))) {
-      if (!window.confirm('替换试卷将清空当前题目、学生作业和批改记录，确定继续吗？')) return;
+      const items = [templateCount && '试卷模板', setup.has_questions && '题目与参考答案',
+        setup.has_submissions && '学生作业', setup.has_batches && '批次、配对与批改记录',
+        setup.card_mode && setup.context.some(p=>p.answer_key) && '示范卡或电子答案'].filter(Boolean);
+      if (!window.confirm('重新导入会清除当前的' + items.join('、') + '。确定替换吗？')) return;
     }
+    if (opts?.answerKey && !confirmAnswerReplacement()) return;
     setBusy(true);
     setScanning(!!opts?.scan);
     setError(null);
@@ -241,13 +348,13 @@ export function Step1SetupView({
     : undefined;
 
   return (
-    <div className="mx-auto flex h-full min-h-[520px] w-full max-w-6xl flex-col gap-4 px-5 py-4 xl:gap-5 xl:px-7 xl:py-6">
+    <div className="flex h-full min-h-[490px] w-full flex-col gap-3 pb-3">
       {/* Top Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">1 · 导入试题与参考答案</h1>
+          <h1 className="text-base font-bold text-slate-900">1 · 导入试题与参考答案</h1>
           <p className="mt-1 text-sm text-slate-500">
-            {setup?.card_mode?'先准备一份未填写的空白卡和一份答案。学生卡留到第 3 步再导入。':'选择试卷类型，导入一份试卷，再用 AI 识别题目与答案。已导入的试卷可直接切换类型。'}
+            {setup?.card_mode?'先准备一份未填写的空白卡和一份答案。学生卡留到第 3 步再导入。':showStack?'先选第一份来源和单双面，再导入全班作业。':'选择试卷来源，导入后用 AI 识别题目与答案。'}
           </p>
         </div>
 
@@ -327,11 +434,31 @@ export function Step1SetupView({
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
 
+      {mobileMode && <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center overflow-auto bg-slate-900/50 p-4">
+        <div className="max-w-sm space-y-3 rounded-2xl bg-white p-6 text-center text-sm">
+          <h2 className="font-bold">手机扫码上传 · {mobileMode === 'stack' ? (duplex?'整叠双面':'整叠单面') : mobileMode === 'demo' ? '教师示范卡' : sourceLabel}</h2>
+          <p>仅在可信局域网使用，照片明文传输。请按页序上传，双面按正、背交替。</p>
+          {mobile ? <><img src={mobile.qr} alt="上传二维码" className="mx-auto h-40 w-40"/>
+            <p>已收到 {mobile.count} 面{incomplete ? '，请继续上传完整试卷' : ''}</p></> : '正在准备接收…'}
+          <button disabled={busy} onClick={()=>{setMobileMode(null);setMobile(null);}}>取消</button>
+          <button disabled={busy || !mobile?.count || !!incomplete} className="ml-6 rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-40"
+            onClick={()=>void importGroup('mobile')}>结束接收并导入</button>
+        </div>
+      </div>}
       {/* Main 2-column Layout */}
-      <div className="grid min-h-0 flex-1 grid-cols-12 gap-5">
+      <div className="mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-12 gap-5 px-5">
         {/* Left Controls */}
         <div className="col-span-5 flex flex-col gap-4 overflow-y-auto pr-1">
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+            {subjects && <fieldset disabled={unavailable || setup?.has_questions} className="mb-4 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3 text-sm">
+              <label>本次学科 <select className="max-w-48 rounded-lg border border-slate-200 p-2" value={subjects.current ?? ''}
+                onChange={e=>void changeSubject(e.target.value)}>
+                {!subjects.current && <option value="" disabled>沿用原项目规则</option>}
+                {subjects.current && !subjects.packs.some(p=>p.title===subjects.current) && <option>{subjects.current}</option>}
+                {subjects.packs.map(p=><option key={p.title}>{p.title}</option>)}
+              </select></label>
+              <button className="text-teal-700" onClick={()=>void changeSubject()}>导入规则包</button>
+            </fieldset>}
             {setup?.card_mode ? <div className="space-y-4 text-sm text-slate-700 [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-3 [&_button]:py-2 [&_button]:text-teal-800 [&_button:disabled]:opacity-40">
               <fieldset disabled={busy||!!task} className="space-y-2">
                 <legend className="font-semibold">① 准备空白卡 · {setup.blank.length} 页</legend>
@@ -339,6 +466,7 @@ export function Step1SetupView({
                 <div className="flex flex-wrap gap-2">
                   <button onClick={()=>void handleImport('blank')}>导入空白卡 PDF / 图片</button>
                   {scanButtons('template')}
+                  {canStartStack && <button disabled={unavailable} onClick={()=>setMobileMode('template')}>手机上传{sourceLabel}</button>}
                 </div>
               </fieldset>
               <fieldset disabled={!setup.blank.length||busy||!!task} className="space-y-2 border-t border-slate-100 pt-2">
@@ -351,6 +479,7 @@ export function Step1SetupView({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium">扫描教师示范卡</span>
                   {scanButtons('demo')}
+                  <button disabled={unavailable} onClick={()=>{if (confirmAnswerReplacement()) setMobileMode('demo');}}>手机上传示范卡</button>
                 </div>
                 {setup.context.some(p=>p.answer_key)&&<p className="rounded-lg bg-teal-50 p-2 text-teal-800">已添加{setup.context.some(p=>p.teacher_demo)?'教师示范卡':'电子答案'}，请点击右上角识别答案。</p>}
                 <textarea value={pasted} onChange={e=>setPasted(e.target.value)} placeholder="或直接粘贴答案，例如 1-5 ECABD" className="w-full rounded-lg border border-slate-200 p-2"/>
@@ -360,20 +489,41 @@ export function Step1SetupView({
               <p className="text-xs leading-5">到第 2 步检查答案、确认全部题框。再到第 3 步按顺序扫描或导入整班学生卡，先试批一份。下次用同版卡可打开已保存的模板。</p>
                 <button disabled={busy||!setup.has_questions} onClick={async()=>{try{const path=await pickSaveFile('保存已确认的模板','答题卡模板.gradedesk.json',['json']);if(path){await api.saveCardTemplate(path);onNotify('答题卡模板已保存')}}catch(e){setError((e as Error).message)}}}>保存已确认模板</button>
             </div> : <>
-            <h2 className="text-sm font-semibold text-slate-900">这份试卷来自哪里？</h2>
+            {canStartStack && <div className="mb-3 flex rounded-lg bg-slate-100 p-1 text-sm">
+              {['单份模板','整叠作业'].map((label,index)=><button key={label} disabled={unavailable}
+                aria-pressed={stackMode===!!index} onClick={()=>setStackMode(!!index)}
+                className={'flex-1 rounded-md py-1.5 '+(stackMode===!!index?'bg-teal-700 text-white':'text-slate-600')}>{label}</button>)}
+            </div>}
+            <h2 className="text-sm font-semibold text-slate-900">{showStack?'第一份试卷来自哪里？':'这份试卷来自哪里？'}</h2>
             <div className="mt-2 flex flex-wrap gap-1">
               {paperSources.map(item => <button key={item.id} disabled={unavailable} aria-pressed={source===item.id}
                 onClick={()=>void handleSaveOptions({source:item.id})}
                 className={'rounded-lg px-2.5 py-2 text-sm '+(source===item.id?'bg-teal-700 text-white':'bg-slate-100 text-slate-700')}>{item.label}</button>)}
             </div>
+            {!showStack && <>
             <p className="mt-2 text-xs leading-5 text-slate-600">{source==='student'
               ? 'AI 按印刷题独立解题，忽略学生答案。原图仍有笔迹，请先遮住姓名等信息，识别后核对答案，缺听力等材料请补充。'
               : source==='teacher'?'提取教师填写的答案，请核对每一题。':'AI 根据印刷题生成参考答案。双面请按正面、背面顺序导入。'}</p>
             <div className="mt-3 flex flex-wrap gap-2 text-sm [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-3 [&_button]:py-2 [&_button]:text-teal-800">
               <button disabled={unavailable} onClick={()=>void handleImport('blank')}><Upload className="mr-1 inline h-4 w-4"/>{templateCount?'替换试卷':'导入 PDF 或图片'}</button>
               {scanButtons('template')}
+                  {canStartStack && <button disabled={unavailable} onClick={()=>setMobileMode('template')}>手机上传{sourceLabel}</button>}
             </div>
             <p className="mt-2 text-xs leading-5 text-slate-500">输稿器会连续扫描全部纸张。请只放一份试卷，双面练习也可先扫正面，再续扫背面。</p>
+            </>}
+            {showStack && <div className="mt-3 rounded-xl bg-teal-50 p-3 text-sm text-teal-900">
+              <fieldset disabled={unavailable} className="mt-2 space-y-2">
+                <p>第一份是{sourceLabel}，{source === 'student' ? '也计入学生作业，识题时忽略手写。' : '从第二份开始计入学生作业。'}如需修改，请在上方切换来源。</p>
+                <select aria-label="整叠每份面数" value={duplex?'2':'1'} onChange={e=>setDuplex(e.target.value==='2')} className="rounded-lg bg-white p-2">
+                  <option value="2">每份双面，正背交替</option><option value="1">每份单面</option>
+                </select>
+                <div className="flex flex-wrap gap-2 [&_button]:rounded-lg [&_button]:bg-white [&_button]:p-2">
+                  <button onClick={()=>void importGroup('files')}>整叠 PDF / 照片</button>
+                  <button onClick={()=>void importGroup('scan')}>输稿器整叠扫描</button>
+                  <button onClick={()=>setMobileMode('stack')}>手机上传整叠</button>
+                </div>
+              </fieldset>
+            </div>}
             {allowAppend && <div className="mt-3 flex flex-wrap gap-3 text-sm font-medium text-teal-700">
               <button disabled={unavailable} onClick={()=>void handleImport('blank',{append:true})}>＋ 导入背面或续页</button>
               {scanButtons('append')}

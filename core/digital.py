@@ -57,8 +57,16 @@ def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numb
                     continue
                 page=run.get('review_pages',{}).get(str(side))
                 rows=[r for r in run['results'] if r['page']==side]
-                if not page or not rows or any(output_issue(r) for r in rows):
-                    raise ValueError(f"{name}第 {side} 面需要核对或补齐对齐图，也可先导出不带批注的原卷")
+                if not page:
+                    raise ValueError(f"{name}第 {side} 面缺少对齐图，请先重新对齐这份作业，也可先导出不带批注的原卷。")
+                if not rows:
+                    raise ValueError(f"{name}第 {side} 面没有批改记录，请在第 3 步核对页序和批改进度。")
+                issues = [(r.get('label') or r.get('id') or '未编号',output_issue(r)) for r in rows]
+                pending = [(label,reason) for label,reason in issues if reason]
+                if pending:
+                    label, reason = pending[0]
+                    raise ValueError(f"{name}第 {side} 面有 {len(pending)} 道题待核对（{label}，{reason}）。"
+                                     "请到第 4 步核对，或先导出不带批注的原卷。")
                 draw_overlay_pages(doc,copy.deepcopy(rows),[side],*paper,backgrounds=[_compact_jpeg(page)],marks=marks)
         if not len(doc):raise ValueError('没有可导出的作业')
         with tempfile.NamedTemporaryFile(dir=path.parent,delete=False,suffix='.pdf') as f:

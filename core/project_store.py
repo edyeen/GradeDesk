@@ -77,6 +77,9 @@ def load_project(path, *, review_notice=None):
                     for r in run.get('results', ())
                     if isinstance(r, dict) and r.get('id')
                 }
+                if run.get('revision') == project['revision']:
+                    from core.card_judge import restore_verified_cards
+                    restore_verified_cards(run,project['questions'],(project.get('settings') or {}).get('paper'))
                 enforce_run_review_holds(run)
                 changed_faces = set()
                 for r in run.get('results', ()):
