@@ -21,9 +21,10 @@ def run_feeder(run,folder,paper,notify):
                     with Image.open(BytesIO(raw)) as im:
                         meta=measurement(im.size,paper,im.info.get('dpi'))
                         im.verify()
-                    pages.append(dict(meta,image=base64.b64encode(raw).decode(),name=f'扫描第 {len(pages)+1} 面'))
-                    notify(pages)
-                    continue
+                    if raw.endswith((b'IEND\xaeB`\x82', b'\xff\xd9')):
+                        pages.append(dict(meta,image=base64.b64encode(raw).decode(),name=f'扫描第 {len(pages)+1} 面'))
+                        notify(pages)
+                        continue
                 except (OSError,ValueError,SyntaxError):pass
             from concurrent.futures import wait
             wait([task],timeout=.3)

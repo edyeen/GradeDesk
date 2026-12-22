@@ -60,6 +60,8 @@ def run_helper(arguments, *, timeout=180, cancel=None, on_line=None):
         nonlocal seen_lines
         if on_line is None or not text:
             return
+        if isinstance(text, bytes):
+            text = text.decode('utf-8', errors='replace')
         lines = text.splitlines()
         for line in lines[seen_lines:]:
             on_line(line.strip())
