@@ -115,7 +115,7 @@ def compact(row, *, default_model=None):
     if not row:return None
     keys=('read_model','choice_in_place_candidate','id','page','label','transcription','verdict','reason','is_blank','uncertain','geometry_review','position_pending','mark_box','note',
           'read_box','review_read_box','ink_bbox','answer_bbox','final_answer_bbox','source_answer_bbox','source_location_conflict',
-          'final_source_conflict','inserted_text',
+          'final_source_conflict','inserted_text','single_choice',
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
           'spelling_checked','score_ratio','revision','literal_chars','possible_reading','fallback_model')
     out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
@@ -210,6 +210,20 @@ def _same_retained_region(left,right):
     row_tolerance=max(.014,min(.020,max(a[3]-a[1],b[3]-b[1])/2))
     return (max(fraction(a,b),fraction(b,a))>=.55
             and abs((a[1]+a[3]-b[1]-b[3])/2)<=row_tolerance)
+
+
+def review_locations_disagree(first,new,q):
+    """Compare reported handwriting, never the fallback print position."""
+    from core.ownership import fraction
+    if not first or not new:return False
+    if final_locations_disagree(first,new):return True
+    left,right=_reported_location(first),_reported_location(new)
+    if not left or not right or _same_retained_region(first,new):return False
+    # A local OCR retry can tighten the box around the same single glyph.
+    return not (first.get('single_choice') and new.get('local_choice_confirmed')
+                and first.get('revision_state') is None and new.get('revision_state') is None
+                and _text(first,q)==_text(new,q) and fraction(left,right)>0
+                and not final_locations_disagree({'final_answer_bbox':left},{'final_answer_bbox':right}))
 
 
 def _wrong_at_one_location(*rows):
@@ -378,17 +392,9 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
                 or 'ambiguous' in revisions
                 or any(_multiple_answers(row) for row in (first,new))):
             return hold('两遍未能确认唯一的保留答案和位置，请核对原卷')
-        left,right=_reported_location(first),_reported_location(new)
-        if (left and right and not _same_retained_region(first,new)
-                and not first.get('crop_suspect') and not first.get('source_location_conflict')):
-            # Local OCR tightens a single glyph's box on retry. Require the same
-            # confirmed option, overlapping ink and the existing glyph tolerance.
-            from core.ownership import fraction
-            same_choice=(first.get('single_choice') and new.get('local_choice_confirmed') and revisions=={None}
-                         and _text(first,q)==_text(new,q) and fraction(left,right)>0
-                         and not final_locations_disagree({'final_answer_bbox':left},{'final_answer_bbox':right}))
-            if not same_choice:
-                return hold('两遍定位到不同笔迹，请确认本题实际保留的作答')
+        if (not first.get('crop_suspect') and not first.get('source_location_conflict')
+                and review_locations_disagree(first,new,q)):
+            return hold('两遍定位到不同笔迹，请确认本题实际保留的作答')
         if first.get('verdict') in DECIDED and first['verdict']!=new['verdict']:
             return hold(f'初判{VERDICTS[first["verdict"]]}，复判{VERDICTS[new["verdict"]]}，请核对原卷与评分规则','conflict')
     agreement=both_wrong(first,new,q)
@@ -494,6 +500,8 @@ def pending_ties(run,questions,breaker):
 def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_model=None):
     """Confirm agreement with additional complete, attributable image evidence."""
     if not third or third.get('model_request_failed'):return current,'missing'
+    if third.get('source_location_conflict') or third.get('final_source_conflict'):
+        return current,'uncertain'
     if any(row and row.get('revision_state')=='cancelled' for row in (first,second,third)):
         if not all(row and row.get('revision_state')=='cancelled' and row.get('is_blank')
                    and not row.get('uncertain') and not row.get('model_request_failed')
@@ -525,16 +533,23 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
             return settled,'resolved'
     if not _ready(third) or not _text(third,q) or third.get('crop_suspect'):
         return current,'uncertain'
+    # If earlier readers located any ink, the reader supporting this verdict
+    # must also support its location. Do not use the other reader's box.
+    located=any(_reported_location(r) for r in (first,second) if r)
+    def supports_position(prior):
+        return bool(prior and (not located or _reported_location(prior))
+                    and not review_locations_disagree(prior,third,q))
+
     if _wider_correct(first,second,third,q):
         return deepcopy(third),'resolved'
     from core.spelling import spelling_spec
     spec=spelling_spec(q)
     if (spec and _low_wrong_pair(first,second,spec[0]) and _low_wrong_pair(second,third,spec[0])):
         return deepcopy(third),'resolved'
-    if (first and third['verdict'] in ('correct','partial')
+    if (supports_position(first) and third['verdict'] in ('correct','partial')
             and _spelling_pair(first,third,q,third.get('fallback_model') or arbiter_model,initial_model) is third):
         return {**third,'reason':third.get('reason','')+'（精确复核确认字符）'},'resolved'
-    if (first and first.get('verdict') in ('incorrect','needs_review') and second
+    if (first and first.get('verdict') in ('incorrect','needs_review') and supports_position(second)
             and _spelling_pair(second,third,q,None) is third):
         from core.spelling import clear_spelling_read
         if clear_spelling_read(first) and not final_locations_disagree(second,third):
@@ -543,7 +558,7 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
         if not prior or not _legible(prior) or prior.get('crop_suspect') or prior.get('model_request_failed'):continue
         if first and first.get('crop_suspect') and first.get('read_box')==third.get('read_box'):continue
         if (prior.get('verdict')!=third['verdict'] or _text(prior,q)!=_text(third,q)
-                or not location_evidence_confirmed(prior,third)):continue
+                or not supports_position(prior) or not location_evidence_confirmed(prior,third)):continue
         # Two readings from the same family may corroborate a credit award;
         # an automatic deduction also needs the independent first reader.
         if third['verdict']=='incorrect' and prior is not first:

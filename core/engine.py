@@ -363,16 +363,18 @@ def apply_rubric(q,reading,score):
  import re
  verdict=score['verdict']
  if verdict=='partial' and not allows_partial(q):
-  return dict(score,verdict='needs_review',reason='判为半对但评分规则未允许，请教师确认')
+  pending=dict(score,verdict='needs_review',reason='判为半对但评分规则未允许，请教师确认')
+  pending.pop('score_ratio',None)
+  return pending
  if (verdict not in DECIDED or not q.get('confirmed') or q.get('needs_context')
      or reading.get('uncertain') or reading.get('is_blank') or not allows_partial(q)):
   return score
  kind=q.get('type','')
- rubric=q.get('rubric') or q.get('answer') or ''
+ grammar_rule=r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[\s，,]*(?:给|判|计|算|得)?\s*(?:半对|半分|0\.5分)'
  error=score.get('grammar_error')
  if (not re.search(r'造句|问答|简答|中译英|翻译|开放|写作|作文|表达|仿写|改写|translation|short answer|open.ended',kind,re.I)
      or re.search(r'选择|判断|拼写|词形|英译中|英译汉',kind)
-     or not re.search(r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[\s，,]*(?:给|判|计|算|得)?\s*(?:半对|半分|0\.5分)',rubric)):
+     or not any(re.search(grammar_rule,str(q.get(field) or '')) for field in ('rubric','answer'))):
   return score
  if (score.get('meaning_correct') is not True or not isinstance(error,str)
      or not re.search('[a-zA-Z]',error) or error.strip() not in (reading.get('transcription') or '')):
