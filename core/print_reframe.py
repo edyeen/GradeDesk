@@ -1,5 +1,6 @@
 """Map reviewed template marks onto a selected print run's original sheets."""
 import re
+from math import isfinite
 
 import cv2
 import numpy as np
@@ -37,6 +38,7 @@ def selected_sheets(numbers, sheets):
 def fit_print_sheet(template, sample, paper, questions):
     from core.pdf_reference import fit_reference
     from core.scan_alignment import check_coverage
+    scan_edges(sample, {}, paper)
     sample=physical_scan(sample,paper)
     basis=template.get('clean_reference') or template
     orig=decode(template)
@@ -76,7 +78,74 @@ def print_frames(project,bid,side):
     return project.get('batch_print_frames',{}).get(bid,{}).get(str(side),{})
 
 
-def student_projection(run, sheet, side, paper):
+def scan_edges(scan, reg, paper, crop_mm=None, *, require_size=False):
+    """Return signed left/top/right/bottom insets of the raw image on paper.
+
+    The feeder's pdf_mm may be the *requested* sheet size even after trimming.
+    Never infer which edge was lost from a width or height deficit.
+    """
+    def pair(value):
+        if not (isinstance(value, (list, tuple)) and len(value) == 2 and
+                all(isinstance(x, (int, float)) and isfinite(x) and x > 0 for x in value)):
+            raise ValueError('纸幅数据无效，请核对输出纸型并保留四边重扫。')
+        return value
+
+    w, h = pair(paper)
+    measured = [pair(p['scan_mm']) for p in (scan, reg) if p.get('scan_mm') is not None]
+    pixels = scan.get('scan_px')
+    target = reg.get('target_size') or reg.get('scan_size')
+    if pixels is not None:
+        pixels = pair(pixels)
+        if target and tuple(pixels) != tuple(pair(target)):
+            raise ValueError('扫描像素与配准记录不符，请重新核对原卷。')
+        dpi = scan.get('scan_dpi')
+        if dpi is not None:
+            if not isinstance(dpi, (float, int)) or not isfinite(dpi) or dpi <= 0:
+                raise ValueError('扫描分辨率无效，请保留四边重扫。')
+            measured.append([n * 25.4 / dpi for n in pixels])
+    if any(abs(a-b) > .1 for size in measured[1:] for a,b in zip(size, measured[0])):
+        raise ValueError('实扫尺寸与配准记录不符，请核对原卷并重扫。')
+    pdf = pair(scan['pdf_mm']) if scan.get('pdf_mm') is not None else None
+    # Without a measurement the feeder's requested canvas is no evidence of size.
+    feeder = bool(scan.get('scan_policy') or pixels or scan.get('scan_dpi'))
+    size = measured[0] if measured else (None if feeder else pdf)
+    if target and not measured and pdf and not scan.get('native_size'):
+        # Old scans can retain only the requested canvas. A contradictory
+        # aspect ratio invalidates that assumption even without a stored DPI.
+        sw, sh = pair(target)
+        if all(abs(x-y) <= .5 for x,y in zip(pdf, paper)) and abs(sw/sh*h-w) > 1:
+            size = None
+    guidance = '请核对输出纸型，按实测填写「裁边补偿」。不确定裁边方向或题区不全时，关闭自动裁边并保留四边重扫。'
+    if scan.get('suspect_feed') or scan.get('scan_policy') == 'rescan':
+        raise ValueError('疑似粘纸或扫描尺寸异常，请分开补扫。')
+    if crop_mm is None:
+        if size:
+            # Legacy PDFs can include feeder overrun. Keep their existing output
+            # tolerance, but do not stretch a shortened page to the full sheet.
+            if measured or scan.get('native_size'):
+                mismatch = any(abs(a-b) > .5 for a,b in zip(size, paper))
+            else:
+                mismatch = any(b-a > 1 or a-b > min(5, b*.02) for a,b in zip(size, paper))
+            if mismatch:
+                raise ValueError(f'扫描画幅 {size[0]:g} × {size[1]:g} mm，纸张 {w:g} × {h:g} mm，纸边位置未确认。' + guidance)
+        elif require_size or feeder or (target and scan):
+            raise ValueError('缺少实扫纸幅。' + guidance)
+        return (0, 0, 0, 0)
+    if not (isinstance(crop_mm, (list, tuple)) and len(crop_mm) == 4 and
+            all(isinstance(v, (float, int)) and isfinite(v) and abs(v) <= 8 for v in crop_mm)):
+        raise ValueError('请按左、上、右、下填写四边实测值，每边限 ±8 mm。')
+    l,t,r,b = crop_mm
+    image = (w-l-r, h-t-b)
+    if size and any(abs(a-b) > .5 for a,b in zip(size, image)):
+        raise ValueError(f'裁边补偿与扫描画幅 {size[0]:g} × {size[1]:g} mm 不符。' + guidance)
+    if not size:
+        sw,sh = pair(target)
+        if abs(sw/sh*image[1] - image[0]) > .5:
+            raise ValueError('裁边补偿与原图比例不符。' + guidance)
+    return tuple(crop_mm)
+
+
+def student_projection(run, sheet, side, paper, crop_mm=None):
     """Reuse this sheet's verified template-to-scan transform, including feed skew."""
     key = str(side)
     reg = run.get('registrations', {}).get(key, {})
@@ -88,14 +157,7 @@ def student_projection(run, sheet, side, paper):
         scan = sheet['pages'][sheet['mapping'].index(side)]
         sw, sh = reg.get('target_size') or reg['scan_size']
         tw, th = reg.get('source_size') or reg['template_size']
-        size = scan.get('pdf_mm')
         if min(sw, sh, tw, th) <= 0 or not np.isfinite([sw, sh, tw, th]).all():
-            raise ValueError
-        if size:
-            # 自动裁纸会带来几毫米偏差，不能把整张 A4 误当成 16K。
-            if len(size) != 2 or not all(abs(a-b) <= min(5, b*.02) for a,b in zip(size,paper)):
-                raise ValueError
-        elif abs((sw/sh)/(paper[0]/paper[1])-1) > .025:
             raise ValueError
         matrix = _matrix(reg)
         if not np.isfinite(matrix).all():
@@ -107,9 +169,13 @@ def student_projection(run, sheet, side, paper):
         pts = corners[:,:2] / corners[:,2:]
         if np.any(np.abs(pts - [[0,0],[1,0],[1,1],[0,1]]) > .12):
             raise ValueError
-        return matrix.tolist()
     except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError, OverflowError):
         raise ValueError('扫描纸面与输出尺寸不符或定位异常，请核对第 5 步的输出纸型和原卷边缘。') from None
+    l,t,r,b = scan_edges(scan, reg, paper, crop_mm, require_size=True)
+    w,h = paper
+    # Template -> raw image -> physical sheet. Printer calibration follows in the renderer.
+    to_paper = np.array([[(w-l-r)/w, 0, l/w], [0, (h-t-b)/h, t/h], [0, 0, 1]])
+    return (to_paper @ matrix).tolist()
 
 
 def sheet_projection(template, run, sheet, side, paper, card_mode, frame, template_key=None):
@@ -117,42 +183,72 @@ def sheet_projection(template, run, sheet, side, paper, card_mode, frame, templa
     from core.print_geometry import check_print_frame, needs_paper_frame
     reg = run.get('registrations',{}).get(str(side),{})
     old = reg.get('print_frame')
+    scan = sheet['pages'][sheet['mapping'].index(side)]
     if frame:
         validate_frame(frame, template_key or page_key(template), paper)
         if frame.get('student_scan'):
-            return student_projection(run,sheet,side,paper), True
+            crop = frame.get('crop_mm')
+            if crop is not None and frame.get('scan_key') != page_key(scan):
+                raise ValueError('原卷已更换，请重新确认裁边补偿。')
+            return student_projection(run,sheet,side,paper,crop), True
+        scan_edges(scan, reg, paper)
         if reg.get('mode')=='ai_local' or str(side) not in run.get('review_pages',{}):
             raise ValueError('旧批注没有可换算的模板坐标。')
         return projection_for(frame,old), False
     if card_mode and not old and needs_paper_frame(template,paper):
         return student_projection(run,sheet,side,paper), True
     check_print_frame(run,template,side,paper)
+    scan_edges(scan, reg, paper)
+    if not old and (template.get('scan_mm') or template.get('scan_policy')):
+        try:
+            scan_edges(template, {}, paper)
+        except ValueError as exc:
+            raise ValueError('模板纸边未确认，请按学生原卷重新定位。若原卷也有裁边，请先实测四边。') from exc
     return None, False
 
 
-def match_student_sheets(project, bid, side, paper):
+def match_student_sheets(project, bid, side, paper, *, crop_mm=None, numbers=''):
     """Validate all eligible sheets before changing only this face's print settings."""
     from core.batching import latest_runs
     from core.app_state import invalidate_print_jobs
     runs = latest_runs(project, bid)
     candidates = [(i,s) for i,s in enumerate(project['submissions']) if s.get('batch_id') == bid]
+    chosen = None
+    if numbers.strip():
+        from core.paper_setup import select_sheets
+        eligible = [dict(sheet_no=n) for n, sheet in batch_sheets(project,bid,side).items()
+                    if not sheet.get('teacher_scored')]
+        if not eligible:
+            raise ValueError('本批没有可定位的学生原卷。')
+        chosen = {s['sheet_no'] for s in select_sheets(eligible, numbers)}
     frames = {}
     template_key = page_key(project['blank'][side-1])
     for n,(i,sheet) in enumerate(candidates,1):
+        if chosen is not None and n not in chosen:
+            continue
         if sheet.get('excluded') or sheet.get('teacher_scored') or side not in sheet['mapping']:
             continue
         if not sheet.get('id') or sheet['id'] in frames or i not in runs:
             raise ValueError(f'原纸 {n:03d} 缺少独立编号或本轮批改结果，请先核对批改进度。')
         try:
-            matrix = student_projection(runs[i], sheet, side, paper)
+            matrix = student_projection(runs[i], sheet, side, paper, crop_mm)
+            if crop_mm is not None:
+                scan = sheet['pages'][sheet['mapping'].index(side)]
+                scan_key = page_key(scan)
         except ValueError as exc:
             raise ValueError(f'原纸 {n:03d} · {exc}') from exc
         # 实际导出时重新读取最新批改记录，避免补扫后继续使用旧位移。
         frames[sheet['id']] = dict(student_scan=True, paper_mm=list(paper), template_key=template_key,
                                    homography=matrix, source_size=[1,1], target_size=[1,1])
+        if crop_mm is not None:
+            frames[sheet['id']].update(crop_mm=list(crop_mm), scan_key=scan_key)
     if not frames:
         raise ValueError('本批没有可定位的学生原卷。')
-    project.setdefault('batch_print_frames',{}).setdefault(bid,{})[str(side)] = frames
+    data = project.setdefault('batch_print_frames',{}).setdefault(bid,{})
+    if chosen is None:
+        data[str(side)] = frames
+    else:
+        data.setdefault(str(side), {}).update(frames)
     project.get('calibrations',{}).get(bid,{}).pop(str(side),None)
     invalidate_print_jobs(project, batch_ids={bid}, faces={side}, reason='已按学生原卷重新定位')
     return len(frames)
@@ -196,7 +292,7 @@ def batch_frame(project,bid,side,paper):
     for idx,run in latest_runs(project,bid).items():
         sub=project['submissions'][idx]
         reg=run.get('registrations',{}).get(str(side),{})
-        if (sub.get('excluded') or run.get('coordinate_space')!='template'
+        if (sub.get('excluded') or sub.get('teacher_scored') or run.get('coordinate_space')!='template'
                 or not reg.get('alignment_checked') or not reg.get('accepted')
                 or reg.get('mode')=='ai_local' or reg.get('print_frame')):
             continue
@@ -204,6 +300,8 @@ def batch_frame(project,bid,side,paper):
                 (reg.get('source_size') or reg.get('template_size')) and
                 (reg.get('target_size') or reg.get('scan_size'))):
             continue
+        scan = sub['pages'][sub['mapping'].index(side)] if side in sub.get('mapping', []) else {}
+        scan_edges(scan, reg, paper, require_size=bool(scan))
         m=_matrix(reg)
         if not np.isfinite(m).all() or m[0,0]<=0 or m[1,1]<=0:
             continue

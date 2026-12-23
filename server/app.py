@@ -274,6 +274,8 @@ class PaperSetupBody(BaseModel):
     side: int = 1
     path: str | None = None
     batch_id: str = ''
+    crop_mm: list[float] | None = None
+    numbers: str = ''
 
 
 class ScorecardBody(BaseModel):
@@ -876,6 +878,10 @@ def create_app(
             annotated=body.annotated, numbers=body.numbers, open_after=body.open_after,
         ))
 
+    @app.post('/api/print/proof')
+    def first_sheet_proof(body: FacePdfBody):
+        return _run(lambda: rp.first_sheet_proof(session, body.batch_id, body.side, body.numbers, body.reverse))
+
     @app.post('/api/print/face-pdf')
     def print_face_pdf(body: FacePdfBody):
         return _run(lambda: rp.run_face_pdf(
@@ -896,7 +902,8 @@ def create_app(
 
     @app.post('/api/print/paper-setup')
     def paper_setup(body: PaperSetupBody):
-        return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id))
+        return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id,
+                                            crop_mm=body.crop_mm, numbers=body.numbers))
 
     @app.post('/api/print/calibration/probe')
     def print_calibration_probe(body: CalibrationProbeBody):

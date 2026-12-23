@@ -83,7 +83,7 @@ def offset_for(project, batch_id, page):
     return [float(global_xy[i])+float(local[i]) for i in (0,1)]
 
 def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sheet_numbers='',skip_teacher=False):
-    from core.print_reframe import print_frames,page_key,sheet_projection
+    from core.print_reframe import print_frames,page_key,sheet_projection,scan_edges
     frames=print_frames(project,batch_id,side)
     blank=project.get('blank',[])
     template_key=page_key(blank[side-1]) if frames and 1<=side<=len(blank) else None
@@ -122,6 +122,10 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
                 except ValueError as exc:
                     raise ValueError(f'原纸 {numbers[i]:03d} · {exc}') from exc
             elif frame:raise ValueError('缺少对应试题模板，无法使用套印基准。')
+            else:
+                scan = s['pages'][s['mapping'].index(side)]
+                reg = run.get('registrations', {}).get(str(side), {})
+                scan_edges(scan, reg, project.get('settings', {}).get('paper', [195,270]))
             if require_calibration and i==indices[-1] and not calibration_valid(project,batch_id,side):raise ValueError(f'第{side}面全部题通过后，还需确认首份打印位置。请在第4步选首份，再从「更多工具」确认首份此面打印位置。')
         else:
             raise ValueError('旧版结果使用扫描坐标，请重新批改此批次以使用固定模板打印')

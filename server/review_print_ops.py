@@ -670,6 +670,23 @@ def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = T
         return render(lambda *_: None, Event())
 
 
+def first_sheet_proof(session, batch_id, side, numbers, reverse):
+    import base64
+    from core.print_output import proof_png
+    from core.print_reframe import print_frames
+    with session.project_operation():
+        with session._lock:
+            item = _face_plan_for_batch(session, batch_id, side, numbers=numbers, reverse=reverse)[0]
+            paper = session.project['settings'].get('paper') or session.equipment['paper']
+            xy = offset_for(session.project, batch_id, side)
+            correction = saved_calibration(_device_settings(session), side, paper)
+            frame = print_frames(session.project, batch_id, side).get(item['paper_id'], {})
+            edges = frame.get('crop_mm') if item['student_scan'] else None
+        png = proof_png(item, side, paper, xy, correction, edges or (0, 0, 0, 0))
+        return {'sheet_no': item['sheet_no'], 'image': base64.b64encode(png).decode('ascii'),
+                'crop_mm': edges, 'calibrated': correction is not None}
+
+
 def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str | None = None,
                  mode: str = 'simplex', reverse: bool = False, numbers: str = '', compensate: bool | None = None):
     from server.session import ProjectConflictError
@@ -1100,7 +1117,7 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     return {'path': str(target)}
 
 
-def paper_setup(session,action,side,path,batch_id):
+def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers=''):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
     from core.print_reframe import batch_frame,batch_sheets,update_print_frames,match_student_sheets
@@ -1121,7 +1138,7 @@ def paper_setup(session,action,side,path,batch_id):
         elif action=='student' and batch_id:
             if not 1 <= side <= len(project['blank']):
                 raise ValueError('找不到本面模板，请核对批次和页码。')
-            count=match_student_sheets(project,batch_id,side,paper)
+            count=match_student_sheets(project,batch_id,side,paper,crop_mm=crop_mm,numbers=numbers)
             message=f'已按 {count} 张学生原卷逐张定位，批改和复核结果均保留。请先按实际大小试印首张。'
         elif action in ('match','reset') and batch_id:
             frame=batch_frame(project,batch_id,side,paper) if action=='match' else None
