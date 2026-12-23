@@ -1035,11 +1035,14 @@ def archive_batch_to_learning(session, *, batch_id: str, name: str | None = None
         assignment_day = (day or date.today().isoformat()).strip()
         assignment, rows, counts = assignment_snapshot(session.project, batch, room, assignment_name, assignment_day)
         if not rows:
+            if counts['unconfirmed']:
+                raise ValueError(f"有 {counts['unconfirmed']} 份试卷尚未确认归属，请到第 3 步核对并保存名单配对后再归档。")
             raise ValueError('没有可归档的已核对且已配对学生的批改记录。')
         saved = session.class_register.archive_batch(assignment, batch_id, rows)
         return {
             'saved_rows': saved,
             'unbound': counts.get('unbound', 0),
+            'unconfirmed': counts.get('unconfirmed', 0),
             'pending': counts.get('pending', 0),
             'assignment': assignment,
         }

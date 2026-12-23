@@ -3,27 +3,37 @@ from pathlib import Path
 import os,re
 import fitz
 from core.batching import latest_runs
-from core.marks import score,DECIDED
+from core.marks import score
 from core.classrooms import ordered_students
+from core.project_stats import check_batch_class,confirmed_student_id,score_issue
 
 def collect(project,batch,room):
+    check_batch_class(batch,room)
     bid=batch['id']
     runs=latest_runs(project,bid)
     qs=project['questions']
     roster={s['id']:s['name'] for s in ordered_students(room['students'])}
     roster.update({s['id']:s['name'] for s in room['students']})
     rows=[];used=set();anonymous=0
-    for i,s in enumerate([s for s in project['submissions'] if s.get('batch_id')==bid],1):
+    papers=((idx,s) for idx,s in enumerate(project['submissions']) if s.get('batch_id')==bid)
+    for i,(idx,s) in enumerate(papers,1):
         if s.get('excluded'):continue
-        idx=next(k for k,sub in enumerate(project['submissions']) if sub is s)
-        mapping={r['id']:r for r in runs.get(idx,{}).get('results',[])}
-        if any(mapping.get(q['id'],{}).get('verdict') not in DECIDED for q in qs):
-            raise ValueError(f'原纸 {i:03} 尚未完成判分，请先完成核对。')
-        sid=s.get('student_id')
+        run=runs.get(idx,{})
+        mapping={r['id']:r for r in run.get('results',[])}
+        pts=[]
+        for q in qs:
+            r=mapping.get(q['id'])
+            issue=score_issue(q,r,run,s)
+            if issue:
+                room_name=room.get('name') or room.get('id') or batch.get('name') or bid
+                label=q['id']
+                if q.get('label') and q['label']!=label:label=f"{q['label']}（{label}）"
+                raise ValueError(f"班级 {room_name} · 原纸 {i:03} · 题号 {label}：{issue}。")
+            pts.append(score(r))
+        sid=confirmed_student_id(s)
         if sid and sid in used:raise ValueError('同一名学生有多张卷，请先核对名单。')
         if sid in roster:used.add(sid)
         else:anonymous+=1
-        pts=[score(mapping[q['id']]) for q in qs]
         rows.append((sum(pts),i,roster.get(sid,f'卷{i:03}'),pts))
     if not rows or not qs:raise ValueError('没有可统计的作业。')
     rows.sort(key=lambda r:-r[0])
@@ -110,7 +120,7 @@ def render(project,batch,room,paper,title=None):
         for j in range(len(rates)):cell(X+(j+.5)*W,end+h/2,None)
         end+=h
     note='仅统计已交卷，半对计 0.5 分。'
-    if any(v=='待确认' for _,v in tail):note+='有未配对试卷，待确认者暂不计缺交。'
+    if any(v=='待确认' for _,v in tail):note+='未配对或未确认归属的试卷按卷号列出，待确认者暂不计缺交。'
     txt(L,end+11,note,7.4,False,0,R-L-60)
     txt(R,end+11,'纸羽 GradeDesk',7,True,1)
     writer.write_text(pg,color=(.12,)*3)
