@@ -328,9 +328,14 @@ export function Step4ReviewView({
     };
   }
 
+  function stageMarkNorm(e: MouseEvent<HTMLDivElement>) {
+    const pt = stageNorm(e);
+    return pt ? { x: pt.x - offsetShiftX / 1000, y: pt.y - offsetShiftY / 1000 } : null;
+  }
+
   function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
     if (saving || !imageReady || e.button !== 0 || !runDetail || runIndex === null) return;
-    const pt = stageNorm(e);
+    const pt = stageMarkNorm(e);
     if (!pt) return;
 
     // Click-to-place mode for selected item
@@ -397,11 +402,17 @@ export function Step4ReviewView({
         prev ? { ...prev, offsets: { ...prev.offsets, [String(side)]: res.offset } } : prev,
       );
       onStateChange(res.state);
-      onNotify(`本面套印偏移已调至 X ${res.offset[0]} mm, Y ${res.offset[1]} mm`);
+      onNotify(`本面套印偏移已调至 X ${res.offset[0]} mm, Y ${res.offset[1]} mm，画布已同步预览`);
     } catch (e) {
       setError((e as Error).message);
     }
   }
+
+  const faceOffset = runDetail?.offsets[String(side)] ?? [0, 0];
+  const hasOffset = faceOffset[0] !== 0 || faceOffset[1] !== 0;
+  const paperSize = state.project.paper?.[0] > 10 ? state.project.paper : state.equipment.paper;
+  const offsetShiftX = (faceOffset[0] / paperSize[0]) * 1000;
+  const offsetShiftY = (faceOffset[1] / paperSize[1]) * 1000;
 
   const currentRunIdxInList = runs.findIndex((r) => r.run_index === runIndex);
 
@@ -870,11 +881,13 @@ export function Step4ReviewView({
                       preserveAspectRatio="none"
                       className="pointer-events-none absolute inset-0 h-full w-full"
                     >
-                      {sideItems.map((it) => {
-                        const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
-                        if (!box) return null;
-                        return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid)}</g>;
-                      })}
+                      <g transform={`translate(${offsetShiftX} ${offsetShiftY})`}>
+                        {sideItems.map((it) => {
+                          const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
+                          if (!box) return null;
+                          return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid)}</g>;
+                        })}
+                      </g>
                     </svg>
                   </div>
                 </div>
@@ -983,9 +996,22 @@ export function Step4ReviewView({
                 {/* Batch Offset Micro-adjustment */}
                 <div className="mt-auto rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
                   <div className="flex items-center justify-between font-medium text-slate-700">
-                    <span>微调整批当前面偏移</span>
-                    <span className="font-mono text-[11px] text-slate-500">
-                      X {runDetail?.offsets[String(side)]?.[0] ?? 0} / Y {runDetail?.offsets[String(side)]?.[1] ?? 0} mm
+                    <span className="flex items-center gap-1.5">
+                      <svg width="20" height="20" viewBox="-10 -10 20 20" className="shrink-0">
+                        <line x1="-9" y1="0" x2="9" y2="0" stroke="#cbd5e1" strokeWidth="1" />
+                        <line x1="0" y1="-9" x2="0" y2="9" stroke="#cbd5e1" strokeWidth="1" />
+                        <circle cx="0" cy="0" r="1.4" fill="#fff" stroke="#94a3b8" strokeWidth="1" />
+                        <circle
+                          cx={Math.max(-8, Math.min(8, faceOffset[0] * 8))}
+                          cy={Math.max(-8, Math.min(8, faceOffset[1] * 8))}
+                          r="2.2"
+                          fill="#0D9488"
+                        />
+                      </svg>
+                      微调整批当前面偏移
+                    </span>
+                    <span className={`font-mono text-[11px] ${hasOffset ? 'font-semibold text-teal-700' : 'text-slate-500'}`}>
+                      X {faceOffset[0]} / Y {faceOffset[1]} mm
                     </span>
                   </div>
                   <div className="mt-2 grid grid-cols-4 gap-1.5">
@@ -1005,6 +1031,7 @@ export function Step4ReviewView({
                       </button>
                     ))}
                   </div>
+                  {hasOffset && <div className="mt-1.5 text-[10px] text-slate-400">画布红勾已按此偏移预览，指示放大 8×</div>}
                 </div>
               </div>
             )}
