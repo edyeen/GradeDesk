@@ -104,6 +104,49 @@ class ScanEdgeTests(unittest.TestCase):
                 box = doc[0].get_drawings()[0]['rect']
                 self.assertAlmostEqual((box.x0+box.x1)*.5*25.4/72, 3+18.9+1-2, delta=.5)
 
+    def test_corner_marked_duplex_opposite_trims_and_edge_annotations(self):
+        p = project([3,0,0,0])
+        sub, run = p['submissions'][0], p['runs'][0]
+        p['batches'][0]['duplex'] = True
+        p['blank'].append(p['blank'][0].copy())
+        sub['mapping'] = [1,2]
+        sub['pages'].append(project([0,0,2,1])['submissions'][0]['pages'][0])
+        run['results'].append(dict(run['results'][0], id='back', page=2))
+        questions = []
+        for side, left in ((1,3),(2,0)):
+            im = np.full((1485,1050,3),255,np.uint8)
+            for x in (25,970):
+                for y in (25,1435):
+                    cv2.rectangle(im,(x,y),(x+48,y+17),(0,0,0),-1)
+            for j in range(22):
+                for i in range(3):
+                    x,y = 60+320*i,75+62*j
+                    cv2.putText(im, f'{side}.{3*j+i+1} {j+11}+{i+7} =', (x,y),
+                                cv2.FONT_HERSHEY_SIMPLEX,.6,(0,0,0),2,cv2.LINE_AA)
+                    cv2.line(im,(x+170,y),(x+270,y),(0,0,0),2)
+            p['blank'][side-1].update(encode(im),pdf_mm=[210,297])
+            scan = sub['pages'][side-1]
+            k = 300/25.4
+            raw = cv2.warpAffine(im,np.array([[.18*k,0,(3-left)*k],[0,.18*k,1.35*k]]),
+                                 tuple(scan['scan_px']),borderValue=(255,255,255))
+            scan.update(encode(raw))
+            a = .05 if side == 1 else .95
+            run['results'][side-1]['mark_box'] = [a-.02,.90,a+.02,.94]
+            questions.append(dict(id=run['results'][side-1]['id'],page=side,write_box=[a-.02,.9,a+.02,.94]))
+        for side,(aligned,reg) in prepare_submission(p['blank'],sub,questions).items():
+            run['review_pages'][str(side)],run['registrations'][str(side)] = aligned,reg
+        with tempfile.TemporaryDirectory() as folder:
+            for side,crop,x in ((1,[3,0,0,0],.05),(2,[0,0,2,1],.95)):
+                match_student_sheets(p,'b',side,PAPER,crop_mm=crop)
+                plan = print_plan(p,'b',side,require_calibration=False)
+                self.check_points(plan[0]['projection'])
+                path,_,_ = write_face_pdf(plan,side,PAPER,[0,0],folder)
+                with fitz.open(path) as pdf:
+                    box = pdf[0].get_drawings()[0]['rect']
+                    self.assertTrue(pdf[0].rect.contains(box))
+                    self.assertAlmostEqual((box.x0+box.x1)*.5*25.4/72,3+189*x,delta=.5)
+                    self.assertAlmostEqual((box.y0+box.y1)*.5*25.4/72,1.35+267.3*.92,delta=.5)
+
     def test_mixed_batch_atomic_partial_and_replaced_page(self):
         p = project([3,0,0,0], [0,0,0,0])
         before = copy.deepcopy(p)
