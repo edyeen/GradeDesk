@@ -995,6 +995,7 @@ def get_batches_state(session):
                 subs.append({
                     'index': idx,
                     'sheet_no': sheet_no,
+                    'sheet_id': sub.get('id', ''),
                     'name': sub.get('name', f'原纸 {sheet_no:03d}'),
                     'page_count': len(sub.get('pages', [])),
                     'mapping': list(sub.get('mapping', [])),

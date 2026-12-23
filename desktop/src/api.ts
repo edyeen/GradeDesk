@@ -457,6 +457,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ class_id }),
     }),
+  previewRescan: (batchId: string, index: number, body: {sheet_id: string; side: number; paths: string[]; scan_mode?: ScanMode}) =>
+    request<{token: string; images: string[]}>(`/api/batches/${batchId}/submissions/${index}/rescan`,
+      {method: 'POST', body: JSON.stringify(body)}),
+  confirmRescan: (batchId: string, index: number, token: string) =>
+    request<{batches: BatchesState; state: WorkspaceState; backup: string}>(`/api/batches/${batchId}/submissions/${index}/rescan/confirm`,
+      {method: 'POST', body: JSON.stringify({token})}),
   excludeSubmission: (batchId: string, subIndex: number, excluded: boolean) =>
     request<{ batches: BatchesState; state: WorkspaceState }>(
       `/api/batches/${batchId}/submissions/${subIndex}/exclude`,
