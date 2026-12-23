@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { api, pickOpenFile } from '../api';
 import type { DeviceDetection, MarkOptions, MarkPreviewGeometry, SystemInfo } from '../types';
 import { driverReference, twainProfile, webScanProfile } from '../hanvon';
+import { windowsScannerEdit } from '../windowsEquipment';
 import { DeviceCalibration } from './DeviceCalibration';
 import { Modal } from './Modal';
 
@@ -27,18 +28,43 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
   const [detecting, setDetecting] = useState(false);
+  const [savedDevices, setSavedDevices] = useState<Record<string, string> | null>(null);
+  const printerInput = useRef<HTMLInputElement>(null);
+  const exeInput = useRef<HTMLInputElement>(null);
+  const profileInput = useRef<HTMLInputElement>(null);
+  const windows = info.platform === 'windows';
+  const scan = windowsScannerEdit(savedDevices ?? {}, scannerExe, scannerProfile, quality);
+  const needsFix = windows && scan.changed && !!(scan.exeError || scan.profileError);
 
   const [marks, setMarks] = useState<MarkOptions>({ wrong: 'circle', hide_correct: false });
   const [markPreview, setMarkPreview] = useState<MarkPreviewGeometry | null>(null);
   const [calBusy,setCalBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorBox = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (error) errorBox.current?.scrollIntoView({ block: 'nearest' });
+  }, [error]);
+
+  function restoreScanner(devices: Record<string, string>) {
+    setScannerProfile(devices.scanner_profile ?? '');
+    setScannerExe(devices.scanner_exe ?? '');
+    setQuality(devices.hanvon_quality === 'software' ? 'software' : 'driver');
+    setScanDpi(devices.scan_dpi ?? '300');
+    setError(null);
+  }
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    setSavedDevices(null);
+    setDetected(null);
+    setTab('equipment');
     setError(null);
     Promise.all([api.getEquipmentSettings(), api.getMarkSettings()])
       .then(([eqRes, markRes]) => {
+        if (cancelled) return;
         setItems(eqRes.equipment.items);
         const [w, h] = eqRes.equipment.paper;
         setCustomW(String(w));
@@ -46,13 +72,12 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
         const matched = Object.entries(info.papers).find(([, dims]) => dims[0] === w && dims[1] === h);
         setPaperPreset(matched ? matched[0] : '__custom__');
         setPrinterName(eqRes.devices.printer_name ?? '');
-        setScannerProfile(eqRes.devices.scanner_profile ?? '');
-        setQuality(eqRes.devices.hanvon_quality === 'software' ? 'software' : 'driver');
-        setScannerExe(eqRes.devices.scanner_exe ?? '');
-        setScanDpi(eqRes.devices.scan_dpi ?? '300');
+        setSavedDevices(eqRes.devices);
+        restoreScanner(eqRes.devices);
         setMarks(markRes);
       })
-      .catch((e) => setError((e as Error).message));
+      .catch((e) => { if (!cancelled) setError((e as Error).message); });
+    return () => { cancelled = true; };
   }, [open, info.papers]);
 
   useEffect(() => {
@@ -73,8 +98,8 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     try {
       const res = await api.detectDevices();
       setDetected(res);
-      if (!printerName && res.printers.length > 0) {
-        setPrinterName(res.printers[0].name);
+      if (res.printers.length > 0) {
+        setPrinterName(prev => prev || res.printers[0].name);
       }
       if (!scannerProfile && res.scanners.length > 0 && info.platform === 'macos') {
         setScannerProfile(res.scanners[0].name);
@@ -87,6 +112,12 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   }
 
   async function handleSave() {
+    if (!savedDevices) return;
+    if (needsFix) {
+      setTab('equipment');
+      requestAnimationFrame(() => (scan.exeError ? exeInput : profileInput).current?.focus());
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -99,20 +130,22 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           deviceUpdates.print_exe = '/usr/bin/lp';
         }
       }
-      if (scannerProfile.trim()) {
+      if (windows) {
+        Object.assign(deviceUpdates, scan.updates);
+      } else if (scannerProfile.trim()) {
         deviceUpdates.scanner_profile = scannerProfile.trim();
-        if (info.platform === 'windows' && scannerProfile.trim() === webScanProfile) {
-          deviceUpdates.hanvon_quality = quality;
-        }
-        deviceUpdates.scan_dpi = String(Math.max(50, Math.min(600, Number(scanDpi) || 300)));
-        if (info.platform !== 'macos' && scannerExe.trim()) {
-          deviceUpdates.scanner_exe = scannerExe.trim();
-        }
+        if (info.platform !== 'macos' && scannerExe.trim()) deviceUpdates.scanner_exe = scannerExe.trim();
       }
-      await api.saveEquipmentSettings(items, paperVal, Object.keys(deviceUpdates).length ? deviceUpdates : undefined);
+      if (deviceUpdates.scanner_profile) {
+        deviceUpdates.scan_dpi = String(Math.max(50, Math.min(600, Number(scanDpi) || 300)));
+      }
+      const saved = await api.saveEquipmentSettings(items, paperVal, Object.keys(deviceUpdates).length ? deviceUpdates : undefined);
+      setSavedDevices(saved.devices);
       await api.saveMarkSettings(marks);
       await onSaved();
-      onNotify('已保存设备、纸张与批注样式');
+      onNotify(windows && saved.devices.printer_name && !saved.devices.print_exe
+        ? '设置已保存。直接打印还需要 SumatraPDF，安装后请重新保存打印机。也可以先导出 PDF。'
+        : '已保存设备、纸张与批注样式');
       onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -125,39 +158,40 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     <Modal
       open={open}
       title="设备、纸张与批注样式"
-      subtitle={`当前系统：${info.platform === 'macos' ? 'macOS（原生 CUPS 打印支持）' : info.platform}`}
+      subtitle={`当前系统：${info.platform === 'macos' ? 'macOS（原生 CUPS 打印支持）' : windows ? 'Windows' : info.platform}`}
       widthClass="max-w-2xl"
-      onClose={()=>{if(!calBusy)onClose();}}
+      onClose={()=>{if(!calBusy && !saving)onClose();}}
       footer={
         <>
           <button
             type="button"
             onClick={() => void api.openPrintSettings().catch((e) => setError((e as Error).message))}
-            className="mr-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            aria-label="打开系统打印设置"
+            className="mr-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
           >
             <ExternalLink className="h-3.5 w-3.5" />
-            打开系统打印设置
+            <span className="hidden sm:inline">打开系统打印设置</span>
           </button>
           <button
             type="button"
-            disabled={calBusy} onClick={onClose}
-            className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            disabled={calBusy || saving} onClick={onClose}
+            className="shrink-0 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
             取消
           </button>
           <button
             type="button"
-            disabled={saving || calBusy}
+            disabled={!savedDevices || saving || calBusy}
             onClick={() => void handleSave()}
-            className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+            className="shrink-0 rounded-lg bg-[#0D9488] px-3 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
           >
-            {saving ? '保存中…' : '保存设置'}
+            {saving ? '保存中…' : needsFix ? '检查扫描设置' : '保存设置'}
           </button>
         </>
       }
     >
       {error && (
-        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+        <div ref={errorBox} role="alert" className="mb-4 break-words rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
           {error}
         </div>
       )}
@@ -183,7 +217,20 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
       </div>
 
       {tab === 'equipment' ? (
-        <div className="space-y-5"><fieldset disabled={calBusy} className="space-y-5">
+        <div className="space-y-5"><fieldset disabled={calBusy || saving || !savedDevices} className="min-w-0 space-y-5">
+          {windows && (
+            <section aria-label="Windows 首次使用" className="space-y-2 rounded-xl border border-teal-200 bg-teal-50 p-3 text-xs leading-5 text-teal-950">
+              <p className="text-sm font-semibold">导入 PDF 或照片、导出 PDF，无需额外工具，可跳过设备连接。</p>
+              <div className="flex items-start gap-3">
+                <button type="button" className="shrink-0 font-semibold underline underline-offset-2" onClick={() => exeInput.current?.focus()}>连接扫描仪</button>
+                <p className="min-w-0 break-words">WIA / TWAIN 直连需要 NAPS2.Console.exe。安装 NAPS2 后，检测并选择扫描仪。</p>
+              </div>
+              <div className="flex items-start gap-3">
+                <button type="button" className="shrink-0 font-semibold underline underline-offset-2" onClick={() => printerInput.current?.focus()}>直接打印</button>
+                <p>安装 SumatraPDF，选择 Windows 打印机后点「保存设置」。也可导出 PDF，用阅读器打印。</p>
+              </div>
+            </section>
+          )}
           <div>
             <div className="mb-2 text-sm font-medium text-slate-700">手头已有设备</div>
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
@@ -273,7 +320,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           )}
 
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium text-slate-700">本机打印机与扫描仪</span>
               <button
                 type="button"
@@ -286,8 +333,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
               </button>
             </div>
             <div className="mt-3">
-              <label className="mb-1 block text-xs text-slate-500">默认打印机队列名</label>
+              <label htmlFor="equipment-printer" className="mb-1 block text-xs text-slate-500">默认打印机队列名</label>
               <input
+                id="equipment-printer"
+                ref={printerInput}
                 type="text"
                 value={printerName}
                 onChange={(e) => setPrinterName(e.target.value)}
@@ -312,8 +361,8 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
-                      <span className="font-mono font-medium">{p.name}</span>
-                      <span className="text-slate-500">{p.note}</span>
+                      <span className="min-w-0 break-all font-mono font-medium">{p.name}</span>
+                      <span className="ml-2 max-w-[45%] shrink-0 text-right text-slate-500">{p.note}</span>
                     </button>
                   ))
                 )}
@@ -336,44 +385,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
-                      <span>{s.name}</span>
-                      <span className="text-slate-400">{s.note}</span>
+                      <span className="min-w-0 break-all">{s.name}</span>
+                      <span className="ml-2 max-w-[45%] shrink-0 text-right text-slate-500">{s.note}</span>
                     </button>
                   ))
-                )}
-                {info.platform === 'windows' && (
-                  <>
-                    <label className="mt-2 block text-xs text-slate-500">
-                      NAPS2.Console.exe（WIA/TWAIN 直连需要）
-                      <div className="mt-1 flex gap-2">
-                        <input
-                          type="text"
-                          value={scannerExe}
-                          onChange={(e) => setScannerExe(e.target.value)}
-                          placeholder="C:\\Program Files\\NAPS2\\NAPS2.Console.exe"
-                          className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void pickOpenFile('选择 NAPS2.Console.exe',['exe']).then((p: string | null) => { if (p) setScannerExe(p); }).catch((e: unknown) => setError((e as Error).message))}
-                          className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
-                        >
-                          选择
-                        </button>
-                      </div>
-                    </label>
-                    <label className="mt-2 block text-xs text-slate-500">
-                      扫描设备或已有的 NAPS2 配置名称
-                      <input
-                        type="text"
-                        value={scannerProfile}
-                        onChange={(e) => setScannerProfile(e.target.value)}
-                        placeholder="wia:扫描仪名 / twain:扫描仪名 / NAPS2 配置名 / 汉王通道"
-                        className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-teal-500"
-                      />
-                    </label>
-                    <p className="text-slate-400">汉王 WebScan 请使用输稿器，按实际设备选择单面或双面。WIA/TWAIN 直连需要 NAPS2，非默认安装位置请填写程序路径。</p>
-                  </>
                 )}
                 {scannerProfile && info.platform === 'macos' && (
                   <div className="pt-1">
@@ -390,6 +405,52 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                       />
                     </label>
                   </div>
+                )}
+              </div>
+            )}
+            {windows && (
+              <div className="mt-4 space-y-2 border-t border-slate-200 pt-3 text-xs leading-5 text-slate-600">
+                <label htmlFor="equipment-console" className="block font-medium text-slate-800">扫描程序 · NAPS2.Console.exe</label>
+                <div className="flex gap-2">
+                  <input
+                    ref={exeInput} id="equipment-console" type="text" value={scannerExe}
+                    aria-invalid={!!scan.exeError} aria-describedby="equipment-console-help"
+                    onChange={e => setScannerExe(e.target.value)}
+                    placeholder="C:\Program Files\NAPS2\NAPS2.Console.exe"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm outline-none focus:border-teal-500 aria-invalid:border-amber-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickOpenFile('选择 NAPS2.Console.exe', ['exe'])
+                      .then(path => { if (path) setScannerExe(path); })
+                      .catch((e: unknown) => setError((e as Error).message))}
+                    className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 hover:bg-slate-50"
+                  >选择程序</button>
+                </div>
+                <p id="equipment-console-help" aria-live="polite" className={scan.exeError ? 'text-amber-900' : ''}>
+                  {scan.exeError || '首次使用默认安装位置可留空。汉王 WebScan 专用通道无需填写。'}
+                </p>
+                <label htmlFor="equipment-profile" className="block pt-1 font-medium text-slate-800">扫描设备或已有的 NAPS2 配置名</label>
+                <input
+                  ref={profileInput} id="equipment-profile" type="text" value={scannerProfile}
+                  aria-invalid={!!scan.profileError} aria-describedby="equipment-profile-help"
+                  onChange={e => setScannerProfile(e.target.value)}
+                  placeholder="从检测结果中选择，或填写配置名"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm outline-none focus:border-teal-500 aria-invalid:border-amber-600"
+                />
+                <p id="equipment-profile-help" aria-live="polite" className={scan.profileError ? 'text-amber-900' : ''}>
+                  {scan.profileError || (scannerProfile === webScanProfile || scannerProfile === twainProfile
+                    ? '汉王 WebScan 请用输稿器，按实际设备选择单面或双面。'
+                    : '配置名要与 NAPS2 中保存的名称一致。检测使用已保存的程序，更换程序后请先保存设置再检测。')}
+                </p>
+                {scan.changed && savedDevices ? (
+                  <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-white p-2">
+                    <span>扫描设置尚未保存，恢复时会保留其他修改。</span>
+                    <button type="button" className="font-medium text-teal-800 underline underline-offset-2"
+                      onClick={() => restoreScanner(savedDevices)}>恢复原扫描设置</button>
+                  </div>
+                ) : (scan.exeError || scan.profileError) && (
+                  <p className="text-amber-900">原扫描设置已保留。可以先保存纸型、打印机和批注，再修正扫描设置。</p>
                 )}
               </div>
             )}
