@@ -52,12 +52,26 @@ def symbol_box(box,verdict,options):
 def display_mark_box(box,verdict,options,paper=None,*,manual_size=False):
     return symbol_box(base_mark_box(box,verdict,options,paper,manual_size=manual_size),verdict,options)
 
+def centered_symbol_box(box,verdict,options):
+    """Keep the saved mark centre when a teacher flips the verdict."""
+    opts=mark_options(options)
+    factor=opts.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
+    if factor==1:return box
+    x,y,u,v=box
+    cx,cy=(x+u)/2,(y+v)/2
+    w,h=min(.994,(u-x)*factor),min(.994,(v-y)*factor)
+    return [max(.003,min(.997-w,cx-w/2)),max(.003,min(.997-h,cy-h/2)),
+            max(.003,min(.997-w,cx-w/2))+w,max(.003,min(.997-h,cy-h/2))+h]
+
 def styled_box(row,question,options,paper):
     """Calculate the final box once, always starting from the saved original."""
     opts=mark_options(options)
     original=row.get('mark_box')
     verdict=row.get('verdict')
     if not valid_box(original) or verdict not in DECIDED:return original
+    if row.get('teacher_verdict') and not (row.get('manual_mark') or row.get('teacher_position')):
+        # A teacher verdict flip only changes the symbol, never re-anchors it to a corner.
+        return centered_symbol_box(original,verdict,opts)
     box=display_mark_box(original,verdict,opts,paper,manual_size=row.get('manual_cross_size'))
     position=opts.get('placement','') if not (row.get('manual_mark') or row.get('teacher_position')) else ''
     sizing=opts.get('sizing')

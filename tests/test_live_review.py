@@ -125,3 +125,71 @@ class LiveReviewTests(unittest.TestCase):
         self.assertTrue(row['manual_mark'])
         self.assertAlmostEqual(row['mark_box'][2], manual[2], places=4)
         self.assertAlmostEqual(row['mark_box'][3], manual[3], places=4)
+
+    def test_teacher_verdict_keeps_existing_ink_mark_position(self):
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.20, .30, .60, .34], number_bbox=[.12, .30, .17, .34])
+        row = self.runs[0]['results'][0]
+        ink_mark = [.26, .31, .30, .325]
+        for verdict, blank in (('correct', False), ('incorrect', False), ('partial', False), ('incorrect', True)):
+            with self.subTest(verdict=verdict, blank=blank):
+                row.update(verdict='correct', is_blank=False, uncertain=False,
+                           ink_state='ink', ink_bbox=[.265, .312, .295, .323],
+                           answer_bbox=[.265, .312, .295, .323],
+                           mark_box=ink_mark[:], geometry_review=True,
+                           position_pending=False, template_mark_fallback=False,
+                           reviewed=False, teacher_verdict=False)
+                update_review_item(self.s, 0, 'Q2', dict(
+                    verdict=verdict, is_blank=blank, reviewed=True, action='verdict'))
+                box = row['mark_box']
+                if verdict == 'incorrect' and not blank:
+                    # A tick/cross switch may resize around the same ink center, never jump to the corner.
+                    self.assertAlmostEqual((box[0] + box[2]) / 2, (ink_mark[0] + ink_mark[2]) / 2, places=3)
+                    self.assertAlmostEqual((box[1] + box[3]) / 2, (ink_mark[1] + ink_mark[3]) / 2, places=3)
+                    self.assertLess(box[2], .45)
+                else:
+                    self.assertEqual(box, ink_mark)
+                self.assertFalse(row.get('template_mark_fallback'))
+                self.assertFalse(row['position_pending'])
+                self.assertFalse(row['geometry_review'])
+                self.assertTrue(row['reviewed'])
+
+    def test_wrong_then_correct_keeps_ink_mark_position(self):
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.20, .30, .60, .34], number_bbox=[.12, .30, .17, .34])
+        row = self.runs[0]['results'][0]
+        ink = [.265, .312, .295, .323]
+        row.update(verdict='correct', is_blank=False, uncertain=False,
+                   ink_state='ink', ink_bbox=ink, answer_bbox=ink,
+                   mark_box=[.26, .31, .30, .325], geometry_review=False,
+                   position_pending=False, reviewed=False, teacher_verdict=False)
+        update_review_item(self.s, 0, 'Q2', dict(verdict='incorrect', is_blank=False, reviewed=True))
+        first = row['mark_box'][:]
+        update_review_item(self.s, 0, 'Q2', dict(verdict='correct', is_blank=False, reviewed=True))
+        second = row['mark_box'][:]
+        self.assertLess(second[2], .45)
+        self.assertAlmostEqual((first[0] + first[2]) / 2, (second[0] + second[2]) / 2, places=3)
+        self.assertAlmostEqual((first[1] + first[3]) / 2, (second[1] + second[3]) / 2, places=3)
+        self.assertFalse(row.get('template_mark_fallback'))
+
+    def test_teacher_flip_display_stays_centered_on_original_mark(self):
+        from core.marks import styled_box
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.20, .30, .60, .34], number_bbox=[.12, .30, .17, .34])
+        row = self.runs[0]['results'][0]
+        ink = [.265, .312, .295, .323]
+        row.update(verdict='correct', is_blank=False, uncertain=False,
+                   ink_state='ink', ink_bbox=ink, answer_bbox=ink,
+                   mark_box=[.26, .31, .30, .325], geometry_review=False,
+                   position_pending=False, reviewed=False, teacher_verdict=False)
+        paper = [195, 270]
+        opts = {'wrong': 'cross'}
+        original = styled_box(row, q, opts, paper)
+        center = ((original[0] + original[2]) / 2, (original[1] + original[3]) / 2)
+        for verdict in ('incorrect', 'correct'):
+            with self.subTest(verdict=verdict):
+                update_review_item(self.s, 0, 'Q2', dict(verdict=verdict, is_blank=False, reviewed=True))
+                shown = styled_box(row, q, opts, paper)
+                self.assertAlmostEqual((shown[0] + shown[2]) / 2, center[0], places=3)
+                self.assertAlmostEqual((shown[1] + shown[3]) / 2, center[1], places=3)
+                self.assertLess(shown[2], .45)
