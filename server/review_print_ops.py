@@ -14,7 +14,7 @@ from core.batching import latest_runs, offset_for, print_plan
 from core.devices import print_pdf
 from core.digital import export as export_digital_pdf
 from core.image_store import image_bytes
-from core.layout import output_issue, review_issue
+from core.layout import default_mark_box, output_issue, place_default_mark, review_issue
 from core.learning import assignment_snapshot, trends, write_learning_csv
 from core.marks import DECIDED, init_mark, mark_options, score, valid_box
 from core.platform_utils import open_path
@@ -339,14 +339,22 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row['teacher_position'] = True
             position_confirmed = True
 
-        # Blank items can anchor to the printed question number or write box when missing mark_box.
+        # Blank items default to the answer box bottom-right, never the question number.
         if row.get('is_blank') and not valid_box(row.get('mark_box')):
-            anchor = next((b for b in (row.get('print_number_bbox'), q.get('number_bbox'), q.get('write_box')) if valid_box(b)), None)
-            if anchor is not None:
-                cx, cy = (anchor[0] + anchor[2]) / 2, (anchor[1] + anchor[3]) / 2
-                dx = min(0.015, (anchor[2] - anchor[0]) * 0.52)
-                dy = min(0.008, (anchor[3] - anchor[1]) * 0.52)
-                row['mark_box'] = [max(0.003, cx - dx), max(0.003, cy - dy), min(0.997, cx + dx), min(0.997, cy + dy)]
+            anchor = default_mark_box(q, row.get('verdict'), paper, session.mark_options, row)
+            if anchor is None:
+                fallback = next((b for b in (row.get('print_number_bbox'), q.get('number_bbox'), q.get('write_box')) if valid_box(b)), None)
+                if fallback is not None:
+                    cx, cy = (fallback[0] + fallback[2]) / 2, (fallback[1] + fallback[3]) / 2
+                    dx = min(0.015, (fallback[2] - fallback[0]) * 0.52)
+                    dy = min(0.008, (fallback[3] - fallback[1]) * 0.52)
+                    row['mark_box'] = [max(0.003, cx - dx), max(0.003, cy - dy), min(0.997, cx + dx), min(0.997, cy + dy)]
+                    row['position_pending'] = False
+                    row['geometry_review'] = False
+                    init_mark(row)
+                    position_confirmed = True
+            else:
+                row['mark_box'] = anchor
                 row['position_pending'] = False
                 row['geometry_review'] = False
                 init_mark(row)
@@ -354,6 +362,12 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
 
         if teacher_decided and 'mark_box' not in payload:
             reshape_mark_for_verdict(row, old_verdict, q, paper)
+
+        if (teacher_decided and 'mark_box' not in payload
+                and not row.get('manual_mark') and not row.get('teacher_position')
+                and (row.get('position_pending') or row.get('geometry_review')
+                     or not valid_box(row.get('mark_box')))):
+            place_default_mark(row, q, paper, session.mark_options)
 
         if transcription_only_edit:
             reconcile_teacher_transcription(row, q, paper)

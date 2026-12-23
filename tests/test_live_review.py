@@ -97,3 +97,31 @@ class LiveReviewTests(unittest.TestCase):
             update_review_item(self.s, 0, 'Q2', dict(verdict='incorrect',
                                review_token=edit['run']['items'][0]['review_token']))
         self.assertEqual(self.runs[0]['results'][0]['verdict'], 'correct')
+
+    def test_teacher_verdict_auto_places_corner_mark_without_manual_click(self):
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.20, .30, .60, .34], number_bbox=[.12, .30, .17, .34])
+        row = self.runs[0]['results'][0]
+        row.pop('mark_box', None)
+        row.update(verdict='needs_review', position_pending=True, geometry_review=True,
+                   ink_state='no_ink', ink_bbox=None, is_blank=False)
+        self.s.mark_options = {'wrong': 'cross'}
+        entry = get_review_state(self.s)['issues'][0]
+        update_review_item(self.s, 0, 'Q2', dict(verdict='incorrect', reviewed=True,
+                                                 is_blank=False, review_token=entry['review_token']))
+        self.assertFalse(row['position_pending'])
+        self.assertFalse(row['geometry_review'])
+        self.assertTrue(row['reviewed'])
+        box = row['mark_box']
+        self.assertGreaterEqual(box[0], .20)
+        self.assertLessEqual(box[2], .60)
+        self.assertAlmostEqual(box[2], .60, places=4)
+        self.assertAlmostEqual(box[3], .34, places=4)
+        self.assertGreater(box[0], .60 - 5.2 / 195 - .002)
+        # Teacher's manual position is never overwritten.
+        manual = [.22, .31, .24, .33]
+        update_review_item(self.s, 0, 'Q2', dict(mark_box=manual, confirm_position=True))
+        update_review_item(self.s, 0, 'Q2', dict(verdict='correct', reviewed=True))
+        self.assertTrue(row['manual_mark'])
+        self.assertAlmostEqual(row['mark_box'][2], manual[2], places=4)
+        self.assertAlmostEqual(row['mark_box'][3], manual[3], places=4)
