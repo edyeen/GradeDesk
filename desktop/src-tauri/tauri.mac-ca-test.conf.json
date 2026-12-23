@@ -1,0 +1,17 @@
+{
+  "productName": "GradeDesk-CA-Test",
+  "identifier": "com.gradedesk.desktop.catest",
+  "app": {
+    "windows": [
+      {
+        "title": "纸羽 · Alpha.8 证书测试版",
+        "width": 1340,
+        "height": 860,
+        "minWidth": 800,
+        "minHeight": 520,
+        "resizable": true,
+        "center": true
+      }
+    ]
+  }
+}

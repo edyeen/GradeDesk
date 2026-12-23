@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 import uuid
+from core.model_tls import model_ca_status
 
 from core.app_state import (
     STEPS,
@@ -304,6 +305,7 @@ class WorkspaceSession:
         return {
             'platform': 'macos' if is_macos() else 'windows' if is_windows() else 'linux',
             'app_name': APP_DISPLAY_NAME,
+            'model_ca_status': model_ca_status(),
             'version': APP_VERSION,
             'steps': list(STEPS),
             'papers': PAPERS,

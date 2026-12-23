@@ -3,6 +3,7 @@ Pillow==12.3.0
 openpyxl==3.1.5
 numpy==2.2.6
 opencv-python-headless==4.11.0.86
+certifi==2026.11.20
 
 rapidocr==3.10.0
 onnxruntime==1.31.1

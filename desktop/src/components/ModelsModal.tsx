@@ -370,7 +370,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
     <Modal
       open={open}
       title="AI 模型中心与工序路由"
-      subtitle={securityNote}
+      subtitle={info.model_ca_status ? `${securityNote} ${info.model_ca_status}。` : securityNote}
       widthClass="max-w-4xl"
       onClose={onClose}
       footer={

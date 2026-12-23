@@ -7,6 +7,20 @@ DESKTOP_DIR="$PROJECT_DIR/desktop"
 RES_BACKEND_DIR="$DESKTOP_DIR/src-tauri/resources/backend"
 PYI_WORK="$PROJECT_DIR/build/pyi-backend"
 PYI_DIST="$PROJECT_DIR/build/pyi-dist"
+cd "$PROJECT_DIR"
+APP_NAME=GradeDesk
+ENTRY=server/main.py
+BUILD_ARGS=(--bundles app)
+if [ "${1:-}" = "--ca-test" ]; then
+  if [ "$(uname -sm)" != "Darwin arm64" ]; then
+    echo '证书测试包需要在 Apple 芯片 Mac 上原生构建。' >&2
+    exit 1
+  fi
+  APP_NAME=GradeDesk-CA-Test
+  ENTRY=scripts/mac_ca_test_backend.py
+  BUILD_ARGS+=(--config src-tauri/tauri.mac-ca-test.conf.json)
+  GRADEDESK_MAC_BUNDLES=app,dmg
+fi
 
 if [ "${1:-}" = "--fast" ]; then
   echo ">>> 快速模式：构建轻量本地 Tauri .app（复用本机 .venv）..."
@@ -29,6 +43,8 @@ if ! "$VENV_PY" -c "import PyInstaller" >/dev/null 2>&1; then
   fi
 fi
 "$VENV_PY" -m core.ocr_setup
+CA_PEM="$("$VENV_PY" -m certifi)"
+test -s "$CA_PEM"
 
 echo ">>> [2/4] 打包精简 Python 后端 sidecar (gradedesk-backend)..."
 rm -rf "$PYI_WORK" "$PYI_DIST" "$RES_BACKEND_DIR"
@@ -61,55 +77,19 @@ mkdir -p "$DESKTOP_DIR/src-tauri/resources"
     --add-data "$PROJECT_DIR/LICENSE:." \
     --add-data "$PROJECT_DIR/subjects:subjects" \
     --add-data "$PROJECT_DIR/assets:assets" \
+    --add-data "$CA_PEM:certifi" \
     --collect-submodules core \
     --collect-all rapidocr \
     --collect-all onnxruntime \
     --collect-all pypinyin \
     --collect-all websockets \
-    server/main.py
+    "$ENTRY"
 )
 
 mv "$PYI_DIST/gradedesk-backend" "$RES_BACKEND_DIR"
 
 echo ">>> [3/4] 验证独立后端 sidecar 握手与 /api/health..."
-"$VENV_PY" - "$RES_BACKEND_DIR/gradedesk-backend" <<'PY'
-import json, subprocess, sys, time
-from urllib import request
-
-exe = sys.argv[1]
-proc = subprocess.Popen(
-    [exe, "--host", "127.0.0.1", "--port", "0", "--token", "build-smoke-token"],
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-)
-try:
-    line = proc.stdout.readline().strip()
-    if not line:
-        raise RuntimeError("sidecar exited early: " + proc.stderr.read())
-    info = json.loads(line)
-    assert info.get("ready") and info.get("port", 0) > 0, f"bad handshake: {info}"
-    base = f"http://{info['host']}:{info['port']}"
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        try:
-            with request.urlopen(base + "/api/health", timeout=2) as r:
-                if r.status == 200:
-                    break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        raise RuntimeError("sidecar /api/health timeout")
-    req = request.Request(base + "/api/system/info", headers={"Authorization": "Bearer build-smoke-token"})
-    with request.urlopen(req, timeout=3) as r:
-        data = json.loads(r.read().decode("utf-8"))
-        assert len(data.get("steps", [])) == 5, "unexpected system info"
-    print(f"Sidecar 自检通过：{base} (platform={data.get('platform')})")
-finally:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-PY
+"$VENV_PY" scripts/check_mac_ca.py "$RES_BACKEND_DIR" "$APP_NAME"
 
 echo ">>> [4/4] 构建独立版 macOS Tauri .app 与 .dmg..."
 BUNDLES="${GRADEDESK_MAC_BUNDLES:-app,dmg}"
@@ -120,23 +100,37 @@ rm -f "$MACOS_BUNDLE_DIR"/rw.*.GradeDesk_*.dmg 2>/dev/null || true
 if [[ "$BUNDLES" == *"dmg"* ]]; then
   (
     cd "$DESKTOP_DIR"
-    pnpm tauri build --bundles app
+    pnpm tauri build "${BUILD_ARGS[@]}"
   )
   # Preserve PyInstaller framework symlinks and executable bits.
-  ditto "$RES_BACKEND_DIR" "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend"
-  codesign --force --deep --sign - "$MACOS_BUNDLE_DIR/GradeDesk.app"
-  codesign --verify --deep --strict "$MACOS_BUNDLE_DIR/GradeDesk.app"
+  APP="$MACOS_BUNDLE_DIR/$APP_NAME.app"
+  test -d "$APP"
+  ditto "$RES_BACKEND_DIR" "$APP/Contents/Resources/backend"
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
+  "$VENV_PY" scripts/check_mac_ca.py "$APP/Contents/Resources/backend" "$APP_NAME"
   ARCH_TAG="$(uname -m)"
   [ "$ARCH_TAG" = "arm64" ] && ARCH_TAG="aarch64"
   APP_VERSION="$("$VENV_PY" -c "from core.version import APP_VERSION; print(APP_VERSION)")"
-  DMG_OUT="$DMG_BUNDLE_DIR/GradeDesk_${APP_VERSION}_${ARCH_TAG}.dmg"
+  DMG_OUT="$DMG_BUNDLE_DIR/${APP_NAME}_${APP_VERSION}_${ARCH_TAG}.dmg"
   mkdir -p "$DMG_BUNDLE_DIR"
   STAGE_DMG="$(mktemp -d "${TMPDIR:-/tmp}/gradedesk_dmg.XXXXXX")"
   trap 'rm -rf "$STAGE_DMG"' EXIT
-  cp -R "$MACOS_BUNDLE_DIR/GradeDesk.app" "$STAGE_DMG/GradeDesk.app"
-  ln -s /Applications "$STAGE_DMG/Applications"
+  ditto "$APP" "$STAGE_DMG/$APP_NAME.app"
+  if [ "$APP_NAME" = "GradeDesk-CA-Test" ]; then
+    test "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" = com.gradedesk.desktop.catest
+    EXECUTABLE="$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")"
+    lipo "$APP/Contents/MacOS/$EXECUTABLE" -verify_arch arm64
+    lipo "$APP/Contents/Resources/backend/gradedesk-backend" -verify_arch arm64
+    cp "$PROJECT_DIR/desktop/MAC_CA_TEST.md" "$STAGE_DMG/测试说明.md"
+    "$VENV_PY" scripts/mac_ca_samples.py "$STAGE_DMG/匿名样题"
+  else
+    ln -s /Applications "$STAGE_DMG/Applications"
+  fi
   rm -f "$DMG_OUT"
-  hdiutil create -volname "GradeDesk" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_OUT"
+  hdiutil verify "$DMG_OUT"
+  shasum -a 256 "$DMG_OUT"
   rm -rf "$STAGE_DMG"
   trap - EXIT
 else

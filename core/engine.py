@@ -1,6 +1,7 @@
 """GradeDesk v0.1.0. No API credentials are persisted."""
-import base64, copy, io, json, math, time, urllib.request, urllib.error
+import base64, copy, io, json, math, ssl, time, urllib.request, urllib.error
 from core.image_store import image_base64, image_mime, pdf_image_bytes
+from core.model_tls import model_opener, tls_hint
 import fitz
 from PIL import Image
 from core.marks import CHECK_VERDICTS, DECIDED, init_mark,check_points,partial_slash_points,valid_box
@@ -172,6 +173,7 @@ def probe_key(config):
   raw,rec=call_model(config,prompt,[page])
   status=rec.get('http_status')
   if status is not None and not 200<=status<300:return rec.get('error') or f'HTTP {status}'
+  if rec.get('transport_failure')=='证书/TLS连接失败':return rec.get('error') or '证书/TLS连接失败'
   if rec.get('transport_failure'):return '连接超时或中断'
   got=raw.strip() if config.get('_plain_ocr') else str(parse_json(raw,rec).get('digits',''))
   return '连接和读图正常' if got==digits else '已连接，读图失败'
@@ -262,11 +264,9 @@ def _call_model_network(config,prompt,pages):
  emit_progress=config.get('_progress',lambda text:None)
  def progress(message):
   with config.get('_request_lock') or nullcontext():emit_progress(message)
- class NoRedirect(urllib.request.HTTPRedirectHandler):
-  def redirect_request(self,*args,**kwargs): return None
  try:
   progress('请求已发出，等待模型返回首段内容')
-  with urllib.request.build_opener(NoRedirect()).open(req,timeout=float(config.get('timeout_seconds',600))) as response:
+  with model_opener(req).open(req,timeout=float(config.get('timeout_seconds',600))) as response:
    record['http_status']=response.status
    record['content_type']=response.headers.get('Content-Type','').split(';',1)[0]
    record['request_id']=response.headers.get('x-request-id') or response.headers.get('x-dashscope-request-id')
@@ -286,15 +286,18 @@ def _call_model_network(config,prompt,pages):
   record['error']=model_http_error(e.code,err_text)
   if e.code in (400,404):
    record['error']+=f" · {record['model']} · {len(pages)} 张图 · {record['request_mb']} MB。"+('请核对接口地址和模型 ID' if e.code==404 else '请核对图片大小、视觉能力及请求参数')
+ except ssl.SSLError as e:
+  record.update(transport_failure='证书/TLS连接失败',error=tls_hint(e))
  except (ValueError,UnicodeDecodeError) as e:
   detail='响应不是有效JSON' if isinstance(e,(json.JSONDecodeError,UnicodeDecodeError)) else str(e)
   record['error']='服务已响应，但'+detail+'。这不是网络超时。已保留收到的内容，未自动重试。'
  except Exception as e:
-  import socket,ssl
+  import socket
   reason=getattr(e,'reason',e)
-  kind='等待超时' if isinstance(reason,(TimeoutError,socket.timeout)) else ('证书/TLS连接失败' if isinstance(reason,ssl.SSLError) else ('域名解析失败' if isinstance(reason,socket.gaierror) else '连接中断或接收失败'))
+  hint=tls_hint(e)
+  kind='等待超时' if isinstance(reason,(TimeoutError,socket.timeout)) else ('证书/TLS连接失败' if hint else ('域名解析失败' if isinstance(reason,socket.gaierror) else '连接中断或接收失败'))
   record['transport_failure']=kind
-  record['error']=f"{kind}；服务：{record['host']}；已等待{time.monotonic()-start:.0f}秒；收到{len(record['output'])}字。单次网络等待上限{config.get('timeout_seconds',600)}秒。服务商可能已完成生成或计费，不等于密钥无效。未自动重试，请保存项目查看调用记录。"
+  record['error']=hint or f"{kind}；服务：{record['host']}；已等待{time.monotonic()-start:.0f}秒；收到{len(record['output'])}字。单次网络等待上限{config.get('timeout_seconds',600)}秒。服务商可能已完成生成或计费，不等于密钥无效。未自动重试，请保存项目查看调用记录。"
  record['seconds']=round(time.monotonic()-start,2)
  record['usage_known']=bool(record['usage'])
  return record['output'],record

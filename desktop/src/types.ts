@@ -120,6 +120,7 @@ export interface ModelDiscoverResult {
 export interface SystemInfo {
   platform: 'macos' | 'windows' | 'linux';
   app_name: string;
+  model_ca_status?: string;
   version: string;
   steps: string[];
   papers: Record<string, [number, number]>;

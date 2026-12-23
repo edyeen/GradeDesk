@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 from core.api_pool import concurrency, parse_keys, parse_parallel_limit
 from core.image_store import image_base64, image_mime
+from core.model_tls import model_opener, tls_hint
 from core.version import APP_VERSION
 
 
@@ -1194,11 +1196,6 @@ def summarize_hub_routes(hub: dict, base: dict | None = None) -> dict:
 # ───────────────────────── Native Gemini & Anthropic Transports ─────────────────────────
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def model_api_base(url: str, protocol: str) -> str:
     """Default bare origins to the protocol API, preserving explicit paths and tenant prefixes."""
     base = url.strip().rstrip('/')
@@ -1446,7 +1443,6 @@ def _parse_anthropic_payload(payload: dict, record: dict):
 
 def _execute_json_request(req: urllib.request.Request, config: dict, raw: bytes, *, parser):
     import socket
-    import ssl
 
     start = time.monotonic()
     parts = safe_urlsplit(req.full_url)
@@ -1463,7 +1459,7 @@ def _execute_json_request(req: urllib.request.Request, config: dict, raw: bytes,
         'host': parts.hostname if parts else None,
     }
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=float(config.get('timeout_seconds', 600))) as response:
+        with model_opener(req).open(req, timeout=float(config.get('timeout_seconds', 600))) as response:
             record['http_status'] = response.status
             record['content_type'] = response.headers.get('Content-Type', '').split(';', 1)[0]
             record['request_id'] = (
@@ -1487,18 +1483,21 @@ def _execute_json_request(req: urllib.request.Request, config: dict, raw: bytes,
         except Exception:
             pass
         record['error'] = model_http_error(e.code, err_text)
+    except ssl.SSLError as e:
+        record.update(transport_failure='证书/TLS连接失败', error=tls_hint(e))
     except (ValueError, UnicodeDecodeError) as e:
         detail = '响应不是有效JSON' if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)) else str(e)
         record['error'] = '服务已响应，但' + detail + '。这不是网络超时。已保留收到的内容，未自动重试。'
     except Exception as e:
         reason = getattr(e, 'reason', e)
+        hint = tls_hint(e)
         kind = (
             '等待超时' if isinstance(reason, (TimeoutError, socket.timeout))
-            else ('证书/TLS连接失败' if isinstance(reason, ssl.SSLError)
+            else ('证书/TLS连接失败' if hint
                   else ('域名解析失败' if isinstance(reason, socket.gaierror) else '连接中断或接收失败'))
         )
         record['transport_failure'] = kind
-        record['error'] = f'{kind}；服务：{record["host"]}；已等待{time.monotonic() - start:.0f}秒。'
+        record['error'] = hint or f'{kind}；服务：{record["host"]}；已等待{time.monotonic() - start:.0f}秒。'
     record['seconds'] = round(time.monotonic() - start, 2)
     record['usage_known'] = bool(record['usage'])
     return record['output'], record
@@ -1537,7 +1536,7 @@ def discover_vendor_models(
 
     req = model_api_request(endpoint, headers)
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=12.0) as resp:
+        with model_opener(req).open(req, timeout=12.0) as resp:
             payload = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         error_text = ''
@@ -1551,6 +1550,8 @@ def discover_vendor_models(
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise ValueError('模型列表接口未返回 JSON，请核对中转站的 API 地址和协议。') from None
     except Exception as exc:
+        if hint := tls_hint(exc):
+            raise ValueError(hint) from None
         raise ValueError(f'无法连接模型列表接口（{type(exc).__name__}），请检查服务是否已启动或手动输入模型 ID。') from None
 
     ids: list[str] = []
@@ -1650,7 +1651,8 @@ def probe_vendor_connection(
         if status is not None and not 200 <= status < 300:
             return {'ok': False, 'vision_tested': False, 'latency_ms': elapsed_ms, 'message': rec.get('error') or model_http_error(status)}
         if rec.get('transport_failure'):
-            return {'ok': False, 'vision_tested': False, 'latency_ms': elapsed_ms, 'message': f"连接失败：{rec['transport_failure']}"}
+            message = rec.get('error') if rec['transport_failure'] == '证书/TLS连接失败' else None
+            return {'ok': False, 'vision_tested': False, 'latency_ms': elapsed_ms, 'message': message or f"连接失败：{rec['transport_failure']}"}
         parsed = parse_json(raw, rec)
         ok = int(parsed.get('sum', 0)) == 42
         return {
