@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -49,13 +49,12 @@ function issueKey(issue: ReviewIssueItem) {
   return `${issue.run_index}:${issue.id}`;
 }
 
-function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
+function renderMarkPaths(item: ReviewItem, box: NormBox) {
   const symbol = item.symbol;
   if (!symbol || !item.mark_box) return null;
   const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
   return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
     <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`} stroke="red" fill="none">
-      {selected && <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6"/>}
       {symbol.circle && <ellipse cx={(x+u)*w/2} cy={(y+v)*h/2} rx={(u-x)*w/2} ry={(v-y)*h/2} strokeWidth={.4}/>}
       {symbol.paths.map((path,k)=>path.slice(1).map(([a,b],i)=>
         <line key={k+'-'+i} x1={path[i][0]} y1={path[i][1]} x2={a} y2={b}
@@ -63,6 +62,31 @@ function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
     </g>
   </svg>;
 }
+
+function renderSelectedOutline(item: ReviewItem, box: NormBox) {
+  const symbol = item.symbol;
+  if (!symbol || !item.mark_box) return null;
+  const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
+  return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+    <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`}>
+      <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6" fill="none"/>
+    </g>
+  </svg>;
+}
+
+const MarkPathsLayer = memo(function MarkPathsLayer({
+  items,
+  dragState,
+}: {
+  items: ReviewItem[];
+  dragState: { qid: string; liveBox: NormBox } | null;
+}) {
+  return <>{items.map((it) => {
+    const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
+    if (!box) return null;
+    return <g key={it.id}>{renderMarkPaths(it, box)}</g>;
+  })}</>;
+});
 
 export function Step4ReviewView({
   activeBatchId, setActiveBatchId,
@@ -81,7 +105,6 @@ export function Step4ReviewView({
   const [selectedQid, setSelectedQid] = useState('');
   const [batch, setBatch] = useState<string | null>(null);
   const [fastFocus, setFastFocus] = useState('');
-  const [imageReady, setImageReady] = useState(false);
   const editing = useRef(false);
   const requestId = useRef(0);
   const [refresh, setRefresh] = useState(0);
@@ -178,8 +201,10 @@ export function Step4ReviewView({
   }, [runIndex, runVersion, selectedItem?.id, selectedItem?.transcription]);
 
   useLayoutEffect(() => {
-    if (selectedItem && runDetail?.sides.includes(selectedItem.page)) setSide(selectedItem.page);
-  }, [selectedItem, runDetail]);
+    if (selectedItem && side !== selectedItem.page && runDetail?.sides.includes(selectedItem.page)) {
+      setSide(selectedItem.page);
+    }
+  }, [selectedItem, runDetail, side]);
 
   const runs = review?.runs ?? [];
   const byRun = new Map(runs.map(r => [r.run_index, r]));
@@ -194,8 +219,6 @@ export function Step4ReviewView({
   const shownFastKey = currentFastIssue ? issueKey(currentFastIssue) : '';
   useEffect(() => { setFastFocus(shownFastKey); }, [shownFastKey]);
   const imageKey = mode === 'fast' ? `${currentFastIssue?.review_token}:${refresh}` : `${runIndex}:${side}:${runVersion}:${refresh}`;
-  useLayoutEffect(() => { setImageReady(false); }, [imageKey, mode]);
-  const imageLoaded = useCallback(() => setImageReady(true), []);
 
   const applyEdit = useCallback(
     async (
@@ -204,7 +227,7 @@ export function Step4ReviewView({
       patch: Parameters<typeof api.updateReviewItem>[2],
       advanceAfter = false,
     ) => {
-      if (editing.current || !imageReady) return;
+      if (editing.current) return;
       const item = mode === 'fast' ? currentFastIssue : selectedItem;
       if (!item || item.id !== qid || (mode === 'whole' && item.page !== side)) return;
       if (mode === 'whole' && patch.verdict && !patch.is_blank && transDraft !== item.transcription) {
@@ -238,7 +261,7 @@ export function Step4ReviewView({
         setSaving(false);
       }
     },
-    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastKey],
+    [mode, onStateChange, runIndex, currentFastIssue, selectedItem, side, transDraft, nextFastKey],
   );
 
   const handleUndo = useCallback(async () => {
@@ -334,7 +357,7 @@ export function Step4ReviewView({
   }
 
   function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
-    if (saving || !imageReady || e.button !== 0 || !runDetail || runIndex === null) return;
+    if (saving || e.button !== 0 || !runDetail || runIndex === null) return;
     const pt = stageMarkNorm(e);
     if (!pt) return;
 
@@ -600,7 +623,6 @@ export function Step4ReviewView({
                 <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#DCE3E8]/60 p-4">
                   <FastCropPreview
                     key={imageKey}
-                    onReady={imageLoaded}
                     src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer + ':' + byRun.get(currentFastIssue.run_index)?.run_version)}
                     crop={currentFastIssue.crop_rect}
                     symbol={currentFastIssue.symbol}
@@ -651,7 +673,7 @@ export function Step4ReviewView({
                   )}
                 </div>
 
-                <fieldset disabled={saving || !imageReady} className="mt-3 grid shrink-0 grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 disabled:opacity-50">
+                <fieldset disabled={saving} className="mt-3 grid shrink-0 grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 disabled:opacity-50">
                   <button
                     type="button"
                     disabled={saving}
@@ -870,8 +892,7 @@ export function Step4ReviewView({
                     <img
                       key={imageKey}
                       src={reviewMediaUrl(backend, runIndex, side, mediaVer + ':' + runVersion)}
-                      onLoad={imageLoaded}
-                      onError={() => { setImageReady(false); setError('原卷加载失败，请重新选择这份试卷。'); }}
+                      onError={() => setError('原卷加载失败，请重新选择这份试卷。')}
                       alt={`第 ${side} 面`}
                       draggable={false}
                       className="block h-auto w-full"
@@ -882,11 +903,11 @@ export function Step4ReviewView({
                       className="pointer-events-none absolute inset-0 h-full w-full"
                     >
                       <g transform={`translate(${offsetShiftX} ${offsetShiftY})`}>
-                        {sideItems.map((it) => {
-                          const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
-                          if (!box) return null;
-                          return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid)}</g>;
-                        })}
+                        <MarkPathsLayer items={sideItems} dragState={dragState} />
+                        {selectedItem && selectedItem.page === side && (() => {
+                          const box = dragState?.qid === selectedItem.id ? dragState.liveBox : selectedItem.mark_box;
+                          return box ? <g key={selectedItem.id}>{renderSelectedOutline(selectedItem, box)}</g> : null;
+                        })()}
                       </g>
                     </svg>
                   </div>
@@ -897,9 +918,9 @@ export function Step4ReviewView({
 
           {/* Right: Selected Item Inspector & Quick Verdict */}
           <div className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white p-4">
-            {!selectedItem || selectedItem.page !== side || runIndex === null || !imageReady ? (
+            {!selectedItem || selectedItem.page !== side || runIndex === null ? (
               <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
-                {imageReady ? '点击左侧或画布中的题目查看详情与判分' : '等待原卷加载'}
+                点击左侧或画布中的题目查看详情与判分
               </div>
             ) : (
               <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto">
@@ -1081,13 +1102,11 @@ export function Step4ReviewView({
 }
 
 function FastCropPreview({
-  onReady,
   src,
   crop,
   symbol, onPlace,
   targetBox,
 }: {
-  onReady: () => void;
   src: string;
   crop: NormBox | null;
   symbol: ReviewItem['symbol'];
@@ -1144,11 +1163,10 @@ function FastCropPreview({
         ctx.restore();
       }
       setStatus('ready');
-      onReady();
     };
     img.src = src;
     return () => { img.onload = null; img.onerror = null; };
-  }, [src, crop, symbol, targetBox, onReady]);
+  }, [src, crop, symbol, targetBox]);
 
   return (
     <>
