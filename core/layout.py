@@ -258,19 +258,26 @@ def row_incomplete_review_reason(run, r):
     qid = r.get('id')
     if not qid:
         return None
-    d_item = (((run.get('dual_review') or {}).get('items')) or {}).get(qid) or {}
+    dual_items = (run.get('dual_review') or {}).get('items') or {}
+    d_item = dual_items.get(qid) or {}
     p_item = (((run.get('precision_review') or {}).get('items')) or {}).get(qid) or {}
     d_state = d_item.get('state')
     p_state = p_item.get('state')
     is_precise = run.get('grading_mode') == 'precise'
 
-    if is_precise and d_state == 'missing':
+    if is_precise and qid in dual_items and (
+            d_state not in ('agreed','resolved','conflict','uncertain') or
+            not d_item.get('first') or not d_item.get('second')
+            or d_item['second'].get('model_request_failed')
+            or (d_item['first'].get('model_request_failed') and (
+                not d_item.get('recovery') or d_item['recovery'].get('model_request_failed')))):
         return '精确批改独立复判未完成，请继续批改或由教师人工核对'
-    if p_state == 'missing':
+    if p_state == 'missing' or (p_state == 'resolved' and (
+            not p_item.get('third') or p_item['third'].get('model_request_failed'))):
         return '精确批改三审仲裁未完成，请继续批改或由教师人工核对'
     if p_state in ('conflict', 'uncertain'):
         return '三审仲裁仍存分歧或疑点，请教师人工核对'
-    if d_state == 'conflict' and p_state != 'resolved':
+    if (d_state == 'conflict' or (is_precise and d_state == 'uncertain')) and p_state != 'resolved':
         return '双模型判分存在分歧且未完成独立仲裁，请教师人工核对'
     if p_state == 'resolved' or (d_state in ('conflict', 'uncertain') and p_item.get('third')):
         # Even if marked resolved (in live or historical runs for conflict/uncertain),
@@ -297,6 +304,8 @@ def row_incomplete_review_reason(run, r):
             or (((run.get('precision_review') or {}).get('model') or {}).get('model'))
             or ''
         )
+        if is_precise and d_state in ('conflict','uncertain') and not all((first_m,second_m,third_m)):
+            return '缺少独立仲裁的模型记录，请教师人工终审'
         if third_m and third_m in {m for m in (first_m, second_m) if m}:
             return '仲裁模型与初读或复核属于同一底层模型，分歧或疑点题需教师人工终审'
     return None

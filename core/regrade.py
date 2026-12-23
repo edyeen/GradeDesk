@@ -2,7 +2,7 @@
 from copy import deepcopy
 import unicodedata
 
-from core.layout import place_mark, review_issue
+from core.layout import place_mark, review_issue, row_incomplete_review_reason
 from core.marks import DECIDED
 
 
@@ -416,12 +416,14 @@ def replay_spelling(run,questions,targets,paper):
             return read
 
         item=items.get(key,{})
-        first=with_partial(saved)
         second=item.get('second')
+        precise=run.get('grading_mode')=='precise'
+        if precise and (not second or row_incomplete_review_reason(run,row)):continue
+        first=with_partial(saved)
         if second is None and first.get('verdict')=='partial':
             result,state=first,'resolved'
         else:
-            result,state=_merge(first,with_partial(second) if second else None,q,
+            result,state=_merge(first,with_partial(second) if second else None,q,precise=precise,
                                 recovery=item.get('recovery'),review_model=review_model,initial_model=run.get('model'))
         if review_issue(result) and (third:=ties.get(key,{}).get('third')):
             from core.model_registry import canonical_model_key
@@ -455,7 +457,9 @@ def replay_scores(run,questions,targets,paper):
             or any(row.get(k) for k in ('manual_mark','tf_status','glyph_expert','revision_expert','other_choice_box'))
             or key in run.get('precision_review',{}).get('items',{}) or entry.get('recovery')
             or not entry.get('first') or not entry.get('second')):continue
-        result,state=_merge(entry['first'],entry['second'],byid[key])
+        precise=run.get('grading_mode')=='precise'
+        if precise and row_incomplete_review_reason(run,row):continue
+        result,state=_merge(entry['first'],entry['second'],byid[key],precise=precise)
         if not (result.get('score_basis') or result.get('spacing_confirmed')):continue
         place_mark(result,byid[key],paper)
         if review_issue(result) or not valid_box(result.get('mark_box')):continue

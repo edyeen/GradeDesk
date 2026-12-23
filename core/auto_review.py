@@ -34,7 +34,7 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
     for r in rows:
         q=byid.get(r['id'])
         pair=bool(r.get('other_choice_box'))
-        unresolved_revision=r.get('revision_state') in ('replaced','ambiguous','cancelled') and not valid_box(r.get('final_answer_bbox'))
+        unresolved_revision=r.get('revision_state') in ('replaced','ambiguous','cancelled','inserted') and not valid_box(r.get('final_answer_bbox'))
         risk_check=scope=='risk' and (r.get('verdict') in ('incorrect','partial')
                     or (q and has_choice_rubric(q)) or rev_risk(r))
         proposed_deduction=guarded and r.get('verdict')=='incorrect' and not r.get('is_blank') and not clear_deduction(r)
@@ -149,14 +149,20 @@ def merge_auto_review(rows,replies,questions,plan):
             out.append(r);continue
         deduction=deduction_requires_review(r,byid.get(key))
         new=second.get(key)
-        if not new:
-            if r.get('revision_state')=='cancelled':
+        if not new or new.get('model_request_failed'):
+            if r.get('revision_state')=='inserted':
+                r.update(verdict='needs_review',reason='插入补写未完成复读，请核对完整原答')
+            elif r.get('revision_state')=='cancelled':
                 r.update(verdict='needs_review',reason='划掉的答案尚未完成扩大范围复核，请确认是否另写了新答案')
             elif deduction:
                 r.update(verdict='needs_review',reason='拟扣分的拼写未完成复读，请核对原字迹后判分')
             r['auto_review']='incomplete';out.append(r);continue
         before,after=_text(r,byid.get(key)),_text(new,byid.get(key))
         differs=bool(before and after and before!=after)
+        if (r.get('revision_state')=='cancelled') != (new.get('revision_state')=='cancelled'):
+            differs=True
+        if 'inserted' in (r.get('revision_state'),new.get('revision_state')):
+            differs=differs or not (before and after and _certain(r) and _certain(new))
         old_clear=r['verdict'] in DECIDED and not r.get('is_blank')
         cancelled_confirmed=(plan[key]=='rewrite' and r.get('revision_state')=='cancelled'
                              and new.get('revision_state')=='cancelled' and new.get('is_blank')
@@ -296,17 +302,20 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
 
 def grade_with_review(config,questions,templates,submission,paper,record,progress=lambda _:None,*,reviewer=None,scope='issues',only_ids=None,prepared=None,resume_initial=None):
     from core.choice_stats import record_choices
+    from core.layout import enforce_run_review_holds
     run=_grade_run(config,questions,templates,submission,paper,record,progress,reviewer=reviewer,scope=scope,only_ids=only_ids,prepared=prepared,resume_initial=resume_initial)
+    if run.get('grading_mode')=='precise':
+        enforce_run_review_holds(run)
     return record_choices(questions,run)
 
 def _grade_run(config,questions,templates,submission,paper,record,progress,*,reviewer,scope,only_ids,prepared,resume_initial):
     if config.get('_card_judge'):
         from core.card_judge import judge_pending
-        fast=dict(config,_grading_mode='fast')
-        fast.pop('_card_judge')
-        fast.pop('_tie_breaker',None)
-        run=grade_with_review(fast,questions,templates,submission,paper,record,progress,
-                              reviewer=reviewer,scope='issues',only_ids=only_ids,prepared=prepared,resume_initial=resume_initial)
+        first_pass=dict(config,_grading_mode='precise')
+        first_pass.pop('_card_judge')
+        first_pass.pop('_tie_breaker',None)
+        run=grade_with_review(first_pass,questions,templates,submission,paper,record,progress,
+                              reviewer=reviewer,scope=scope,only_ids=only_ids,prepared=prepared,resume_initial=resume_initial)
         return judge_pending(config,run,questions,paper,record,progress)
 
     """Two stages for a sheet: normal grading, then targeted rereading."""

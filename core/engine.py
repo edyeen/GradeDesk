@@ -26,6 +26,17 @@ ANSWER_PROMPT='''分析这些空白练习页及可选补充材料。自动识别
 READ_PROMPT='''每项另返回is_blank布尔值（确定未作答才为true），answer_bbox（学生书写内容紧致范围，含多行答案，但排除印刷文字及教师红笔），number_bbox（该小题印刷题号范围），两者均为左上原点归一化[x0,y0,x1,y1]；无法定位填null。未作答answer_bbox填null。仅识别学生实际作答，不判分，不纠正拼写，不参考教师勾叉决定答案。保留错字、大小写及明显标点。区分学生原答、学生改写、教师订正；黑色笔迹也可能是订正，无法区分则uncertain=true。教师红色批改不是答案。对于空白答题区，transcription填空字符串并说明；看不清不要猜。匹配/连线题识别连接关系。只返回指定题目，每个ID恰好一次：{"items":[{"id":"题目ID","transcription":"忠实转录","is_blank":false,"answer_bbox":[0.1,0.2,0.3,0.25],"number_bbox":[0.05,0.2,0.08,0.23],"uncertain":false,"teacher_marks":"教师痕迹描述","note":"识别说明"}]}。这些图是同一份提交的所选页；页映射由用户指定，不自行推断。'''
 GRADE_PROMPT='''翻译、释义及开放表达按语义和题目实际要求判断，接受合理同义表达，不以参考答案逐字匹配；仅在题目明确要求原文措辞时核对原文。依据老师已确认的参考答案和评分规则批改以下转录。不要使用原教师勾叉作为判分依据。不改写学生答案。若uncertain为true，或缺资料、合理替代答案无法判定，必须needs_review。教师明确给半对或半分时，满足相应条件必须返回partial，例如内容达标但有语法错误且规则要求半对。理由需写明原答证据和适用规则。返回每个ID恰好一次：{"items":[{"id":"ID","verdict":"correct或partial或incorrect或needs_review","reason":"简短依据","suggested_answer":"建议答案"}]}。只判分，不输出坐标。'''
 
+ANSWER_PROMPT += (
+ '英语表达题的评分细则应如实保留教师明确要求的给分条件。'
+ '只有教师明确要求部分得分时才写入相应条件，其他情况不添加中间分值。'
+)
+GRADE_PROMPT += (
+ '英语表达按本题规则区分内容与语法。内容达标但有明确语法错误且规则给半对时，'
+ '返回 partial，另附 meaning_correct=true 和 grammar_error（逐字引用出错的原答片段），'
+ '在理由中解释具体错误。不要把合理短答、同义句、风格差异判作语法错误。'
+ '答非所问、核心意思错误不能据此给半对。'
+)
+
 def _recover_json(text):
  # 1) Try decoding from the first '{' or '[' (handles trailing text like '.answer here.' or extra ']')
  dec=json.JSONDecoder()
@@ -319,7 +330,31 @@ def _call_model_network(config,prompt,pages):
 
 def allows_partial(q):
  import re
+ if re.search(r'只判对错|(?:不|禁止|不得|不允许|不接受|无)(?:给|判|计|设)?\s*(?:半对|半分|部分分)|no partial credit',
+              str(q.get('rubric',''))+' '+str(q.get('answer','')),re.I):return False
  return bool(re.search(r'半对|半分|一半分|部分分|0[.]5\s*分|partial credit',str(q.get('rubric',''))+' '+str(q.get('answer','')),re.I))
+
+def apply_rubric(q,reading,score):
+ """Apply a confirmed grammar rule only to an evidenced English response."""
+ import re
+ verdict=score['verdict']
+ if verdict=='partial' and not allows_partial(q):
+  return dict(score,verdict='needs_review',reason='判为半对但评分规则未允许，请教师确认')
+ if (verdict not in DECIDED or not q.get('confirmed') or q.get('needs_context')
+     or reading.get('uncertain') or reading.get('is_blank')
+     or score.get('meaning_correct') is not True or not allows_partial(q)):
+  return score
+ kind=q.get('type','')
+ rubric=q.get('rubric','')
+ error=score.get('grammar_error')
+ if (not re.search(r'造句|问答|简答|中译英|翻译|开放|写作|作文|表达|仿写|改写|translation|short answer|open.ended',kind,re.I)
+     or re.search(r'选择|判断|拼写|词形|英译中|英译汉',kind)
+     or not re.search(r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?\s*(?:给|判|计|算|得)?\s*(?:半对|半分|0\.5分)',rubric)
+     or not isinstance(error,str) or not re.search('[a-zA-Z]',error)
+     or error.strip() not in reading.get('transcription','')):
+  return score
+ return dict(score,verdict='partial',score_ratio=.5,
+             reason='内容达标，原答「'+error.strip()+'」有语法错误，按规则给半对。'+score['reason'])
 
 def grade(config,questions,pages,record_callback=lambda r:None):
  from core.choices import choice_verdict
@@ -345,8 +380,8 @@ def grade(config,questions,pages,record_callback=lambda r:None):
   verdicts.update((v['id'],v) for v in validate_items(parse_json(raw,rec),[x['id'] for x in data],True))
  results=[]
  for q in questions:
-  t=by_read[q['id']];v=verdicts[q['id']]
-  if t['uncertain'] or (v['verdict']=='partial' and (t.get('is_blank') or not allows_partial(q))):v['verdict']='needs_review'
+  t=by_read[q['id']];v=apply_rubric(q,t,verdicts[q['id']])
+  if t['uncertain'] or (v['verdict']=='partial' and t.get('is_blank')):v['verdict']='needs_review'
   item={**t,**v,'page':q['page'],'label':q['label'],'mark_x':q['mark_x'],'mark_y':q['mark_y'],'reviewed':False}
   init_mark(item,q);results.append(item)
  return results
