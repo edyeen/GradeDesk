@@ -23,7 +23,7 @@ from core.app_log import (
 )
 from core.classrooms import roster_template_bytes
 from core.native_dialog import pick_path as native_pick_path
-from core.platform_utils import open_path, open_print_settings
+from core.platform_utils import open_download_page, open_path, open_print_settings
 from core.version import APP_VERSION
 from server.session import ProjectConflictError, WorkspaceSession
 from server.tasks import TaskManager
@@ -91,6 +91,10 @@ class OpenPathBody(BaseModel):
     path: str
 
 
+class OpenDownloadBody(BaseModel):
+    target: str
+
+
 class ExportDiagnosticBody(BaseModel):
     path: str
     lines: int = Field(default=200, ge=20, le=1000)
@@ -146,6 +150,21 @@ class BulkConfirmBody(BaseModel):
     override_ids: list[str] | None = None
 
 
+class QuickAnswersBody(BaseModel):
+    pasted: str = ''
+    items: list[dict[str, Any]] | None = None
+    preview: bool = False
+    overwrite: bool = False
+
+
+class SupplementBody(BaseModel):
+    question_ids: list[str]
+
+
+class RecognizeQuestionBody(BaseModel):
+    question_ids: list[str]
+
+
 class PendingImportBody(BaseModel):
     name: str | None = None
     class_id: str | None = None
@@ -191,6 +210,7 @@ class BatchPairingBody(BaseModel):
 class AutoPairBody(BaseModel):
     online: bool = False
     refresh_unlocked: bool = False
+    only_ids: list[int] | None = None
 
 
 class GradeBatchBody(BaseModel):
@@ -199,6 +219,20 @@ class GradeBatchBody(BaseModel):
     submission_index: int | None = None
     full: bool = False
     preserve_teacher: bool = True
+    only_ids: list[int] | None = None
+
+
+class RescanSheetBody(BaseModel):
+    scan_mode: str | None = None
+    paths: list[str] = Field(default_factory=list)
+    is_photos: bool = False
+
+
+class LatePreviewBody(BaseModel):
+    scan: bool = False
+    scan_mode: str | None = None
+    paths: list[str] = Field(default_factory=list)
+    is_photos: bool = False
 
 
 class BatchOffsetBody(BaseModel):
@@ -274,6 +308,10 @@ class PaperSetupBody(BaseModel):
     side: int = 1
     path: str | None = None
     batch_id: str = ''
+    numbers: str = ''
+    sample_no: str = ''
+    scan: bool = False
+    scan_mode: str | None = None
 
 
 class ScorecardBody(BaseModel):
@@ -410,6 +448,11 @@ def create_app(
     @app.post('/api/system/open-print-settings')
     def system_open_print_settings():
         _run(open_print_settings)
+        return {'ok': True}
+
+    @app.post('/api/system/open-download')
+    def system_open_download(body: OpenDownloadBody):
+        _run(lambda: open_download_page(body.target))
         return {'ok': True}
 
     @app.get('/api/system/logs')
@@ -646,6 +689,11 @@ def create_app(
             raw, media_type = _run(lambda: session.page_image(kind, index))
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
+    @app.get('/api/media/late/{paper_index}/{page_index}')
+    def media_late_page(paper_index: int, page_index: int):
+        raw, media_type = _run(lambda: wf.read_extra_media(session, 'late', paper_index, page_index))
+        return Response(content=raw, media_type=media_type, headers=_media_headers)
+
     @app.get('/api/media/submission/{sub_index}/{page_index}')
     def media_submission_page(sub_index: int, page_index: int):
         raw, media_type = _run(lambda: wf.read_extra_media(session, 'submission', sub_index, page_index))
@@ -766,6 +814,25 @@ def create_app(
     def questions_approve_layout():
         return _run(lambda: wf.approve_question_layout(session))
 
+    @app.post('/api/questions/quick-answers')
+    def questions_quick_answers(body: QuickAnswersBody):
+        return _run(lambda: wf.quick_answers(
+            session, pasted=body.pasted, items=body.items,
+            preview=body.preview, overwrite=body.overwrite,
+        ))
+
+    @app.get('/api/questions/drafts')
+    def questions_drafts():
+        return wf.get_question_drafts(session)
+
+    @app.post('/api/questions/supplement')
+    def questions_supplement(body: SupplementBody):
+        return _run(lambda: wf.start_supplement_task(session, tasks, question_ids=body.question_ids))
+
+    @app.post('/api/questions/recognize')
+    def questions_recognize(body: RecognizeQuestionBody):
+        return _run(lambda: wf.start_recognize_question_task(session, tasks, question_ids=body.question_ids))
+
     # ── Step 3: Batches, Pairing & Grading ──
 
     @app.get('/api/batches')
@@ -821,6 +888,7 @@ def create_app(
             session, tasks, batch_id,
             online=body.online,
             refresh_unlocked=body.refresh_unlocked,
+            only_ids=body.only_ids,
         ))
 
     @app.post('/api/batches/{batch_id}/grade')
@@ -832,7 +900,31 @@ def create_app(
             full=body.full,
             preserve_teacher=body.preserve_teacher,
             question_id=body.question_id,
+            only_ids=body.only_ids,
         ))
+
+    @app.post('/api/batches/{batch_id}/submissions/{sub_index}/clear-grade')
+    def batch_clear_submission_grade(batch_id: str, sub_index: int):
+        return _run(lambda: wf.clear_submission_grade(session, batch_id, sub_index))
+
+    @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan')
+    def batch_rescan_submission(batch_id: str, sub_index: int, body: RescanSheetBody):
+        return _run(lambda: wf.rescan_submission(session, batch_id, sub_index, scan_mode=body.scan_mode,
+                                                paths=body.paths, is_photos=body.is_photos))
+
+    @app.post('/api/batches/{batch_id}/late/preview')
+    def batch_late_preview(batch_id: str, body: LatePreviewBody):
+        return _run(lambda: wf.late_preview(session, batch_id, scan=body.scan,
+                                            scan_mode=body.scan_mode, paths=body.paths,
+                                            is_photos=body.is_photos))
+
+    @app.delete('/api/batches/{batch_id}/late/preview')
+    def batch_late_cancel(batch_id: str):
+        return _run(lambda: wf.cancel_late_preview(session, batch_id))
+
+    @app.post('/api/batches/{batch_id}/late/commit')
+    def batch_late_commit(batch_id: str):
+        return _run(lambda: wf.late_commit(session, batch_id))
 
     # ── Step 4: Review & Fast Issue Queue ──
 
@@ -896,7 +988,11 @@ def create_app(
 
     @app.post('/api/print/paper-setup')
     def paper_setup(body: PaperSetupBody):
-        return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id))
+        return _run(lambda: rp.paper_setup(
+            session, body.action, body.side, body.path, body.batch_id,
+            numbers=body.numbers, sample_no=body.sample_no,
+            scan=body.scan, scan_mode=body.scan_mode,
+        ))
 
     @app.post('/api/print/calibration/probe')
     def print_calibration_probe(body: CalibrationProbeBody):

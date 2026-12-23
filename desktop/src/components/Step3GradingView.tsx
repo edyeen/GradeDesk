@@ -4,13 +4,18 @@ import {
   ArrowRight,
   ArrowUp,
   CheckCircle2,
+  Eraser,
   Eye,
   EyeOff,
   FilePlus2,
   Loader2,
   Play,
+  RotateCcw,
   RotateCw,
+  ScanLine,
   ScanText,
+  Smartphone,
+  UserPlus,
   Sparkles,
   Square,
   Trash2,
@@ -18,7 +23,7 @@ import {
   Users,
 } from 'lucide-react';
 import { scanHint } from '../hanvon';
-import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
+import { api, lateMediaUrl, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
 import type {
   BackendConfig,
@@ -34,6 +39,7 @@ interface Step3GradingViewProps {
   activeBatchId: string;
   setActiveBatchId: React.Dispatch<React.SetStateAction<string>>;
   visible: boolean;
+  trialSignal?: number;
   onGrading: (running: boolean) => void;
   backend: BackendConfig;
   info: SystemInfo;
@@ -48,6 +54,7 @@ interface Step3GradingViewProps {
 export function Step3GradingView({
   activeBatchId, setActiveBatchId,
   visible,
+  trialSignal,
   onGrading,
   backend,
   info,
@@ -76,6 +83,14 @@ export function Step3GradingView({
 
   // Modals & Preview
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardLate, setWizardLate] = useState(false);
+  const [latePreview, setLatePreview] = useState<{ count: number; rows: { name: string; mapping: number[] }[] } | null>(null);
+  const [lateAutoPair, setLateAutoPair] = useState(true);
+  const [lateAutoGrade, setLateAutoGrade] = useState(true);
+  const [mobileMode, setMobileMode] = useState<'new' | 'late' | 'rescan' | null>(null);
+  const [mobile, setMobile] = useState<{ id: string; qr: string; count: number } | null>(null);
+  const [mobileBusy, setMobileBusy] = useState(false);
+  const [rescanTarget, setRescanTarget] = useState<{ index: number; name: string; duplex: boolean } | null>(null);
   const [pendingName, setPendingName] = useState('');
   const [pendingClassId, setPendingClassId] = useState('');
   const [bookletPages, setBookletPages] = useState('');
@@ -97,8 +112,10 @@ export function Step3GradingView({
   const [launching, setLaunching] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const mounted = useRef(false);
   const loadVersion = useRef(0);
+  const lastTrialSignal = useRef(0);
   const grading = task?.kind === 'grade';
   const locked = busy || launching || Boolean(task);
   const pairingLocked = busy || launching || task?.kind === 'auto_pair';
@@ -147,13 +164,36 @@ export function Step3GradingView({
     };
   }, [load, visible, grading, busy, wizardOpen, state.project.revision]);
 
+  useEffect(() => {
+    if (!mobileMode) return;
+    let active = true;
+    let id = '';
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const stop = (key: string) => void api.mobileStop(key).catch(() => {});
+    void api.mobileStart().then((data) => {
+      if (!active) { stop(data.id); return; }
+      id = data.id;
+      setMobile(data);
+      poll = setInterval(() => {
+        void api.mobileStatus(id).then((r) => {
+          if (active && r.active) setMobile({ ...data, count: r.count });
+        }).catch((e) => { if (active) setModalError((e as Error).message); });
+      }, 1200);
+    }).catch((e) => {
+      if (active) { setModalError((e as Error).message); setMobileMode(null); }
+    });
+    return () => { active = false; clearInterval(poll); if (id) stop(id); };
+  }, [mobileMode]);
+
   function openWizard() {
     if (locked || pairingDirty || !data) return;
     setError(null);
+    setModalError(null);
     setExpandedRow(null);
     setBookletPages(booklet ? '1-' + data.blank_count : '');
     setPendingName(data.pending.name);
     setPendingClassId(data.pending.class_id);
+    setWizardLate(false);
     setWizardOpen(true);
   }
 
@@ -161,6 +201,7 @@ export function Step3GradingView({
     () => data?.batches.find((b) => b.id === selectedBatchId) ?? null,
     [data, selectedBatchId],
   );
+  const wizardDuplex = wizardLate ? Boolean(activeBatch?.duplex) : Boolean(data?.pending.duplex);
 
   const activeRoom = useMemo(
     () => (activeBatch?.classroom ? classes.find((c) => c.id === activeBatch.classroom?.id) ?? null : null),
@@ -195,11 +236,12 @@ export function Step3GradingView({
     if (busy) return;
     if (close && (!data?.pending.active || booklet ||
       (pendingName === data.pending.name && pendingClassId === data.pending.class_id))) {
+      setModalError(null);
       setWizardOpen(false);
       return;
     }
     setBusy(true);
-    setError(null);
+    setModalError(null);
     try {
       const res = await api.updatePendingOptions({ reverse, name: pendingName, class_id: pendingClassId });
       setData(res.batches);
@@ -207,13 +249,13 @@ export function Step3GradingView({
       setImgVersion((v) => v + 1);
       if (close) setWizardOpen(false);
     } catch (e) {
-      setError((e as Error).message);
+      setModalError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
 
-  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false, scanMode?: ScanMode) {
+  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false, scanMode?: ScanMode, paths?: string[]) {
     const title = booklet ? '选择按学生连续排列的多页作业' :
       side === 'duplex'
         ? '选择双面交替 PDF（正1、背1、正2、背2…）'
@@ -224,16 +266,16 @@ export function Step3GradingView({
             : '选择学生卷背面 PDF 或图片';
     const exts = side === 'duplex' ? ['pdf'] : isPhotos ? ['jpg', 'jpeg', 'png'] : ['pdf', 'png', 'jpg', 'jpeg'];
     setBusy(true);
-    setError(null);
+    setModalError(null);
     try {
-      const paths = scan ? [] : await pickOpenFiles(title, exts);
-      if (!scan && paths.length === 0) return;
+      const chosen = paths ?? (scan ? [] : await pickOpenFiles(title, exts));
+      if (!scan && chosen.length === 0) return;
       if (booklet && !window.confirm('每份按模板页码 ' + (bookletPages.trim() || '1-' + data?.blank_count) +
         ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
       setScanDuplex(side === 'duplex');
       setScanning(scan);
       const res = await api.importPendingPages({
-        scan, scan_mode: scanMode, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
+        scan, scan_mode: scanMode, side, paths: chosen, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
         booklet_pages: booklet ? bookletPages : undefined,
       });
       setData(res.batches);
@@ -247,7 +289,7 @@ export function Step3GradingView({
       }
       onNotify(`已导入待配对页（正面 ${res.batches.pending.front_count} 张${res.batches.pending.duplex ? ` · 背面 ${res.batches.pending.back_count} 张` : ''}）`);
     } catch (e) {
-      setError((e as Error).message);
+      setModalError((e as Error).message);
     } finally {
       setScanning(false);
       setBusy(false);
@@ -256,14 +298,14 @@ export function Step3GradingView({
 
   async function handlePendingEdit(side: 'fronts' | 'backs', row: number, action: 'rotate' | 'remove' | 'move', target_row?: number) {
     setBusy(true);
-    setError(null);
+    setModalError(null);
     try {
       const res = await api.editPendingItem({ side, row, action, target_row });
       setData(res.batches);
       onStateChange(res.state);
       setImgVersion((v) => v + 1);
     } catch (e) {
-      setError((e as Error).message);
+      setModalError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -309,9 +351,29 @@ export function Step3GradingView({
     );
   }
 
+  function lateCell(side: 'fronts' | 'backs', row: number, mapping: number[]) {
+    const front = side === 'fronts';
+    const pageIdx = mapping.indexOf(front ? 1 : 2);
+    if (pageIdx < 0) return <td className="px-3 py-2 text-amber-600">待导入</td>;
+    const label = '第 ' + (row + 1) + ' 份补交卷' + (front ? '正面' : '背面');
+    const expanded = expandedRow === row * 2 + (front ? 0 : 1);
+    const cellKey = row * 2 + (front ? 0 : 1);
+    return (
+      <td className="px-3 py-2 align-top">
+        <button type="button" title={expanded ? '收起' : '放大查看'} aria-expanded={expanded}
+          className={expanded ? 'w-full cursor-zoom-out' : 'flex min-w-0 flex-1 cursor-zoom-in items-center gap-2'}
+          onClick={() => setExpandedRow(expanded ? null : cellKey)}>
+          <img src={lateMediaUrl(backend, row, pageIdx, mediaVer)} alt={label} loading="lazy"
+            className={'rounded border border-slate-200 object-contain ' + (expanded ? 'w-full' : 'h-12 w-9')}/>
+          <span className="block truncate text-slate-700">{latePreview?.rows[row]?.name ?? ''}</span>
+        </button>
+      </td>
+    );
+  }
+
   async function handleCommitPending() {
     setBusy(true);
-    setError(null);
+    setModalError(null);
     try {
       const res = await api.commitPendingBatch({ name: pendingName, class_id: pendingClassId });
       setData(res.batches);
@@ -320,7 +382,7 @@ export function Step3GradingView({
       setWizardOpen(false);
       onNotify(`已导入新批次，共 ${res.count} 份学生作业${res.ratio_warning ? '（部分页比例有差异，批改时将自动对齐）' : ''}`);
     } catch (e) {
-      setError((e as Error).message);
+      setModalError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -393,7 +455,7 @@ export function Step3GradingView({
     }
   }
 
-  async function handleGrade(singleOnly: boolean) {
+  async function handleGrade(singleOnly: boolean, full = false, onlyIds?: number[], forcedIndex?: number | null) {
     if (locked) return;
     if(!data?.layout_approved){onNotify('批改前，请先核对并确认所有题框');onGoStep(1);return}
     if (!activeBatch) return;
@@ -401,7 +463,8 @@ export function Step3GradingView({
       onOpenModels();
       return;
     }
-    if (singleOnly && selectedSubIdx === null) {
+    const targetIndex = singleOnly ? (forcedIndex ?? selectedSubIdx) : null;
+    if (singleOnly && targetIndex === null) {
       setError('请先在列表中点击选择一份学生作业。');
       return;
     }
@@ -410,7 +473,10 @@ export function Step3GradingView({
     try {
       const started = await api.startGradeBatch(activeBatch.id, {
         mode: gradeMode,
-        submission_index: singleOnly ? selectedSubIdx : null,
+        submission_index: targetIndex,
+        full,
+        preserve_teacher: true,
+        only_ids: onlyIds,
       });
       if (!mounted.current) return;
       setTask(started);
@@ -441,6 +507,229 @@ export function Step3GradingView({
       if (mounted.current) onGrading(false);
       setLaunching(false);
       setTask(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!trialSignal || trialSignal === lastTrialSignal.current || !visible) return;
+    lastTrialSignal.current = trialSignal;
+    void (async () => {
+      try {
+        const fresh = await api.getBatches();
+        setData(fresh);
+        const batch = fresh.batches.find((b) => b.id === activeBatchId);
+        const first = batch?.submissions.find((s) => !s.excluded && !s.graded);
+        if (!first) {
+          onNotify('没有尚未批改的有效作业，请到第 4 步查看已有结果。');
+          return;
+        }
+        setSelectedSubIdx(first.index);
+        await handleGrade(true, false, undefined, first.index);
+      } catch (e) {
+        setError((e as Error).message);
+      }
+    })();
+  }, [trialSignal]);
+
+  async function handleClearGrade(subIndex: number, name: string) {
+    if (!activeBatch || locked || pairingDirty) return;
+    if (!window.confirm(`清除「${name}」这一份的批改状态？\n仅清除该份的当前批改结果，原卷扫描、纸张编号与名单配对保持不变。\n清除后可点「补扫这张」替换原纸，再点「试批选中 1 份」重新批改。`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.clearSubmissionGrade(activeBatch.id, subIndex);
+      setData(res.batches);
+      onStateChange(res.state);
+      onNotify(`已清除「${name}」的批改状态，可补扫或重新批改`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openRescan(index: number, name: string, duplex: boolean) {
+    if (locked || pairingDirty) return;
+    setModalError(null);
+    setRescanTarget({ index, name, duplex });
+  }
+
+  function closeRescan() {
+    if (busy) return;
+    setModalError(null);
+    setRescanTarget(null);
+  }
+
+  async function handleRescan(side: 'fronts' | 'duplex', isPhotos = false,
+                              scan = false, scanMode?: ScanMode, paths?: string[]) {
+    if (!activeBatch || !rescanTarget || busy) return;
+    const title = side === 'duplex' ? '选择双面交替 PDF（正1、背1）'
+      : isPhotos ? '选择这一张原纸的照片（按文件名排序）'
+      : '选择这一张原纸的 PDF 或图片';
+    const exts = side === 'duplex' ? ['pdf'] : isPhotos ? ['jpg', 'jpeg', 'png'] : ['pdf', 'png', 'jpg', 'jpeg'];
+    setBusy(true);
+    setModalError(null);
+    try {
+      const chosen = paths ?? (scan ? [] : await pickOpenFiles(title, exts));
+      if (!scan && chosen.length === 0) return;
+      setScanDuplex(scan && side === 'duplex');
+      setScanning(scan);
+      const res = await api.rescanSubmission(activeBatch.id, rescanTarget.index, {
+        scan_mode: scan && side === 'duplex' ? 'feeder_duplex' : scanMode,
+        paths: scan ? [] : chosen,
+        is_photos: isPhotos,
+      });
+      setData(res.batches);
+      onStateChange(res.state);
+      setImgVersion((v) => v + 1);
+      const name = rescanTarget.name;
+      setRescanTarget(null);
+      onNotify(`已补扫并替换「${name}」，请点「试批选中 1 份」重新批改`);
+    } catch (e) {
+      setModalError((e as Error).message);
+    } finally {
+      setScanning(false);
+      setBusy(false);
+    }
+  }
+
+  function openLateWizard() {
+    if (locked || pairingDirty || !activeBatch) return;
+    setModalError(null);
+    setLatePreview(null);
+    setLateAutoPair(Boolean(activeBatch.classroom));
+    setLateAutoGrade(state.model_configured);
+    setWizardLate(true);
+    setWizardOpen(true);
+  }
+
+  function closeWizard() {
+    if (busy) return;
+    if (wizardLate) {
+      if (latePreview && activeBatch) void api.cancelLatePreview(activeBatch.id).catch(() => {});
+      setLatePreview(null);
+      setModalError(null);
+      setWizardOpen(false);
+      return;
+    }
+    void updateDraft(undefined, true);
+  }
+
+  async function handleLateImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false,
+                                  scan = false, scanMode?: ScanMode, paths?: string[]) {
+    if (!activeBatch || busy) return;
+    const title = booklet ? '选择按学生顺序连续排列的补交作业'
+      : side === 'duplex' ? '选择双面交替补交卷 PDF（正1、背1…）'
+      : isPhotos ? '选择补交卷照片（按文件名排序）'
+      : '选择补交卷 PDF 或图片';
+    const exts = side === 'duplex' ? ['pdf'] : isPhotos ? ['jpg', 'jpeg', 'png'] : ['pdf', 'png', 'jpg', 'jpeg'];
+    setBusy(true);
+    setModalError(null);
+    try {
+      const chosen = paths ?? (scan ? [] : await pickOpenFiles(title, exts));
+      if (!scan && chosen.length === 0) return;
+      setScanDuplex(scan && side === 'duplex');
+      setScanning(scan);
+      const res = await api.latePreview(activeBatch.id, {
+        scan,
+        scan_mode: scan && side === 'duplex' ? 'feeder_duplex' : scanMode,
+        paths: scan ? [] : chosen,
+        is_photos: isPhotos,
+      });
+      setLatePreview({ count: res.count, rows: res.rows });
+      onNotify(`已载入 ${res.count} 份补交卷预览，请核对后确认追加`);
+    } catch (e) {
+      setModalError((e as Error).message);
+    } finally {
+      setScanning(false);
+      setBusy(false);
+    }
+  }
+
+  function importPages(side: 'fronts' | 'backs' | 'duplex', isPhotos = false,
+                       scan = false, scanMode?: ScanMode, paths?: string[]) {
+    return wizardLate
+      ? handleLateImport(side, isPhotos, scan, scanMode, paths)
+      : handlePendingImport(side, isPhotos, scan, scanMode, paths);
+  }
+
+  function startMobileUpload() {
+    setModalError(null);
+    setMobile(null);
+    setMobileMode(rescanTarget ? 'rescan' : wizardLate ? 'late' : 'new');
+  }
+
+  async function handleMobileCollect() {
+    if (!mobile || !mobileMode || mobileBusy) return;
+    setMobileBusy(true);
+    setModalError(null);
+    try {
+      const paths = (await api.mobileCollect(mobile.id)).paths;
+      if (!paths.length) throw new Error('未收到文件，请重新扫码。');
+      const mode = mobileMode;
+      setMobileMode(null);
+      setMobile(null);
+      if (mode === 'rescan') await handleRescan('fronts', true, false, undefined, paths);
+      else await importPages('fronts', true, false, undefined, paths);
+    } catch (e) {
+      setModalError((e as Error).message);
+    } finally {
+      setMobileBusy(false);
+    }
+  }
+
+  async function runLatePair(ids: number[]) {
+    if (!activeBatch || !activeBatch.classroom || !ids.length) return;
+    setLaunching(true);
+    try {
+      const started = await api.startAutoPair(activeBatch.id, { online: false, only_ids: ids });
+      setTask(started);
+      setLaunching(false);
+      const done = await subscribeTask<{ matched?: number; total?: number }>(started.id, (s) => setTask(s));
+      if (!mounted.current) return;
+      if (done.status === 'done') {
+        await load();
+        onNotify(`补交卷卷头识别完成：已自动配对 ${done.result?.matched ?? 0} / ${done.result?.total ?? 0} 份`);
+      } else if (done.status === 'error') {
+        setError(done.error || '补交卷卷头识别失败');
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLaunching(false);
+      setTask(null);
+    }
+  }
+
+  async function handleLateCommit() {
+    if (!activeBatch || !latePreview || locked) return;
+    const ids = await (async () => {
+      setBusy(true);
+      setModalError(null);
+      try {
+        const res = await api.lateCommit(activeBatch.id);
+        setData(res.batches);
+        onStateChange(res.state);
+        setImgVersion((v) => v + 1);
+        setLatePreview(null);
+        setWizardOpen(false);
+        return res.ids;
+      } catch (e) {
+        setModalError((e as Error).message);
+        return [] as number[];
+      } finally {
+        setBusy(false);
+      }
+    })();
+    if (!ids.length) return;
+    if (lateAutoPair && activeBatch.classroom && !task) {
+      await runLatePair(ids);
+    }
+    if (lateAutoGrade && state.model_configured && !task) {
+      await handleGrade(false, false, ids);
+    }
+    if (!lateAutoPair && !lateAutoGrade) {
+      onNotify(`已追加 ${ids.length} 份补交卷，请核对名单后批改`);
     }
   }
 
@@ -525,6 +814,16 @@ export function Step3GradingView({
             <FilePlus2 className="h-3.5 w-3.5" />
             {data?.pending.active ? `继续配对草稿（${data.pending.front_count} 张）` : '导入新批次学生卷'}
           </button>
+          <button
+            type="button"
+            disabled={locked || pairingDirty || !activeBatch || !data?.questions_ready}
+            onClick={openLateWizard}
+            title="向当前批次末尾追加迟到补交的学生卷，保留原有编号和批改结果"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <UserPlus className="h-3.5 w-3.5 text-teal-600" />
+            追加补交卷
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -582,6 +881,19 @@ export function Step3GradingView({
           <button
             type="button"
             disabled={locked || !activeBatch}
+            onClick={() => {
+              if (!window.confirm(`将重新批改本批次全部 ${sheets.length} 份作业（保留教师已确认的改判与批注位置）。\n已导出的 PDF 需重新导出。继续？`)) return;
+              void handleGrade(false, true);
+            }}
+            title="忽略缓存重批本批次全部作业，保留教师改判"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3.5 w-3.5 text-amber-600" />
+            全部重批
+          </button>
+          <button
+            type="button"
+            disabled={locked || !activeBatch}
             onClick={() => void handleGrade(false)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-[#0F766E] disabled:opacity-50"
           >
@@ -594,7 +906,7 @@ export function Step3GradingView({
               onClick={() => onGoStep(3)}
               className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
             >
-              核对疑点
+              第4步核对疑点
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           )}
@@ -641,7 +953,7 @@ export function Step3GradingView({
         </div>
       )}
 
-      {error && (
+      {error && !(wizardOpen || rescanTarget) && (
         <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
       )}
 
@@ -681,7 +993,7 @@ export function Step3GradingView({
                     <th className="border-b border-slate-200 px-3 py-2.5 font-medium">作业名称</th>
                     <th className="w-44 border-b border-slate-200 px-3 py-2.5 font-medium">学生名单配对</th>
                     <th className="w-36 border-b border-slate-200 px-3 py-2.5 font-medium">批改状态</th>
-                    <th className="w-28 border-b border-slate-200 px-3 py-2.5 text-right font-medium">操作</th>
+                    <th className="w-44 border-b border-slate-200 px-3 py-2.5 text-right font-medium">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -773,6 +1085,30 @@ export function Step3GradingView({
                               title="预览原卷"
                             >
                               <Eye className="h-3.5 w-3.5" />
+                            </button>
+                            {sub.graded && (
+                              <button
+                                type="button"
+                                disabled={locked || pairingDirty}
+                                onClick={() => void handleClearGrade(sub.index, sub.name)}
+                                className="rounded-md p-1.5 text-slate-500 hover:bg-amber-50 hover:text-amber-700 disabled:opacity-30"
+                                title="清除此份批改状态（保留原卷与名单配对）"
+                                aria-label={`清除批改 ${sub.name}`}
+                              >
+                                <Eraser className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={locked || pairingDirty || sub.excluded || sub.graded}
+                              onClick={() => openRescan(sub.index, sub.name, sub.page_count > 1)}
+                              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30"
+                              title={sub.graded ? '请先点左侧橡皮擦清除此份批改状态，再补扫这张'
+                                : sub.excluded ? '已暂时移除的纸张不可补扫'
+                                : pairingDirty ? '请先保存名单配对再补扫' : '只补扫选中这一张'}
+                              aria-label={`补扫 ${sub.name}`}
+                            >
+                              <ScanLine className="h-3.5 w-3.5" />
                             </button>
                             <button
                               type="button"
@@ -898,32 +1234,34 @@ export function Step3GradingView({
         </div>
       )}
 
-      {/* Import & Pairing Wizard Modal */}
+      {/* Import & Pairing Wizard Modal (new batch & late submissions) */}
       <Modal
         open={wizardOpen}
-        title={booklet ? "导入多页学生作业" : "导入学生作业与正反面配对"}
-        subtitle={
-          booklet ? '每个 PDF 内按学生顺序连续排列，散页图片按所选顺序排列。页数不同请分批导入。' : data?.pending.duplex
+        title={wizardLate
+          ? (activeBatch ? `追加补交卷 · ${activeBatch.name}` : '追加补交卷')
+          : booklet ? '导入多页学生作业' : '导入学生作业与正反面配对'}
+        subtitle={wizardLate
+          ? '只放补交学生卷，追加到原批次末尾。原有编号、名单配对与已批结果保持不变。'
+          : booklet ? '每个 PDF 内按学生顺序连续排列，散页图片按所选顺序排列。页数不同请分批导入。' : data?.pending.duplex
             ? '单面机先扫整叠正面，再翻面续扫背面。若最后一份的背面先进纸，请勾选背面倒序。双面机请保留空白页。'
-            : '单面作业可直接导入整叠 PDF 或按文件名排序的照片。'
-        }
+            : '单面作业可直接导入整叠 PDF 或按文件名排序的照片。'}
         widthClass="max-w-4xl"
-        onClose={() => void updateDraft(undefined, true)}
+        onClose={closeWizard}
         footer={
           <>
             {scanning && <>
               <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '扫描中，请等进纸停止后再整理纸张。'}</span>
               <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
-                onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
+                onClick={() => void api.stopScan().catch(e => setModalError(e.message))}>停止扫描</button>
             </>}
-            {data?.pending.active && (
+            {!wizardLate && data?.pending.active && (
               <button
                 type="button"
                 disabled={busy}
                 onClick={async () => {
                   if (!window.confirm('清空当前未完成配对的所有页面？已导入的批次会保留。')) return;
                   setBusy(true);
-                  setError(null);
+                  setModalError(null);
                   try {
                     const res = await api.clearPending();
                     setData(res.batches);
@@ -931,7 +1269,7 @@ export function Step3GradingView({
                     setImgVersion((v) => v + 1);
                     onStateChange(res.state);
                   } catch (e) {
-                    setError((e as Error).message);
+                    setModalError((e as Error).message);
                   } finally {
                     setBusy(false);
                   }
@@ -941,15 +1279,32 @@ export function Step3GradingView({
                 清空草稿
               </button>
             )}
+            {wizardLate && latePreview && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { setLatePreview(null); if (activeBatch) void api.cancelLatePreview(activeBatch.id).catch(() => {}); }}
+                className="mr-auto rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
+              >
+                清空预览
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
-              onClick={() => void updateDraft(undefined, true)}
+              onClick={closeWizard}
               className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               关闭
             </button>
-            {!booklet && <button
+            {wizardLate ? <button
+              type="button"
+              disabled={busy || !latePreview}
+              onClick={() => void handleLateCommit()}
+              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+            >
+              {latePreview ? `确认追加 ${latePreview.count} 份` : '确认追加'}
+            </button> : !booklet && <button
               type="button"
               disabled={busy || !data?.pending.front_count || incomplete}
               onClick={() => void handleCommitPending()}
@@ -961,9 +1316,9 @@ export function Step3GradingView({
         }
       >
         <div className="space-y-4">
-          {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+          {modalError && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{modalError}</p>}
           {scanning && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
-          <div className="grid grid-cols-2 gap-3">
+          {!wizardLate && <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>
               <input
@@ -990,9 +1345,9 @@ export function Step3GradingView({
                 ))}
               </select>
             </div>
-          </div>
+          </div>}
 
-          {booklet && <label className="block text-sm text-slate-700">
+          {!wizardLate && booklet && <label className="block text-sm text-slate-700">
             每份作业的模板页码（共 {data?.blank_count} 页）
             <input value={bookletPages} disabled={busy} onChange={(e)=>setBookletPages(e.target.value)}
               placeholder={'1-' + data?.blank_count} className="mx-2 rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
@@ -1002,33 +1357,34 @@ export function Step3GradingView({
             <div className="flex flex-wrap items-center gap-2">
               {scanSources.map(({ mode, label }) => (
                 <button key={label} type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
-                  disabled={busy} onClick={() => void handlePendingImport('fronts', false, true, mode)}>
-                  {label}{booklet ? '单面连续扫描' : data?.pending.duplex ? '扫描正面' : '单面扫描'}
+                  disabled={busy} onClick={() => void importPages('fronts', false, true, mode)}>
+                  {label}{booklet ? '单面连续扫描' : wizardDuplex ? (wizardLate ? '单面扫描' : '扫描正面') : '单面扫描'}
                 </button>
               ))}
-              {(data?.pending.duplex || booklet) && <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
-                disabled={busy} onClick={() => void handlePendingImport('duplex', false, true, 'feeder_duplex')}>
+              {(wizardDuplex || booklet) && <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
+                disabled={busy} onClick={() => void importPages('duplex', false, true, 'feeder_duplex')}>
                 输稿器{booklet ? '双面连续扫描' : '双面扫描'}
               </button>}
             </div>
-            {data?.pending.duplex && <div className="flex flex-wrap items-center gap-2">
+            {!wizardLate && data?.pending.duplex && <div className="flex flex-wrap items-center gap-2">
               {scanSources.map(({ mode, label }) => (
                 <button key={label} type="button" className="rounded-lg bg-teal-700 px-3 py-2 text-sm text-white disabled:opacity-40"
-                  disabled={busy || !data.pending.front_count} onClick={() => void handlePendingImport('backs', false, true, mode)}>
+                  disabled={busy || !data.pending.front_count} onClick={() => void importPages('backs', false, true, mode)}>
                   {label} · 翻面续扫背面
                 </button>
               ))}
             </div>}
             <p className="text-xs leading-5 text-slate-500">
               输稿器会连续扫描全部纸张。{scanSources.some(({mode}) => mode === 'flatbed') && '稿台每次扫描一面。'}
+              {wizardLate && wizardDuplex && '双面补交卷请正、背交替放入，保留空白背面。'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {data?.pending.duplex && (
+            {wizardDuplex && (
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handlePendingImport('duplex')}
+                onClick={() => void importPages('duplex')}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-50"
               >
                 <Upload className="h-3.5 w-3.5" />
@@ -1038,25 +1394,34 @@ export function Step3GradingView({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handlePendingImport('fronts')}
+              onClick={() => void importPages('fronts')}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              {booklet ? '导入多页 PDF / 连续图片' : '导入正面 PDF / 图片'}
+              {booklet ? '导入多页 PDF / 连续图片' : wizardLate ? '导入 PDF / 图片' : '导入正面 PDF / 图片'}
             </button>
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handlePendingImport('fronts', true)}
+              onClick={() => void importPages('fronts', true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              {booklet ? '导入多页照片（自动纠偏）' : '导入正面照片（自动纠偏）'}
+              {booklet ? '导入多页照片（自动纠偏）' : wizardLate ? '导入照片（自动纠偏）' : '导入正面照片（自动纠偏）'}
             </button>
-            {data?.pending.duplex && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={startMobileUpload}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100"
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              手机上传
+            </button>
+            {!wizardLate && data?.pending.duplex && (
               <>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void handlePendingImport('backs')}
+                  onClick={() => void importPages('backs')}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   导入背面 PDF / 图片
@@ -1075,7 +1440,60 @@ export function Step3GradingView({
             )}
           </div>
 
-          {!booklet && data && <>
+          {wizardLate && <>
+            <p className="text-sm text-slate-600">
+              正面 {latePreview?.count ?? 0} 张{wizardDuplex && ' · 背面 ' + (latePreview?.count ?? 0) + ' 张'}。
+              请核对实物张数，避免重张漏扫。点击缩略图可放大查看。
+            </p>
+            <div className="max-h-80 overflow-y-auto rounded-xl border border-slate-200">
+              <table className="w-full table-fixed border-collapse text-xs">
+                <thead className="sticky top-0 bg-slate-50 text-left text-slate-500">
+                  <tr>
+                    <th className="w-16 border-b border-slate-200 px-3 py-2">编号</th>
+                    <th className="border-b border-slate-200 px-3 py-2">正面</th>
+                    {wizardDuplex && <th className="border-b border-slate-200 px-3 py-2">背面</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {!latePreview?.rows.length ? (
+                    <tr>
+                      <td colSpan={wizardDuplex ? 3 : 2} className="px-4 py-10 text-center text-slate-400">
+                        点击上方按钮导入学生卷 PDF 或照片
+                      </td>
+                    </tr>
+                  ) : (
+                    latePreview.rows.map((row, rIdx) => (
+                      <tr key={rIdx}>
+                        <td className="px-3 py-2 font-mono font-semibold text-slate-700">
+                          {String(rIdx + 1).padStart(3, '0')}
+                        </td>
+                        {lateCell('fronts', rIdx, row.mapping)}
+                        {wizardDuplex && lateCell('backs', rIdx, row.mapping)}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-sm text-slate-700">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={lateAutoPair && Boolean(activeBatch?.classroom)}
+                  disabled={busy || !activeBatch?.classroom}
+                  onChange={(e) => setLateAutoPair(e.target.checked)} className="accent-[#0D9488]" />
+                追加后自动识别新增补交卷的卷头并配对（仅影响新增卷）
+                {!activeBatch?.classroom && <span className="text-xs text-slate-400">（需先关联班级）</span>}
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={lateAutoGrade && state.model_configured}
+                  disabled={busy || !state.model_configured}
+                  onChange={(e) => setLateAutoGrade(e.target.checked)} className="accent-[#0D9488]" />
+                追加后自动批改新增补交卷（保留原有批改结果）
+                {!state.model_configured && <span className="text-xs text-slate-400">（需先配置模型）</span>}
+              </label>
+            </div>
+          </>}
+
+          {!wizardLate && !booklet && data && <>
           <p className={incomplete ? 'text-sm text-amber-700' : 'text-sm text-slate-600'}>
             正面 {data.pending.front_count} 张{data.pending.duplex && ' · 背面 ' + data.pending.back_count + ' 张'}。
             {incomplete ? '有页面未配对，请补扫或上下换位。' : '请核对实物张数，避免重张漏扫。'}点击缩略图可放大查看。
@@ -1113,6 +1531,100 @@ export function Step3GradingView({
           </>}
         </div>
       </Modal>
+
+      {/* Single Sheet Rescan Modal */}
+      <Modal
+        open={Boolean(rescanTarget)}
+        title={rescanTarget ? `只补扫选中一张 · ${rescanTarget.name}` : '只补扫选中一张'}
+        subtitle="请只放入这一张原纸，正面方向与原来相同。纸张编号、名单绑定及其他卷不变。"
+        widthClass="max-w-2xl"
+        onClose={closeRescan}
+        footer={
+          <>
+            {scanning && <>
+              <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '扫描中，请等进纸停止后再整理纸张。'}</span>
+              <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
+                onClick={() => void api.stopScan().catch(e => setModalError(e.message))}>停止扫描</button>
+            </>}
+            <button type="button" disabled={busy} onClick={closeRescan}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50">
+              关闭
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          {modalError && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{modalError}</p>}
+          {scanning && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {rescanTarget?.duplex ? (
+                <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
+                  disabled={busy} onClick={() => void handleRescan('duplex', false, true, 'feeder_duplex')}>
+                  输稿器双面扫描
+                </button>
+              ) : scanSources.map(({ mode, label }) => (
+                <button key={label} type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"
+                  disabled={busy} onClick={() => void handleRescan('fronts', false, true, mode)}>
+                  {label}单面扫描
+                </button>
+              ))}
+            </div>
+            <p className="text-xs leading-5 text-slate-500">
+              输稿器会连续扫描全部纸张。稿台每次扫描一面。
+              {rescanTarget?.duplex && '双面原纸请正、背交替放入，保留空白背面。'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {rescanTarget?.duplex && (
+              <button type="button" disabled={busy}
+                onClick={() => void handleRescan('duplex')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-50">
+                <Upload className="h-3.5 w-3.5" />
+                导入双面交替 PDF
+              </button>
+            )}
+            <button type="button" disabled={busy}
+              onClick={() => void handleRescan('fronts')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
+              导入 PDF / 图片
+            </button>
+            <button type="button" disabled={busy}
+              onClick={() => void handleRescan('fronts', true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
+              导入照片（自动纠偏）
+            </button>
+            <button type="button" disabled={busy}
+              onClick={startMobileUpload}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100">
+              <Smartphone className="h-3.5 w-3.5" />
+              手机上传
+            </button>
+          </div>
+          <p className="text-xs leading-5 text-slate-500">补扫会核对张数、纸张尺寸和题面，未通过时原扫描保持不变；替换后请点「试批选中 1 份」重新批改。</p>
+        </div>
+      </Modal>
+
+      {/* Mobile Upload QR Dialog */}
+      {mobileMode && <div role="dialog" aria-modal="true" className="fixed inset-0 z-[60] grid place-items-center overflow-auto bg-slate-900/50 p-4">
+        <div className="max-w-sm space-y-3 rounded-2xl bg-white p-6 text-center text-sm">
+          <h2 className="font-bold">手机扫码上传 · {mobileMode === 'rescan' ? '补扫这一张' : mobileMode === 'late' ? '补交卷' : '学生卷'}</h2>
+          <p>仅在可信局域网使用，照片明文传输。请按页序上传，双面按正、背交替。</p>
+          {modalError && <p role="alert" className="rounded-lg bg-red-50 p-2 text-xs text-red-700">{modalError}</p>}
+          {mobile ? <><img src={mobile.qr} alt="上传二维码" className="mx-auto h-40 w-40"/>
+            <p>已收到 {mobile.count} 面</p></> : '正在准备接收…'}
+          <button type="button" disabled={mobileBusy}
+            onClick={() => { setMobileMode(null); setMobile(null); }}
+            className="rounded-lg border border-slate-300 px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50">
+            取消
+          </button>
+          <button type="button" disabled={mobileBusy || !mobile?.count}
+            onClick={() => void handleMobileCollect()}
+            className="ml-6 rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-40">
+            结束接收并导入
+          </button>
+        </div>
+      </div>}
 
       {/* Student Submission Image Preview Modal */}
       {currentSheet && activeRoom && (

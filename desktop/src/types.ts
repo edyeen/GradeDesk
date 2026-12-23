@@ -456,6 +456,21 @@ export interface QuestionsState {
   confirmed_count: number;
 }
 
+export interface QuickAnswerRow {
+  id: string;
+  label: string;
+  type?: string;
+  answer?: string;
+  rubric?: string;
+  needs_context?: boolean;
+  confirmed?: boolean;
+}
+
+export interface QuestionDraft {
+  model: string;
+  data: Record<string, unknown>;
+}
+
 // ── Step 3 ──
 
 export interface PendingRow {

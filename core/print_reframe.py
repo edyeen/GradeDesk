@@ -76,6 +76,15 @@ def print_frames(project,bid,side):
     return project.get('batch_print_frames',{}).get(bid,{}).get(str(side),{})
 
 
+def _mm_text(values):
+    try:
+        if values and len(values) == 2:
+            return f'{float(values[0]):.1f} × {float(values[1]):.1f} mm'
+    except (TypeError, ValueError):
+        pass
+    return '未知'
+
+
 def student_projection(run, sheet, side, paper):
     """Reuse this sheet's verified template-to-scan transform, including feed skew."""
     key = str(side)
@@ -84,6 +93,7 @@ def student_projection(run, sheet, side, paper):
             or not reg.get('accepted') or reg.get('mode') == 'ai_local'
             or reg.get('print_frame') or not run.get('review_pages', {}).get(key)):
         raise ValueError('缺少已核验的学生原卷定位。请在第 3 步检查这张原卷的页序和对齐状态。')
+    scan = None
     try:
         scan = sheet['pages'][sheet['mapping'].index(side)]
         sw, sh = reg.get('target_size') or reg['scan_size']
@@ -109,7 +119,11 @@ def student_projection(run, sheet, side, paper):
             raise ValueError
         return matrix.tolist()
     except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError, OverflowError):
-        raise ValueError('扫描纸面与输出尺寸不符或定位异常，请核对第 5 步的输出纸型和原卷边缘。') from None
+        scan_size = (scan.get('scan_mm') or scan.get('pdf_mm')) if isinstance(scan, dict) else None
+        raise ValueError(
+            f'扫描纸面与输出尺寸不符或定位异常：实扫尺寸 {_mm_text(scan_size)} / '
+            f'当前输出纸型 {_mm_text(paper)}，请核对第 5 步的输出纸型和原卷边缘。'
+        ) from None
 
 
 def sheet_projection(template, run, sheet, side, paper, card_mode, frame, template_key=None):

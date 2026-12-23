@@ -38,7 +38,7 @@ from core.review_journal import db as journal_db, record as record_journal
 from core.scorecard import render as render_scorecard
 from core.stat_sheet import ReportOptions, write_report
 from core.report_background import aligned_candidates, needs_background, report_templates
-from server.workflow_ops import _checkpoint
+from server.workflow_ops import _checkpoint, capture
 
 
 def _device_settings(session):
@@ -1097,12 +1097,118 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     return {'path': str(target)}
 
 
-def paper_setup(session,action,side,path,batch_id):
+def _reframe_sample(session, side, path, batch_id, sample_no, numbers, scan, scan_mode):
+    """Resolve selected sheet numbers and fit one sample of the same print run."""
+    from core.app_state import invalidate_print_jobs
+    from core.engine import load_pages
+    from core.print_reframe import batch_sheets, fit_print_sheet, print_frames, sample_overlay, selected_sheets, update_print_frames
+    with session._lock:
+        project = session.project
+        paper = project['settings'].get('paper') or session.equipment['paper']
+        if not batch_id or not 1 <= side <= len(project['blank']):
+            raise ValueError('请选择作业批次和纸面。')
+        available = batch_sheets(project, batch_id, side)
+        chosen = selected_sheets(numbers, available)
+        template = project['blank'][side - 1]
+        questions = [q for q in project.get('questions', []) if q['page'] == side]
+        if scan:
+            read = lambda: capture(session, paper, False, scan_mode)
+        elif path:
+            target = Path(path).expanduser()
+            if not target.is_file():
+                raise FileNotFoundError(f'找不到文件：{target}')
+            read = lambda: load_pages(path)
+        elif sample_no:
+            choice = selected_sheets(sample_no, available)
+            if len(choice) != 1 or choice[0] not in chosen:
+                raise ValueError('样张只选一个编号，且应属于这次校准的原纸。')
+            sheet = available[choice[0]]
+            read = lambda: [sheet['pages'][sheet['mapping'].index(side)]]
+        else:
+            raise ValueError('请选择样张来源：扫描一张、导入一页或沿用已扫描原卷。')
+    pages = read()
+    if len(pages) != 1:
+        raise ValueError('只需要一张样卷的这一面；请只扫描或导入一页。')
+    frame = fit_print_sheet(template, pages[0], paper, questions)
+    overlay = sample_overlay(template, pages[0], frame)
+    return frame, overlay, chosen, paper
+
+
+def paper_setup(session, action, side, path, batch_id, *, numbers='', sample_no='', scan=False, scan_mode=None):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
-    from core.print_reframe import batch_frame,batch_sheets,update_print_frames,match_student_sheets
+    from core.print_reframe import batch_frame,batch_sheets,print_frames,selected_sheets,update_print_frames,match_student_sheets
     if action != 'student' and side not in (1,2):
         raise ValueError('请选择正面或背面。')
+    if action == 'reframe_info':
+        with session._lock:
+            project = session.project
+            paper = project['settings'].get('paper') or session.equipment['paper']
+            if not batch_id or not 1 <= side <= len(project['blank']):
+                raise ValueError('请选择作业批次和纸面。')
+            available = batch_sheets(project, batch_id, side)
+            frames = print_frames(project, batch_id, side)
+            trained = [f'{n:03d}' for n, s in available.items() if s.get('id') in frames]
+            batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
+            return {
+                'available': len(available),
+                'trained': trained,
+                'paper': list(paper),
+                'batch_name': (batch or {}).get('name', batch_id),
+            }
+    if action == 'reframe_preview':
+        frame, overlay, chosen, _ = _reframe_sample(
+            session, side, path, batch_id, sample_no, numbers, scan, scan_mode,
+        )
+        with session._lock:
+            session._reframe_frame = {
+                'batch_id': batch_id, 'side': side, 'numbers': chosen, 'frame': frame,
+            }
+        return {
+            'frame': frame,
+            'preview': 'data:image/png;base64,' + overlay['image'],
+            'numbers': chosen,
+        }
+    if action == 'reframe_apply':
+        frame = None
+        chosen = None
+        with session._lock:
+            cached = getattr(session, '_reframe_frame', None)
+            if cached and cached['batch_id'] == batch_id and cached['side'] == side:
+                frame = cached['frame']
+                chosen = cached['numbers']
+                session._reframe_frame = None
+        if frame is None:
+            frame, _, chosen, _ = _reframe_sample(
+                session, side, path, batch_id, sample_no, numbers, scan, scan_mode,
+            )
+        with session._lock:
+            update_print_frames(session.project, batch_id, side, chosen, frame)
+            from core.app_state import invalidate_print_jobs
+            invalidate_print_jobs(session.project, batch_ids={batch_id}, faces={side},
+                                  reason='已按本次印刷样张重新对齐套印')
+            _checkpoint(session)
+            return {
+                'message': f'已更新 {len(chosen)} 张原卷的套印位置，原批改与审核不变。',
+                'print': get_print_state(session, batch_id),
+                'state': session.state_summary(),
+            }
+    if action == 'reframe_reset':
+        from core.app_state import invalidate_print_jobs
+        with session._lock:
+            project = session.project
+            available = batch_sheets(project, batch_id, side)
+            chosen = selected_sheets(numbers, available)
+            session._reframe_frame = None
+            update_print_frames(project, batch_id, side, chosen, None)
+            invalidate_print_jobs(project, batch_ids={batch_id}, faces={side},
+                                  reason='已恢复选中原纸的默认套印位置')
+            _checkpoint(session)
+            return {
+                'message': f'已将 {len(chosen)} 张原纸恢复为默认套印，批改与审核不变。',
+                'print': get_print_state(session, batch_id),
+                'state': session.state_summary(),
+            }
     with session._lock:
         project=session.project
         paper=project['settings'].get('paper') or session.equipment['paper']

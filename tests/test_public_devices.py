@@ -8,6 +8,7 @@ from core.device_help import AI_REQUEST, GUIDE
 from core.equipment import OPTIONS,can_print,can_scan,input_actions,preferences,update_actions
 from core.local_preferences import LocalPreferences
 from core.hanvon_stack import scan_stack
+from core.platform_utils import TOOL_DOWNLOAD_PAGES, open_download_page
 
 
 class PublicDeviceTests(unittest.TestCase):
@@ -60,3 +61,16 @@ class PublicDeviceTests(unittest.TestCase):
         self.assertIn('[品牌和完整型号]',AI_REQUEST)
         self.assertNotIn('sk-',AI_REQUEST)
         self.assertNotIn('Users',AI_REQUEST)
+
+    def test_tool_download_pages_only_open_official_links(self):
+        self.assertEqual(TOOL_DOWNLOAD_PAGES, {
+            'sumatra': 'https://www.sumatrapdfreader.org/download-free-pdf-viewer',
+            'naps2': 'https://www.naps2.com/download',
+        })
+        with patch('core.platform_utils.open_path') as opened:
+            for target, url in TOOL_DOWNLOAD_PAGES.items():
+                open_download_page(target)
+                opened.assert_called_with(url)
+            with self.assertRaises(ValueError):
+                open_download_page('https://example.com')
+            self.assertEqual(opened.call_count, 2)

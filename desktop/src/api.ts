@@ -20,7 +20,9 @@ import type {
   ModelSettings,
   NormBox,
   PrintState,
+  QuestionDraft,
   QuestionsState,
+  QuickAnswerRow,
   RecentProject,
   ReviewRunDetail,
   ReviewState,
@@ -38,6 +40,12 @@ const TOKEN_STORAGE_KEY = 'gradedesk_local_token';
 let cachedConfig: BackendConfig | null = null;
 
 export type ScanMode = 'flatbed' | 'feeder' | 'feeder_duplex';
+
+export const TOOL_DOWNLOAD_URLS = {
+  sumatra: 'https://www.sumatrapdfreader.org/download-free-pdf-viewer',
+  naps2: 'https://www.naps2.com/download',
+} as const;
+export type ToolDownloadTarget = keyof typeof TOOL_DOWNLOAD_URLS;
 
 /** A named NAPS2 profile can keep its own source by omitting scan_mode. */
 export function singleScanSources(platform: SystemInfo['platform'], profile?: string) {
@@ -158,6 +166,19 @@ export function mediaUrl(
   return `${config.url}/api/media/${kind}/${index}${qs ? `?${qs}` : ''}`;
 }
 
+export function lateMediaUrl(
+  config: BackendConfig,
+  paperIndex: number,
+  pageIndex: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/late/${paperIndex}/${pageIndex}${qs ? `?${qs}` : ''}`;
+}
+
 export function submissionMediaUrl(
   config: BackendConfig,
   subIndex: number,
@@ -246,6 +267,11 @@ export const api = {
   detectDevices: () => request<DeviceDetection>('/api/system/devices/detect', { method: 'POST' }),
   openPath: (path: string) => request<{ ok: boolean }>('/api/system/open-path', { method: 'POST', body: JSON.stringify({ path }) }),
   openPrintSettings: () => request<{ ok: boolean }>('/api/system/open-print-settings', { method: 'POST' }),
+  openDownloadPage: (target: ToolDownloadTarget) =>
+    request<{ ok: boolean }>('/api/system/open-download', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
   systemLogs: (lines = 200) => request<LogsSnapshot>(`/api/system/logs?lines=${lines}`),
   diagnosticReport: (lines = 160) => request<{ report: string }>(`/api/system/logs/report?lines=${lines}`),
   openLogDir: () => request<{ ok: boolean; log_dir: string }>('/api/system/logs/open', { method: 'POST' }),
@@ -427,6 +453,27 @@ export const api = {
     ),
   approveLayout: () =>
     request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/approve-layout', { method: 'POST' }),
+  parseQuickAnswers: (pasted: string) =>
+    request<{ parsed: number; items: QuickAnswerRow[] }>('/api/questions/quick-answers', {
+      method: 'POST',
+      body: JSON.stringify({ pasted, preview: true }),
+    }),
+  saveQuickAnswers: (items: QuickAnswerRow[], overwrite: boolean) =>
+    request<{ filled: number; skipped: number; questions: QuestionsState; state: WorkspaceState }>(
+      '/api/questions/quick-answers',
+      { method: 'POST', body: JSON.stringify({ items, overwrite }) },
+    ),
+  getQuestionDrafts: () => request<{ items: QuestionDraft[] }>('/api/questions/drafts'),
+  startSupplement: (questionIds: string[]) =>
+    request<TaskSnapshot>('/api/questions/supplement', {
+      method: 'POST',
+      body: JSON.stringify({ question_ids: questionIds }),
+    }),
+  recognizeQuestions: (questionIds: string[]) =>
+    request<TaskSnapshot>('/api/questions/recognize', {
+      method: 'POST',
+      body: JSON.stringify({ question_ids: questionIds }),
+    }),
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
@@ -452,6 +499,29 @@ export const api = {
       '/api/batches/pending/commit',
       { method: 'POST', body: JSON.stringify(body) },
     ),
+  clearSubmissionGrade: (batchId: string, subIndex: number) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>(
+      `/api/batches/${batchId}/submissions/${subIndex}/clear-grade`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  rescanSubmission: (batchId: string, subIndex: number, body: { scan_mode?: ScanMode; paths?: string[]; is_photos?: boolean }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>(
+      `/api/batches/${batchId}/submissions/${subIndex}/rescan`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  latePreview: (batchId: string, body: { scan?: boolean; scan_mode?: ScanMode; paths?: string[]; is_photos?: boolean }) =>
+    request<{ batch_id: string; count: number; names: string[]; rows: { name: string; mapping: number[] }[] }>(
+      `/api/batches/${batchId}/late/preview`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  cancelLatePreview: (batchId: string) =>
+    request<{ ok: boolean }>(`/api/batches/${batchId}/late/preview`, { method: 'DELETE' }),
+  lateCommit: (batchId: string) =>
+    request<{ batches: BatchesState; state: WorkspaceState; ids: number[] }>(
+      `/api/batches/${batchId}/late/commit`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
   setBatchClass: (batchId: string, class_id: string) =>
     request<{ restored: boolean; batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/class`, {
       method: 'POST',
@@ -467,11 +537,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ assignments, absent_student_ids }),
     }),
-  startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
+  startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean; only_ids?: number[] }) =>
     request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
   startGradeBatch: (
     batchId: string,
-    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string },
+    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string; only_ids?: number[] },
   ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 4
@@ -555,9 +625,26 @@ export const api = {
     request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
       method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
-  paperSetup: (action: string, side: number, batch_id: string, path?: string | null) =>
-    request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {
-      method: 'POST', body: JSON.stringify({action,side,batch_id,path}),
+  paperSetup: (
+    action: string,
+    side: number,
+    batch_id: string,
+    path?: string | null,
+    extra?: { numbers?: string; sample_no?: string; scan?: boolean; scan_mode?: ScanMode },
+  ) =>
+    request<{
+      message?: string;
+      print?: PrintState;
+      state?: WorkspaceState;
+      available?: number;
+      trained?: string[];
+      paper?: [number, number];
+      batch_name?: string;
+      frame?: Record<string, unknown>;
+      preview?: string;
+      numbers?: number[];
+    }>('/api/print/paper-setup', {
+      method: 'POST', body: JSON.stringify({action,side,batch_id,path,...extra}),
     }),
   calibrationProbe: (direct_print: boolean) =>
     request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),

@@ -95,3 +95,27 @@ class PaperOutput(unittest.TestCase):
             self.assertTrue(all(x['region_stale'] for x in rows))
             with self.assertRaises(ValueError):
                 update_question(sess,'Q',dict(write_box=box,sync_marks_only=True))
+
+    def test_sync_marks_move_preserves_reading_geometry(self):
+        from server.session import WorkspaceSession
+        from server.workflow_ops import update_question
+        sess=WorkspaceSession()
+        q=dict(id='Q',page=1,answer_slot=1,write_box=[.20,.30,.28,.34],
+               read_region=[.19,.29,.90,.35],choice_slot_box=[.21,.305,.27,.335],
+               slot_box=[.20,.30,.28,.34],ink_row_y=.32)
+        row=dict(id='Q',page=1,verdict='correct',reviewed=True,transcription='A',
+                 answer_slot=1,slot_box=[.20,.30,.28,.34])
+        sess.project=dict(questions=[q],revision=1,submissions=[dict(batch_id='a')],
+                          runs=[dict(revision=1,submission=0,coordinate_space='template',results=[row])])
+        with (patch('server.workflow_ops._checkpoint'),patch('server.workflow_ops.get_questions_state'),
+              patch.object(sess,'state_summary')):
+            update_question(sess,'Q',dict(write_box=[.21,.305,.29,.345],sync_marks_only=True))
+        self.assertEqual(q['read_region'],[.20,.295,.91,.355])
+        self.assertEqual(q['choice_slot_box'],[.22,.31,.28,.34])
+        self.assertEqual(q['slot_box'],[.21,.305,.29,.345])
+        self.assertAlmostEqual(q['ink_row_y'],.325)
+        self.assertEqual(row['transcription'],'A')
+        self.assertEqual(row['verdict'],'correct')
+        self.assertEqual(row['mark_box'][2:],[.29,.345])
+        self.assertEqual(row['slot_box'],[.21,.305,.29,.345])
+        self.assertEqual(q['region_version'],1)
