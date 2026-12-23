@@ -14,21 +14,72 @@ def seed_layout(questions):
             if 'ink_row_y' in q:q['ink_row_y']=ink_row_center(q)
     return questions
 
+def _shift_box(box, dx, dy):
+    if not valid_box(box):
+        return None
+    out = [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy]
+    if not valid_box(out):
+        return None
+    return [round(float(x), 5) for x in out]
+
+
+def _is_translation(old, new):
+    """Only a pure move keeps the printed anchor's reading geometry valid."""
+    return (abs((new[2] - new[0]) - (old[2] - old[0])) <= .003
+            and abs((new[3] - new[1]) - (old[3] - old[1])) <= .003)
+
+
+def translate_box_dependents(q, old_box, new_box):
+    """Shift derived reading windows by the same delta as a moved answer box.
+
+    read_region, choice_slot_box, slot_box and ink_row_y encode where the
+    student's writing is expected relative to the printed answer box. Dropping
+    them on a move narrows the read window and turns real answers into 未作答.
+    """
+    dx, dy = new_box[0] - old_box[0], new_box[1] - old_box[1]
+    read = _shift_box(q.get('read_region'), dx, dy)
+    if read:
+        q['read_region'] = read
+    else:
+        q.pop('read_region', None)
+    for field in ('choice_slot_box', 'slot_box'):
+        shifted = _shift_box(q.get(field), dx, dy)
+        if shifted:
+            q[field] = shifted
+        else:
+            q.pop(field, None)
+    value = q.get('ink_row_y')
+    if type(value) in (int, float):
+        moved = value + dy
+        if 0 <= moved <= 1:
+            q['ink_row_y'] = round(float(moved), 5)
+        else:
+            q.pop('ink_row_y', None)
+    q['anchor'] = [(new_box[0] + new_box[2]) / 2, (new_box[1] + new_box[3]) / 2]
+
+
 def apply_manual_box(q, key, box, *, keep_read_region=False):
     """Apply a manually adjusted question box and clear stale auto-detected sub-regions."""
+    old = q.get(key) if valid_box(q.get(key)) else None
     if box is None:
         q.pop(key, None)
     else:
         q[key] = [round(float(x), 5) for x in box]
-    if not keep_read_region and key != 'number_bbox':
-        q.pop('read_region', None)
+    moved = False
+    if key == 'write_box' and old and valid_box(q.get('write_box')) and _is_translation(old, q['write_box']):
+        translate_box_dependents(q, old, q['write_box'])
+        moved = True
+    if not moved:
+        if not keep_read_region and key != 'number_bbox':
+            q.pop('read_region', None)
+        if key == 'write_box':
+            q.pop('choice_slot_box', None)
+            q.pop('ink_row_y', None)
+            q.pop('slot_box', None)
     q['layout_source'] = 'manual'
     q['layout_confirmed'] = True
     q.pop('auto_layout_note', None)
     if key == 'write_box':
-        q.pop('choice_slot_box', None)
-        q.pop('ink_row_y', None)
-        q.pop('slot_box', None)
         if valid_box(q.get('write_box')):
             b = q['write_box']
             q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]

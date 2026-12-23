@@ -20,8 +20,14 @@ def subprocess_window_kwargs():
     return {'creationflags': flag} if flag else {}
 
 
+TOOL_DOWNLOAD_PAGES = {
+    'sumatra': 'https://www.sumatrapdfreader.org/download-free-pdf-viewer',
+    'naps2': 'https://www.naps2.com/download',
+}
+
+
 def open_path(path):
-    """Open a file or folder with the OS default viewer."""
+    """Open a file, folder, or URL with the OS default handler."""
     target = str(path)
     if is_windows():
         os.startfile(target)
@@ -31,6 +37,14 @@ def open_path(path):
     if not executable:
         raise OSError(f'找不到系统打开程序：{opener}')
     subprocess.Popen([executable, target])
+
+
+def open_download_page(target):
+    """Open the official download page for an optional local helper tool."""
+    url = TOOL_DOWNLOAD_PAGES.get(target)
+    if not url:
+        raise ValueError('未知的下载页面')
+    open_path(url)
 
 
 def open_print_settings():

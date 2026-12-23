@@ -17,6 +17,8 @@ import {
 import type { BackendConfig, SetupState, SubjectSettings, SystemInfo, TaskSnapshot, WorkspaceState } from '../types';
 
 interface Step1SetupViewProps {
+  task: TaskSnapshot | null;
+  onTaskChange: (task: TaskSnapshot | null) => void;
   backend: BackendConfig;
   info: SystemInfo;
   state: WorkspaceState;
@@ -27,6 +29,8 @@ interface Step1SetupViewProps {
 }
 
 export function Step1SetupView({
+  task,
+  onTaskChange,
   backend,
   info,
   state,
@@ -50,8 +54,8 @@ export function Step1SetupView({
   const [scanDuplex, setScanDuplex] = useState(false);
   const driverHint = scanHint(info.platform, state.devices, scanDuplex);
   const [scanMessage, setScanMessage] = useState('');
-  const [task, setTask] = useState<TaskSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const source = paperSource(setup);
   const sourceLabel = setup?.card_mode ? '空白卡' : paperSources.find((item) => item.id === source)!.label;
   const unavailable = !setup || busy || !!task || savingSource;
@@ -362,8 +366,8 @@ export function Step1SetupView({
     setError(null);
     try {
       const started = await api.startAnalyze({ instructions, ...answerOptions(source) });
-      setTask(started);
-      const finalSnap = await subscribeTask<{ question_count?: number }>(started.id, (snap) => setTask(snap));
+      onTaskChange(started);
+      const finalSnap = await subscribeTask<{ question_count?: number }>(started.id, (snap) => onTaskChange(snap));
       if (finalSnap.status === 'done') {
         const fresh = await api.projectState();
         onStateChange(fresh);
@@ -378,7 +382,7 @@ export function Step1SetupView({
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      setTask(null);
+      onTaskChange(null);
     }
   }
 
@@ -417,16 +421,6 @@ export function Step1SetupView({
                 : '未配置（点击设置）'}
             </span>
           </button>
-          {state.project.counts.questions > 0 && (
-            <button
-              type="button"
-              onClick={() => onGoStep(1)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              前往第 2 步核对答案
-              <ArrowRight className="h-4 w-4" />
-            </button>
-          )}
           <button
             type="button"
             disabled={unavailable || !setup?.blank.length || (setup.card_mode&&!setup.context.some(p=>p.answer_key))}
@@ -436,6 +430,16 @@ export function Step1SetupView({
             {task ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
             {task ? '正在识别…' : setup?.card_mode ? (setup.context.some(p=>p.teacher_demo)?'识别示范卡答案':'识别参考答案') : source === 'student' ? 'AI 忽略学生笔迹并解题' : 'AI 识别题目与答案'}
           </button>
+          {state.project.counts.questions > 0 && (
+            <button
+              type="button"
+              onClick={() => onGoStep(1)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E232B] px-3.5 py-2 text-sm font-medium text-white hover:bg-[#163F45]"
+            >
+              第 2 步核对答案
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 

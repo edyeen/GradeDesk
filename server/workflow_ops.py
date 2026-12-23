@@ -68,6 +68,10 @@ def _checkpoint(session):
     return session.checkpoint()
 
 
+def _paper(session):
+    return session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
+
+
 def _same_project_target(session, target_project, target_gen: int, target_pid: str) -> bool:
     return session.same_project_target(target_project, target_gen, target_pid)
 
@@ -929,6 +933,274 @@ def _pdf_staging(session, token):
             session._pdf_import = None
 
 
+def _answer_pages(project):
+    from core.reference_pair import answer_source_pages
+    source = answer_source_pages(copy.deepcopy(project['blank']))
+    for i, page in enumerate(source, 1):
+        page['tag'] = f'空白卷第{i}页'
+    for i, page in enumerate(copy.deepcopy(project.get('context', [])), 1):
+        page['tag'] = f'电子参考答案{i}（仅供匹配）' if page.get('answer_key') else f'补充资料{i}（不是题目）'
+        source.append(page)
+    return source
+
+
+def quick_answers(session, *, pasted: str = '', items: list[dict] | None = None,
+                  preview: bool = False, overwrite: bool = False):
+    """Zero-network smart paste and batch answer entry for Step 2."""
+    from core.card_layout import default_card_rubric, parse_pasted_answers
+    with session._lock:
+        qs = session.project.get('questions', [])
+        if not qs:
+            raise ValueError('请先在第 1 步识别题目或新增题目。')
+        proxies = copy.deepcopy(qs)
+        parsed = 0
+        if pasted and pasted.strip():
+            parsed = parse_pasted_answers(pasted, proxies)
+            if not parsed:
+                raise ValueError('未能解析出对应题号，请按「1-5 ABCDE」或「1.A  2.B  6.town」格式粘贴。')
+        if preview:
+            return {
+                'parsed': parsed,
+                'items': [{k: q.get(k, '') for k in ('id', 'label', 'type', 'answer', 'rubric', 'needs_context', 'confirmed')}
+                          for q in proxies],
+            }
+        session._ensure_no_active_project_task('快速录入答案')
+        by_id = {str(q['id']): q for q in proxies}
+        for row in items or []:
+            q = by_id.get(str(row.get('id', '')))
+            if q is None:
+                continue
+            for key in ('label', 'type', 'answer', 'rubric'):
+                if key in row:
+                    q[key] = str(row[key] or '').strip()
+        updates = []
+        filled = 0
+        skipped = 0
+        blank_count = len(session.project.get('blank', []))
+        for orig in qs:
+            q = by_id.get(str(orig['id']))
+            if q is None:
+                continue
+            updated = copy.deepcopy(orig)
+            for key in ('label', 'type', 'answer', 'rubric'):
+                if key in q:
+                    updated[key] = str(q.get(key, '') or '').strip()
+            old_answer = str(orig.get('answer', '') or '').strip()
+            answer = str(updated.get('answer', '') or '').strip()
+            if not overwrite and old_answer and answer != old_answer:
+                skipped += 1
+                continue
+            if answer:
+                if updated.get('omr_boxes'):
+                    letters = 'ABCDEFGH'[:len(updated['omr_boxes'])]
+                    clean = ''.join(sorted({c for c in answer.upper() if c in letters}))
+                    if not clean:
+                        raise ValueError(f'第 {updated.get("label", updated["id"])} 题答案「{answer}」不在涂卡选项范围内。')
+                    updated['answer'] = clean
+                    updated['type'] = '涂卡多选' if len(clean) > 1 else '涂卡单选'
+                    answer = clean
+                if not updated.get('rubric'):
+                    updated['rubric'] = default_card_rubric(updated, answer)
+                if not updated.get('rubric'):
+                    raise ValueError(f'第 {updated.get("label", updated["id"])} 题缺少评分规则。')
+                updated['needs_context'] = False
+                updated.pop('context_note', None)
+                confirm_rubric(updated)
+                filled += 1
+            else:
+                updated['confirmed'] = False
+                updated['needs_context'] = True
+            if blank_count:
+                validate_questions({'questions': [updated]}, blank_count)
+            updates.append((orig, updated))
+        changed_ids = {
+            orig['id'] for orig, updated in updates
+            if orig.get('answer') != updated.get('answer') or orig.get('rubric') != updated.get('rubric')
+        }
+        runs = [r for r in session.project.get('runs', ())
+                if not r.get('comparison_only') and r.get('revision') == session.project.get('revision', 0)]
+        for orig, updated in updates:
+            orig.clear()
+            orig.update(updated)
+        if runs and changed_ids:
+            subs = session.project.get('submissions', ())
+            affected_batches = set()
+            for run in runs:
+                for row in run.get('results', ()):
+                    if row.get('id') in changed_ids:
+                        row['answer_stale'] = True
+                        sub_idx = run.get('submission')
+                        if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs):
+                            bid = subs[sub_idx].get('batch_id')
+                            if bid:
+                                affected_batches.add(bid)
+            if affected_batches:
+                invalidate_print_jobs(
+                    session.project, batch_ids=affected_batches,
+                    reason='参考答案已改，请重批后再打印',
+                )
+        elif not runs:
+            _invalidate(session)
+        _checkpoint(session)
+        return {
+            'filled': filled,
+            'skipped': skipped,
+            'questions': get_questions_state(session),
+            'state': session.state_summary(),
+        }
+
+
+def start_supplement_task(session, tasks, *, question_ids: list[str]):
+    """Answer only the selected pending questions using attached reference material."""
+    from core.answers import fill_missing_answers, needs_answer
+    from core.subjects import hint as subject_hint
+    with session._lock:
+        project = session.project
+        if not project.get('blank'):
+            raise ValueError('请先在第 1 步导入试题。')
+        if not project.get('context'):
+            raise ValueError('请先追加参考材料，再让 AI 补全选中缺答。')
+        allowed = {str(x) for x in question_ids}
+        targets = [q for q in project.get('questions', []) if q['id'] in allowed and needs_answer(q)]
+        if not targets:
+            raise ValueError('所选题目没有待补全的答案或评分规则。')
+        config = _answer_config(session)
+        validate_connection(config, '补答模型')
+        instructions = str(project.get('teacher_instructions', '')).strip() + subject_hint(project)
+        pages = _answer_pages(project)
+        targets = copy.deepcopy(targets)
+        target_project = project
+        target_gen = session.project_generation
+        target_pid = project_id(project)
+        rev = project.get('revision')
+
+    def work(report, cancel):
+        records = []
+        report('正在为选中题目补全参考答案与评分规则…', 0.2)
+        updates = fill_missing_answers(config, pages, targets, records.append, instructions)
+        if cancel.is_set():
+            return {'discarded': True}
+        with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                return {'discarded': True, 'reason': '项目已切换，补答结果未写入当前项目。'}
+            if session.project.get('revision') != rev:
+                raise ValueError('题目已变化，请重新选择缺答题目后再补答。')
+            session.project.setdefault('records', []).extend(records)
+            resolved = 0
+            for q in session.project.get('questions', []):
+                change = updates.get(q['id'])
+                if not change:
+                    continue
+                q.update(change)
+                if not q.get('needs_context'):
+                    resolved += 1
+            if resolved:
+                _invalidate(session)
+            _checkpoint(session)
+            return {'resolved': resolved, 'total': len(targets)}
+
+    return _submit_project_task(session, tasks, 'supplement', work)
+
+
+def start_recognize_question_task(session, tasks, *, question_ids: list[str]):
+    """Recognize selected questions' identity/answer/rubric and apply only to them."""
+    from core.single_question import recognize_questions
+    from core.subjects import hint as subject_hint
+    with session._lock:
+        project = session.project
+        if not project.get('blank'):
+            raise ValueError('请先在第 1 步导入试题。')
+        wanted = list(dict.fromkeys(str(x) for x in question_ids))
+        targets = [q for q in project.get('questions', []) if q['id'] in wanted]
+        if not targets:
+            raise ValueError('请先选中要重新识别的题目。')
+        config = _answer_config(session)
+        validate_connection(config, '单题识别模型')
+        all_pages = _answer_pages(project)
+        sides = {int(q.get('page', 1)) for q in targets}
+        primary = [p for side in sorted(sides) for p in all_pages if p.get('tag') == f'空白卷第{side}页']
+        context = [p for p in all_pages if p.get('tag', '').startswith(('电子参考答案', '补充资料'))]
+        pages = (primary or all_pages[:1]) + context[:max(0, 8 - len(primary or all_pages[:1]))]
+        instructions = str(project.get('teacher_instructions', '')).strip() + subject_hint(project)
+        targets = copy.deepcopy(targets)
+        target_project = project
+        target_gen = session.project_generation
+        target_pid = project_id(project)
+        rev = project.get('revision')
+
+    def work(report, cancel):
+        records = []
+        report(f'正在重新识别选中的 {len(targets)} 道题的题号、题干、参考答案与评分规则…', 0.2)
+        proposals = recognize_questions(config, targets, pages, records.append, instructions)
+        if cancel.is_set():
+            return {'discarded': True}
+        with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                return {'discarded': True, 'reason': '项目已切换，识别结果未写入当前项目。'}
+            if session.project.get('revision') != rev:
+                raise ValueError('题目已变化，请重新选中后再识别。')
+            session.project.setdefault('records', []).extend(records)
+        applied = apply_recognized_questions(session, proposals)
+        return {'updated': applied['updated'], 'ids': applied['ids'], 'items': proposals}
+
+    return _submit_project_task(session, tasks, 'recognize_question', work)
+
+
+def apply_recognized_questions(session, items: list[dict]):
+    """Apply recognized patches only to the selected questions; check all IDs before writing."""
+    from core.single_question import ID_PATTERN, clean_id
+    with session._lock:
+        project = session.project
+        qs = project.get('questions', [])
+        by_id = {q['id']: q for q in qs}
+        prepared = []
+        seen_sources = set()
+        new_ids = set()
+        for entry in items:
+            qid = str(entry.get('question_id') or '')
+            patch = entry.get('patch') or {}
+            if qid not in by_id or qid in seen_sources:
+                raise ValueError('识别结果中的题目与当前题目列表不匹配，请重新识别。')
+            seen_sources.add(qid)
+            final_id = clean_id(patch.get('id'), qid)
+            if final_id != qid:
+                if not ID_PATTERN.fullmatch(final_id):
+                    raise ValueError('题目 ID 格式无效。')
+                if final_id in new_ids or (final_id in by_id and final_id not in seen_sources):
+                    raise ValueError(f'题目 ID「{final_id}」已存在或重复，请重新识别。')
+                referenced = any(
+                    any(row.get('id') == qid for row in run.get('results', ()))
+                    for run in project.get('runs', ())
+                )
+                if referenced:
+                    raise ValueError('已有批改结果引用部分题目的 ID，请先清除相关批改结果，再修改 ID。')
+            new_ids.add(final_id)
+            content = {k: patch[k] for k in ('group', 'label', 'type', 'prompt', 'answer', 'rubric', 'context_note', 'needs_context')
+                       if k in patch}
+            prepared.append((qid, final_id, content))
+    final_ids = []
+    for qid, final_id, content in prepared:
+        if content:
+            update_question(session, qid, content)
+        with session._lock:
+            target = next((q for q in session.project.get('questions', []) if q['id'] == qid), None)
+            if target is None:
+                raise ValueError('找不到要修改的题目。')
+            if final_id != qid:
+                target['id'] = final_id
+                session.dirty = True
+                _checkpoint(session)
+        final_ids.append(final_id)
+    with session._lock:
+        return {'updated': len(final_ids), 'ids': final_ids,
+                'questions': get_questions_state(session), 'state': session.state_summary()}
+
+
+def get_question_drafts(session):
+    with session._lock:
+        return {'items': copy.deepcopy(session.project.get('drafts', []))}
+
+
 def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
                   duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
                   class_id: str | None = None, progress=None, import_id: str | None = None):
@@ -1198,6 +1470,158 @@ def capture(session,paper,duplex,scan_mode=None):
     # Drivers can still return valid pages after a stop, even during PDF decoding.
     if event.is_set():raise ValueError(str(ScanStopped()))
     return pages
+
+
+def clear_submission_grade(session, batch_id: str, sub_index: int):
+    """Clear only one sheet's current grading state so it can be rescanned or regraded."""
+    from core.app_state import invalidate_print_jobs
+    with session._lock:
+        session._ensure_no_active_project_task('清除该份批改结果')
+        project = session.project
+        subs = project.get('submissions', [])
+        if not (0 <= sub_index < len(subs)) or subs[sub_index].get('batch_id') != batch_id:
+            raise FileNotFoundError('找不到这份学生作业。')
+        rev = project.get('revision')
+        cleared = 0
+        for run in project.get('runs', []):
+            if (run.get('submission') == sub_index and run.get('revision') == rev
+                    and not run.get('comparison_only')):
+                run['comparison_only'] = True
+                run['cleared_for_rescan'] = True
+                cleared += 1
+        if not cleared:
+            raise ValueError('这份作业没有可清除的批改结果。')
+        invalidate_print_jobs(project, batch_ids={batch_id}, reason='单份批改结果已清除，需重新打印')
+        _checkpoint(session)
+    return {'batches': get_batches_state(session), 'state': session.state_summary()}
+
+
+def rescan_submission(session, batch_id: str, sub_index: int, *, scan_mode: str | None = None,
+                      paths: list[str] | None = None, is_photos: bool = False):
+    """Replace one ungraded sheet with a fresh scan, keeping paper number and roster binding."""
+    from core.duplex_order import check_stack_order
+    from core.scan_alignment import prepare_submission
+    from core.scan_size import replace_scan, scan_problem
+    with session._lock:
+        project = session.project
+        batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
+        if batch is None:
+            raise FileNotFoundError('找不到对应批次。')
+        subs = project.get('submissions', [])
+        if not (0 <= sub_index < len(subs)) or subs[sub_index].get('batch_id') != batch_id:
+            raise FileNotFoundError('找不到这份学生作业。')
+        sub = subs[sub_index]
+        if sub.get('excluded') or sub_index in latest_runs(project, batch_id):
+            raise ValueError('仅可替换未批改或批改失败的纸张，已完成的结果不会被覆盖。')
+        count = len(sub.get('pages', []))
+        if count not in (1, 2):
+            raise ValueError('仅支持单张纸的单面或双面补扫。')
+        paper = _paper(session)
+        blank = copy.deepcopy(project.get('blank', []))
+        questions = copy.deepcopy(project.get('questions', []))
+    duplex = count == 2
+    if paths:
+        from core.equipment import photo_order, read_photos
+        if is_photos:
+            if any(str(p).lower().endswith('.pdf') for p in paths):
+                raise ValueError('照片与 PDF 请分开导入。')
+            pages = read_photos(photo_order(paths), paper)
+        else:
+            pages = [p for _, group in _student_files(paths) for p in group]
+    else:
+        pages = capture(session, paper, duplex, scan_mode)
+    if len(pages) != count:
+        raise ValueError('补扫张数不符。原扫描未变。')
+    if issue := scan_problem(pages):
+        raise ValueError(issue + '原扫描未变。')
+    if duplex and len(blank) == 2:
+        pages = check_stack_order(blank + pages, lambda _: None)[2:]
+    if len(blank) == count and not scan_problem(blank, teacher=True):
+        try:
+            prepare_submission(blank, dict(pages=pages, mapping=list(range(1, count + 1))), questions,
+                               lambda msg: setattr(session, 'scan_message', '补扫核对 · ' + msg))
+        except ValueError as exc:
+            raise ValueError(f'补扫卷未通过题面检查，原扫描未变。{exc}') from exc
+    with session._lock:
+        if session.project is not project or _paper(session) != paper:
+            raise ValueError('项目或纸型已变化，请重新补扫。')
+        replace_scan(project, sub_index, pages)
+        _checkpoint(session)
+    return {'batches': get_batches_state(session), 'state': session.state_summary()}
+
+
+def late_preview(session, batch_id: str, *, scan: bool = False, scan_mode: str | None = None,
+                 paths: list[str] | None = None, is_photos: bool = False):
+    """Load or scan late submissions and hold them for confirmation; never commit yet."""
+    from core.duplex_order import check_stack_order
+    from core.equipment import photo_order, read_photos
+    from core.late_work import make_papers
+    with session._lock:
+        project = session.project
+        batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
+        if batch is None:
+            raise FileNotFoundError('找不到对应批次。')
+        qs = project.get('questions', [])
+        if not qs or not all(q.get('confirmed') and valid_box(q.get('write_box')) for q in qs):
+            raise ValueError('请先核对原作业的答案和题框。')
+        paper = _paper(session)
+        blank = project.get('blank', [])
+        duplex = len(blank) == 2 and not batch.get('booklet')
+        booklet_mapping = batch.get('booklet_mapping') or []
+    if scan:
+        pages = capture(session, paper, duplex, scan_mode)
+    else:
+        paths = paths or []
+        if not paths:
+            raise ValueError('请选择补交卷 PDF 或图片。')
+        if is_photos:
+            if any(str(p).lower().endswith('.pdf') for p in paths):
+                raise ValueError('照片与 PDF 请分开导入。')
+            pages = read_photos(photo_order(paths), paper)
+        elif batch.get('booklet') and any(str(p).lower().endswith('.pdf') for p in paths):
+            if not all(str(p).lower().endswith('.pdf') for p in paths):
+                raise ValueError('请分别导入 PDF 和图片。')
+            groups = [load_pages(str(p)) for p in paths]
+            if not booklet_mapping or any(not g or len(g) % len(booklet_mapping) for g in groups):
+                raise ValueError('补交 PDF 页数未对齐，不能跨文件拼接。')
+            pages = [p for g in groups for p in g]
+        else:
+            pages = [p for _, group in _student_files(paths) for p in group]
+    if duplex:
+        pages = check_stack_order(pages, lambda msg: setattr(session, 'scan_message', msg))
+    with session._lock:
+        if session.project is not project:
+            raise ValueError('项目已切换，请重新导入补交卷。')
+        papers = make_papers(project, batch, pages, False)
+        session._late_preview = (batch_id, papers)
+    return {'batch_id': batch_id, 'count': len(papers),
+            'names': [p['name'] for p in papers],
+            'rows': [{'name': p['name'], 'mapping': list(p['mapping'])} for p in papers]}
+
+
+def cancel_late_preview(session, batch_id: str):
+    with session._lock:
+        pending = getattr(session, '_late_preview', None)
+        if pending and pending[0] == batch_id:
+            session._late_preview = None
+    return {'ok': True}
+
+
+def late_commit(session, batch_id: str):
+    """Append held late papers to the original batch; caller decides pairing and grading scope."""
+    from core.late_work import append_papers
+    with session._lock:
+        pending = getattr(session, '_late_preview', None)
+        if not pending or pending[0] != batch_id:
+            raise ValueError('没有待确认的补交卷，请重新导入。')
+        batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
+        if batch is None:
+            raise FileNotFoundError('找不到对应批次。')
+        papers = pending[1]
+        ids = append_papers(session.project, batch, papers, [], lambda: _checkpoint(session))
+        session._late_preview = None
+    return {'batches': get_batches_state(session), 'state': session.state_summary(), 'ids': ids}
+
 
 def _student_files(paths):
     """PDF 单独成组，连续选择的散页图片按一叠处理。"""
@@ -1490,7 +1914,8 @@ def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str], a
         return {'batches': get_batches_state(session), 'state': session.state_summary()}
 
 
-def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False, refresh_unlocked: bool = False):
+def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
+                         refresh_unlocked: bool = False, only_ids: list[int] | None = None):
     with session._lock:
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1501,8 +1926,10 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
         classroom = next((c for c in session.class_register.list(include_archived=True) if c['id'] == room_ref['id']), None)
         if classroom is None or not classroom.get('students'):
             raise ValueError('所选班级名单为空，请先导入学生名单。')
+        allowed = set(only_ids) if only_ids is not None else None
         entries = [(i, s) for i, s in roster_entries(session.project, batch_id)
-                   if not pairing_locked(s) and (refresh_unlocked or not s.get('student_id'))]
+                   if (allowed is None or i in allowed) and not pairing_locked(s)
+                   and (refresh_unlocked or not s.get('student_id'))]
         if not entries:
             raise ValueError('本批次没有待自动配对的试卷。')
         remote = None
@@ -1564,7 +1991,7 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
 
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                      submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True,
-                     question_id: str | None = None):
+                     question_id: str | None = None, only_ids: list[int] | None = None):
     if mode not in MODE_LABELS:
         raise ValueError('无效的批改模式。')
     with session._lock:
@@ -1598,11 +2025,18 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             session.project['layout_engine_version'] = 86
 
         if question_id is not None:
-            if full or submission_index is not None or not any(q['id']==question_id for q in qs):
+            if full or submission_index is not None or only_ids is not None or not any(q['id']==question_id for q in qs):
                 raise ValueError('请选择有效的单道题。')
             requested=[(i,r,{question_id}) for i,r in latest_runs(session.project,batch_id).items()
                        if not session.project['submissions'][i].get('excluded') and
                        any(v.get('id')==question_id and v.get('answer_stale') for v in r.get('results',()))]
+        elif only_ids is not None:
+            allowed = set(only_ids)
+            requested = [(i, old, targets) for i, old, targets in select_work(
+                session.project, batch_id, qs,
+                'card' if grader.get('_card_judge') else grader.get('_grading_mode'),
+                full=full,
+            ) if i in allowed]
         else:
             requested = list(select_work(
                 session.project, batch_id, qs,
@@ -2396,6 +2830,18 @@ def read_extra_media(session, kind: str, a: int, b: int | None = None):
             page_idx = b or 0
             if not (0 <= page_idx < len(pages)):
                 raise FileNotFoundError('找不到学生作业对应页面。')
+            entry = pages[page_idx]
+        elif kind == 'late':
+            pending = getattr(session, '_late_preview', None)
+            if not pending:
+                raise FileNotFoundError('找不到补交卷预览。')
+            papers = pending[1]
+            if not (0 <= a < len(papers)):
+                raise FileNotFoundError('找不到对应补交卷。')
+            pages = papers[a].get('pages', [])
+            page_idx = b or 0
+            if not (0 <= page_idx < len(pages)):
+                raise FileNotFoundError('找不到补交卷对应页面。')
             entry = pages[page_idx]
         elif kind in ('pending_front', 'pending_back'):
             pending = session.project.get('pending_scan') or {}
