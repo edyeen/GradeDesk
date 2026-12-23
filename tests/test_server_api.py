@@ -749,7 +749,12 @@ class AuditRegressionTests(unittest.TestCase):
         s, _ = _http_json(self.base_url, '/api/projects/new', method='POST', token=self.token)
         self.assertEqual(s, 200)
 
-        _, recent = _http_json(self.base_url, '/api/projects/recent', token=self.token)
+        from unittest.mock import patch
+        with patch.object(Path, 'home', return_value=Path(self.tmp.name)):
+            delivered = Path.home()/'纸羽作业'
+            delivered.mkdir()
+            (delivered/'other.gradedesk.json').write_text('{}',encoding='utf-8')
+            _, recent = _http_json(self.base_url, '/api/projects/recent', token=self.token)
         paths = [item['path'] for item in recent['items']]
         self.assertEqual(len(set(paths)), 2)
         answers = {

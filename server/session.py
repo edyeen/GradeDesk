@@ -133,6 +133,8 @@ class WorkspaceSession:
         base = Path(data_dir).resolve() if data_dir else register_path().parent
         base.mkdir(parents=True, exist_ok=True)
         self.data_dir = base
+        # Isolated workspaces must not discover assignments from the live teacher profile.
+        self._include_deliveries = data_dir is None or base == register_path().parent.resolve()
         self.class_register = ClassRegister(base / 'classrooms.sqlite3')
         self.local_preferences = LocalPreferences(base / 'local_preferences.json')
         self.recent_path = base / 'recent_projects.json'
@@ -471,7 +473,7 @@ class WorkspaceSession:
 
     def recent_projects(self):
         with self._lock:
-            return recent_history(self.recent_path)
+            return recent_history(self.recent_path, include_deliveries=self._include_deliveries)
 
     def draft_info(self):
         with self._lock:
