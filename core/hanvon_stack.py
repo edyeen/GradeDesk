@@ -36,12 +36,14 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
         raise ValueError('请在设备设置中重新选择 TWAIN 或 WIA 扫描仪。')
     source = 'glass' if flatbed else ('duplex' if duplex else 'feeder')
     is_hanvon = profile == HANVON_PROFILE
-    suffix = 'png' if is_hanvon else 'jpg'
+    suffix = 'jpg'
     args = [str(executable), '--noprofile', '--driver', driver, '--device', device,
             '--source', source, '--dpi', '300', '--bitdepth', 'color',
             '--pagesize', f'{paper[0]:g}x{paper[1]:g}mm']
     on_line=None
-    if not is_hanvon:
+    if is_hanvon:
+        args.extend(['--jpegquality', '95'])
+    else:
         args.extend(['--jpegquality', '92', '-v'])
         import re
         scanned_re=re.compile(r'Scanned page (\d+)\.')
@@ -129,7 +131,10 @@ def read_stack_pdf(path, duplex, progress):
             # Limit malformed/oversize PDF pages before allocating a raster.
             try:data=scan_jpeg(page)
             except Exception:data=None
-            if not data:data=page_raster(page,scan=True).tobytes('png')
+            if not data:
+                from core.image_store import encode_jpeg
+                pix=page_raster(page,scan=True)
+                data=encode_jpeg(Image.frombytes('RGB',(pix.width,pix.height),pix.samples))
             item = dict(name=f'整叠扫描第 {index+1} 面', image=base64.b64encode(data).decode(),
                         pdf_mm=[size.width*25.4/72,size.height*25.4/72])
             if index < (2 if duplex else 1) and not page.rotation and page.get_text().strip():

@@ -1,6 +1,6 @@
 """GradeDesk v0.1.0. No API credentials are persisted."""
 import base64, copy, io, json, math, time, urllib.request, urllib.error
-from core.image_store import image_base64, image_mime, pdf_image_bytes
+from core.image_store import encode_jpeg, image_base64, image_mime, pdf_image_bytes
 import fitz
 from PIL import Image, ImageOps
 from core.marks import CHECK_VERDICTS, DECIDED, init_mark,check_points,partial_slash_points,valid_box
@@ -143,9 +143,10 @@ def pdf_pages(data,name):
  if len(doc)>200:raise ValueError('每个PDF最多200页，请拆分文件')
  for n,pg in enumerate(doc):
   pix=page_raster(pg)
+  rgb=Image.frombytes('RGB',(pix.width,pix.height),pix.samples)
   from core.pdf_reference import extract_fields
   fields=extract_fields(pg)
-  result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pix.tobytes('png')).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
+  result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(encode_jpeg(rgb)).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
  return result
 
 def _open_image_bytes(data, path):
@@ -171,8 +172,7 @@ def load_pages(path):
  if im.width*im.height>64_000_000:raise ValueError('图片过大')
  im.thumbnail((3600,3600))
  im=ImageOps.exif_transpose(im).convert('RGB')
- o=io.BytesIO();im.save(o,format='PNG')
- return [{'image':base64.b64encode(o.getvalue()).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
+ return [{'image':base64.b64encode(encode_jpeg(im)).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
 
 def probe_key(config):
  from PIL import ImageDraw

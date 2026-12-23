@@ -9,6 +9,8 @@ def decode(page):
     return np.array(cached_rgb(page))
 
 def encode(a, name='已对齐页面'):
+    # Internal processing stays lossless; exact pixels are required by
+    # alignment, privacy masks, print-frame recovery and annotated overlays.
     f=io.BytesIO(); Image.fromarray(a).save(f,format='PNG',compress_level=2)
     return {'name':name,'image':base64.b64encode(f.getvalue()).decode(),'pdf_mm':None}
 

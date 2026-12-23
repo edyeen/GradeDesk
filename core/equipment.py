@@ -82,8 +82,9 @@ def photo_order(files):
 
 
 def read_photos(files,paper=None):
+    import base64
     from PIL import Image,ImageOps
-    from core.geometry import encode
+    from core.image_store import encode_jpeg
     import numpy as np
     pages=[]
     for i,path in enumerate(files,1):
@@ -93,7 +94,7 @@ def read_photos(files,paper=None):
             rgb=ImageOps.exif_transpose(image).convert('RGB')
             from core.mobile import correct_photo
             pixels=correct_photo(np.asarray(rgb),paper) if paper else np.asarray(rgb)
-            pages.append(encode(pixels,f'照片 {i}'))
+            pages.append({'name':f'照片 {i}','image':base64.b64encode(encode_jpeg(pixels)).decode(),'pdf_mm':None})
     return pages
 
 
