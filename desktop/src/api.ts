@@ -515,6 +515,10 @@ export const api = {
     request<{ path: string }>('/api/print/export-digital', { method: 'POST', body: JSON.stringify(body) }),
   startDigitalExport: (body: { batch_id: string; path: string; annotated: boolean; numbers?: string; open_after?: boolean }) =>
     request<TaskSnapshot>('/api/print/export-digital/start', { method: 'POST', body: JSON.stringify(body) }),
+  firstSheetProof: (batch_id: string, side: number, numbers: string, reverse: boolean) =>
+    request<{ sheet_no: number; image: string; crop_mm: number[] | null; calibrated: boolean }>('/api/print/proof', {
+      method: 'POST', body: JSON.stringify({batch_id, side, numbers, reverse}),
+    }),
   facePdfAction: (body: {
     numbers?: string;
     compensate?: boolean;
@@ -555,9 +559,9 @@ export const api = {
     request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
       method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
-  paperSetup: (action: string, side: number, batch_id: string, path?: string | null) =>
+  paperSetup: (action: string, side: number, batch_id: string, path?: string | null, crop_mm?: number[], numbers?: string) =>
     request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {
-      method: 'POST', body: JSON.stringify({action,side,batch_id,path}),
+      method: 'POST', body: JSON.stringify({action,side,batch_id,path,crop_mm,numbers}),
     }),
   calibrationProbe: (direct_print: boolean) =>
     request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),
