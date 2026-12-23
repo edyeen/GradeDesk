@@ -341,17 +341,21 @@ def apply_rubric(q,reading,score):
  if verdict=='partial' and not allows_partial(q):
   return dict(score,verdict='needs_review',reason='判为半对但评分规则未允许，请教师确认')
  if (verdict not in DECIDED or not q.get('confirmed') or q.get('needs_context')
-     or reading.get('uncertain') or reading.get('is_blank')
-     or score.get('meaning_correct') is not True or not allows_partial(q)):
+     or reading.get('uncertain') or reading.get('is_blank') or not allows_partial(q)):
   return score
  kind=q.get('type','')
- rubric=q.get('rubric','')
+ rubric=q.get('rubric') or q.get('answer') or ''
  error=score.get('grammar_error')
  if (not re.search(r'造句|问答|简答|中译英|翻译|开放|写作|作文|表达|仿写|改写|translation|short answer|open.ended',kind,re.I)
      or re.search(r'选择|判断|拼写|词形|英译中|英译汉',kind)
-     or not re.search(r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?\s*(?:给|判|计|算|得)?\s*(?:半对|半分|0\.5分)',rubric)
-     or not isinstance(error,str) or not re.search('[a-zA-Z]',error)
-     or error.strip() not in reading.get('transcription','')):
+     or not re.search(r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[\s，,]*(?:给|判|计|算|得)?\s*(?:半对|半分|0\.5分)',rubric)):
+  return score
+ if (score.get('meaning_correct') is not True or not isinstance(error,str)
+     or not re.search('[a-zA-Z]',error) or error.strip() not in (reading.get('transcription') or '')):
+  if verdict=='partial':
+   pending=dict(score,verdict='needs_review',reason='语法半对缺少内容达标依据或原答错误片段，请核对。')
+   pending.pop('score_ratio',None)
+   return pending
   return score
  return dict(score,verdict='partial',score_ratio=.5,
              reason='内容达标，原答「'+error.strip()+'」有语法错误，按规则给半对。'+score['reason'])

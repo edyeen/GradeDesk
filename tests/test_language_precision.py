@@ -38,6 +38,17 @@ class LanguagePrecisionTests(unittest.TestCase):
         self.assertEqual(apply_rubric(dict(QUESTION, rubric='不给半对'), reading,
                                       dict(score, verdict='partial'))['verdict'], 'needs_review')
 
+    def test_short_answer_grammar_and_incomplete_evidence(self):
+        q = dict(QUESTION, type='简答题', rubric='', answer='写出变化即可，若有语法错误，给半对。')
+        reading = dict(transcription='The roads is wider.')
+        score = dict(verdict='incorrect', meaning_correct=True, grammar_error='roads is', reason='主谓不一致')
+        result = apply_rubric(q,reading,score)
+        self.assertEqual((result['verdict'],result['score_ratio']),('partial',.5))
+        for change in (dict(grammar_error='roads are'),dict(meaning_correct=False),dict(grammar_error=None)):
+            row = apply_rubric(q,reading,dict(score,verdict='partial',score_ratio=.5,**change))
+            self.assertEqual(row['verdict'],'needs_review')
+            self.assertNotIn('score_ratio',row)
+
     def test_revision_evidence(self):
         insert = dict(revision='inserted', inserted_text='every', transcription='She reads every day.')
         self.assertEqual(revision_state(insert), 'inserted')
