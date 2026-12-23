@@ -444,6 +444,44 @@ export function Step3GradingView({
     }
   }
 
+  const [rescan, setRescan] = useState<{batch: string; index: number; id: string; side: number; token?: string; images?: string[]} | null>(null);
+  const target = rescan && rescan.batch === activeBatch?.id
+    ? activeBatch.submissions.find(s=>s.index===rescan.index && s.sheet_id===rescan.id)
+    : undefined;
+  useEffect(()=>{setRescan(null);},[state.project.id,selectedBatchId]);
+
+  async function stageRescan(mode?: ScanMode) {
+    if (!rescan || locked) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const paths = mode ? [] : await pickOpenFiles('选择同一名学生的补扫文件', ['pdf','jpg','jpeg','png']);
+      if (!mode && !paths.length) return;
+      setScanning(!!mode);
+      setScanDuplex(mode==='feeder_duplex');
+      setRescan({...rescan, images:undefined, token:undefined});
+      const r=await api.previewRescan(rescan.batch,rescan.index,{sheet_id:rescan.id,side:rescan.side,scan_mode:mode,paths});
+      setRescan({...rescan,...r});
+    } catch(e) {setError((e as Error).message);}
+    finally {setScanning(false);setBusy(false);}
+  }
+
+  async function applyRescan() {
+    if (!rescan?.token || locked || pairingDirty) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r=await api.confirmRescan(rescan.batch,rescan.index,rescan.token);
+      setData(r.batches);
+      setSelectedSubIdx(rescan.index);
+      setImgVersion(Date.now());
+      setRescan(null);
+      onStateChange(r.state);
+      onNotify('已补扫。请试批选中 1 份。补扫前完整备份：'+r.backup);
+    } catch(e) {setError((e as Error).message);}
+    finally {setBusy(false);}
+  }
+
   async function handleExclude(subIndex: number, excluded: boolean) {
     if (!activeBatch || locked || pairingDirty) return;
     setBusy(true);
@@ -497,6 +535,34 @@ export function Step3GradingView({
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
+      {rescan && target && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-3">
+        <div role="dialog" aria-label="单张补扫" className="max-h-[95vh] w-full max-w-4xl overflow-auto rounded-xl bg-white p-4 text-sm">
+          <h2 className="font-bold">补扫原纸 {target.sheet_no} · {target.student_name || target.name}</h2>
+          <p className="my-2 text-slate-600">请确认同一学生和正背顺序。确认后备份整个项目，仅此份需重新批改。原教师改判保存在备份中，请核对后再归档。</p>
+          <div className="flex flex-wrap items-center gap-2">
+            {target.page_count===2 && <select disabled={busy} className="rounded border p-2" value={rescan.side}
+              onChange={e=>setRescan({...rescan,side:Number(e.target.value),token:undefined,images:undefined})}>
+              <option value={0}>正背两面</option><option value={1}>只换正面</option><option value={2}>只换背面</option>
+            </select>}
+            <button disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan()}>导入 PDF / 图片</button>
+            {target.page_count===2 && !rescan.side ?
+              <button disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan('feeder_duplex')}>双面扫描</button> :
+              scanSources.filter(s=>s.mode).map(s=><button key={s.mode} disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan(s.mode)}>{s.label}扫描</button>)}
+            {scanning && <button className="text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+          </div>
+          {error && <p role="alert" className="py-2 text-red-700">{error}</p>}
+          {busy && <p className="p-2">{scanMessage || '正在处理，请稍候…'}</p>}
+          {[1,2].slice(0,target.page_count).map(side=><div key={side} className="my-3 grid grid-cols-2 gap-3">
+            <div>原卷 · {pageName(side)}<img className="max-h-[45vh] w-full object-contain" src={submissionMediaUrl(backend,target.index,target.mapping.indexOf(side),mediaVer)}/></div>
+            <div>{rescan.side && rescan.side!==side?'保留':'补扫'} · {pageName(side)}{rescan.images && <img className="max-h-[45vh] w-full object-contain" src={rescan.images[side-1]}/>}</div>
+          </div>)}
+          <div className="sticky bottom-0 flex justify-end gap-3 bg-white py-2">
+            <button disabled={busy} onClick={()=>{setRescan(null);setError(null);}}>取消</button>
+            <button className="rounded bg-teal-700 p-2 text-white disabled:opacity-40" disabled={locked || !rescan.token || pairingDirty}
+              onClick={()=>void applyRescan()}>已核对同一学生，备份并替换本份</button>
+          </div>
+        </div>
+      </div>}
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -776,6 +842,12 @@ export function Step3GradingView({
                             </button>
                             <button
                               type="button"
+                              hidden={booklet || sub.excluded || !sub.sheet_id}
+                              className="rounded border px-2 py-1 text-xs text-teal-700 disabled:opacity-40"
+                              disabled={locked || pairingDirty}
+                              onClick={()=>{setError(null);setRescan({batch:activeBatch.id,index:sub.index,id:sub.sheet_id!,side:0});}}
+                            >补扫</button>
+                            <button type="button"
                               disabled={locked || pairingDirty}
                               onClick={() => void handleExclude(sub.index, !sub.excluded)}
                               className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40"

@@ -179,6 +179,17 @@ class BatchClassBody(BaseModel):
     class_id: str = ''
 
 
+class RescanBody(BaseModel):
+    sheet_id: str
+    side: int = 0
+    paths: list[str] = Field(default_factory=list)
+    scan_mode: str | None = None
+
+
+class ConfirmRescanBody(BaseModel):
+    token: str
+
+
 class ExcludeSubmissionBody(BaseModel):
     excluded: bool
 
@@ -802,6 +813,17 @@ def create_app(
     @app.post('/api/batches/{batch_id}/class')
     def batches_set_class(batch_id: str, body: BatchClassBody):
         return _run(lambda: wf.set_batch_classroom(session, batch_id, body.class_id))
+
+    @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan')
+    def preview_rescan(batch_id: str, sub_index: int, body: RescanBody):
+        from server import rescan
+        return _run(lambda: rescan.preview(session, batch_id, sub_index, body.sheet_id,
+                                           body.side, body.paths, body.scan_mode))
+
+    @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan/confirm')
+    def confirm_rescan(batch_id: str, sub_index: int, body: ConfirmRescanBody):
+        from server import rescan
+        return _run(lambda: rescan.confirm(session, batch_id, sub_index, body.token))
 
     @app.post('/api/batches/{batch_id}/submissions/{sub_index}/exclude')
     def batches_exclude(batch_id: str, sub_index: int, body: ExcludeSubmissionBody):

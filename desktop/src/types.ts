@@ -476,6 +476,7 @@ export interface PendingScanState {
 }
 
 export interface SubmissionSummary {
+  sheet_id?: string;
   index: number;
   sheet_no: number;
   name: string;
