@@ -354,7 +354,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             context_ids=[q['id'] for q in group if physical and crop_mode
                          and not reliable_question(q) and q.get('auto_layout_note')]
             rects={};descs=[];images=[];recognized={};crop_risks=set();request_failures=set()
-            ink_only_ids=set()
+            ink_only_ids=set();last_error=['']
             if guided:
                 context_ids=[]
                 if aligned is not None:
@@ -560,7 +560,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 progress(f'第{page_no}面：{"逐字母识别" if strict else "识别"} {start+1}—{start+len(group)}/{len(qs)}题（等待模型）')
                 stage='自动复读' if review_modes is not None else '拼写转录' if strict else '学生识别'
                 try:found,failed=read_group(config,prompt,images,readable,stage,record)
-                except (ValueError,OSError,SpendingStop):
+                except (ValueError,OSError,SpendingStop) as exc:
+                    last_error[0]=str(exc) or type(exc).__name__
                     if not guided:raise
                     found,failed=[],set(readable)
                 request_failures.update(failed)
@@ -751,7 +752,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     grade_client=shared_reviewer(config,config['_text_grader'])
                 try:found,failed=read_group(grade_client,grading+engine.GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[],ids,
                                             '自动复判' if review_modes is not None else '判分',record,grading=True)
-                except (ValueError,OSError,SpendingStop):
+                except (ValueError,OSError,SpendingStop) as exc:
+                    last_error[0]=str(exc) or type(exc).__name__
                     if not guided:raise
                     found,failed=[],set(ids)
                 request_failures.update(failed)
@@ -888,7 +890,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     r.update(crop_suspect=True, geometry_review=True,verdict='needs_review',
                              mapping_note='答题笔迹靠近裁图边缘，可能有遗漏，请核对整份原卷')
                 if q['id'] in request_failures:
-                    r.update(model_request_failed=True,verdict='needs_review',reason='模型请求没有完成，可继续处理此题')
+                    from core.app_log import redact_text
+                    detail=redact_text(last_error[0]).strip()[:180]
+                    r.update(model_request_failed=True,verdict='needs_review',
+                             reason='模型请求没有完成，可继续处理此题'+(f'：{detail}' if detail else ''))
                 place_mark(r,mark_q,paper)
                 if config.get("model"):r["read_model"]=config["model"]
                 group_results.append(r)
