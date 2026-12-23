@@ -1002,8 +1002,8 @@ export function Step4ReviewView({
                         <line x1="0" y1="-9" x2="0" y2="9" stroke="#cbd5e1" strokeWidth="1" />
                         <circle cx="0" cy="0" r="1.4" fill="#fff" stroke="#94a3b8" strokeWidth="1" />
                         <circle
-                          cx={Math.max(-8, Math.min(8, faceOffset[0] * 8))}
-                          cy={Math.max(-8, Math.min(8, faceOffset[1] * 8))}
+                          cx={Math.max(-8, Math.min(8, faceOffset[0] * 2))}
+                          cy={Math.max(-8, Math.min(8, faceOffset[1] * 2))}
                           r="2.2"
                           fill="#0D9488"
                         />
