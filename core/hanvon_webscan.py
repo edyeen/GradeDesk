@@ -191,6 +191,7 @@ def probe():
 
 def _page(data, paper, index, encoded=None):
     if len(data)>_MAX:raise ValueError('单面扫描文件过大。')
+    from core.image_store import encode_jpeg
     with Image.open(io.BytesIO(data)) as im:
         if im.format!='PNG' or im.mode not in ('RGB','RGBA') or im.n_frames!=1:
             raise ValueError('WebScan 未返回单页彩色 PNG，请检查驱动设置。')
@@ -198,7 +199,10 @@ def _page(data, paper, index, encoded=None):
         if im.width*im.height>40_000_000:raise ValueError('单面扫描像素过高，请使用 300 DPI。')
         info=measurement(im.size,paper,im.info.get('dpi'))
         im.verify()
-    return {'name':f'汉王扫描第 {index} 面','image':encoded or base64.b64encode(data).decode(),**info}
+    with Image.open(io.BytesIO(data)) as im:
+        jpeg=encode_jpeg(im)
+    # The driver only emits PNG; store high-quality JPEG to keep projects small.
+    return {'name':f'汉王扫描第 {index} 面','image':base64.b64encode(jpeg).decode(),**info}
 
 
 def capture_webscan(settings, directory, paper, duplex, progress, cancel):

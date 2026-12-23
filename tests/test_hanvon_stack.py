@@ -29,18 +29,19 @@ class EquipmentTests(unittest.TestCase):
                     self.assertIn(TWAIN_DEVICE,args)
                     self.assertEqual(args[args.index('--source')+1],'duplex' if duplex else 'feeder')
                     self.assertIn('color',args);self.assertIn('300',args)
+                    self.assertEqual(args[args.index('--jpegquality')+1],'95')
                     for n in (2,1,3):
-                        Image.new('RGB',(60,80),(n,0,0)).save(directory/f'page-{n:04d}.png')
+                        Image.new('RGB',(60,80),(n,0,0)).save(directory/f'page-{n:04d}.jpg')
                     return Mock(returncode=0)
                 with patch('core.hanvon_stack.subprocess.run',side_effect=driver):
                     pages=scan_stack(exe,directory,[60*25.4/300,80*25.4/300],duplex,Mock())
                 for i,p in enumerate(pages,1):
-                    self.assertEqual(base64.b64decode(p['image']),(directory/f'page-{i:04d}.png').read_bytes())
+                    self.assertEqual(base64.b64decode(p['image']),(directory/f'page-{i:04d}.jpg').read_bytes())
 
     def test_wrong_driver_image_size_cannot_be_labelled_a4(self):
         with tempfile.TemporaryDirectory() as d:
             folder=Path(d);exe=folder/'console.exe';exe.touch()
-            Image.new('RGB',(40,60)).save(folder/'page-0001.png')
+            Image.new('RGB',(40,60)).save(folder/'page-0001.jpg')
             with patch('core.hanvon_stack.subprocess.run',return_value=Mock(returncode=0)):
                 with self.assertRaisesRegex(ValueError,'第 1 面图像尺寸'):scan_stack(exe,folder,[210,297],False,Mock())
 

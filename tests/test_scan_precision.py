@@ -158,13 +158,18 @@ class WebScanTests(unittest.TestCase):
         self.assertEqual([sent[1][k] for k in ('duplex','pixeltype','resolution','rotation','typefile','multidoc')],
                          [1,2,300,0,1,0])
 
-    def test_twain_driver_preserves_returned_png_and_distinct_blank_backs(self):
+    def test_twain_driver_stores_jpeg_and_distinct_blank_backs(self):
         self.ws.recv.side_effect=['@HWDevice@'+TWAIN_DEVICE,self.image,self.image,'@HWStateInfo@-1']
         pages=_read_scan(self.ws,self.folder,self.paper,True,self.progress,driver_ui=True)
         sent=[json.loads(c.args[0]) for c in self.ws.send.call_args_list]
         self.assertEqual([s['command'] for s in sent],['GetDeviceList','scan'])
         self.assertEqual([sent[1][k] for k in ('showui','scannerdefaultsettings','typefile','multidoc')],[1,1,1,0])
-        self.assertEqual([base64.b64decode(page['image']) for page in pages],[self.data,self.data])
+        self.assertEqual(len(pages),2)
+        with Image.open(io.BytesIO(self.data)) as source:
+            expected=np.array(source.convert('RGB'))
+        for page in pages:
+            self.assertTrue(base64.b64decode(page['image']).startswith(b'\xff\xd8\xff'))
+            np.testing.assert_allclose(decode(page),expected,atol=2)
         self.assertTrue(all(p['scan_source']=='Hanvon WebScan TWAIN' for p in pages))
         self.assertNotIn('scan_enhanced',pages[0])
 

@@ -224,6 +224,20 @@ def reusable_jpeg(image, data):
                     for key, payload in image.applist))
 
 
+def encode_jpeg(image, quality=95):
+    """Encode an RGB page as high-quality 4:4:4 JPEG for project storage.
+
+    Project pages never use an alpha channel (``_decode`` always converts to
+    RGB), so JPEG avoids the large size penalty of re-encoding scans as PNG.
+    """
+    rgb = image if isinstance(image, Image.Image) else Image.fromarray(image)
+    if rgb.mode != 'RGB':
+        rgb = rgb.convert('RGB')
+    stream = io.BytesIO()
+    rgb.save(stream, format='JPEG', quality=quality, subsampling=0, optimize=True)
+    return stream.getvalue()
+
+
 def _image_suffix(data, label):
     if data.startswith(b'\x89PNG\r\n\x1a\n'):
         return 'png'

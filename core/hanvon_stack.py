@@ -36,12 +36,14 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
         raise ValueError('请在设备设置中重新选择 TWAIN 或 WIA 扫描仪。')
     source = 'glass' if flatbed else ('duplex' if duplex else 'feeder')
     is_hanvon = profile == HANVON_PROFILE
-    suffix = 'png' if is_hanvon else 'jpg'
+    suffix = 'jpg'
     args = [str(executable), '--noprofile', '--driver', driver, '--device', device,
             '--source', source, '--dpi', '300', '--bitdepth', 'color',
             '--pagesize', f'{paper[0]:g}x{paper[1]:g}mm']
     on_line=None
-    if not is_hanvon:
+    if is_hanvon:
+        args.extend(['--jpegquality', '95'])
+    else:
         args.extend(['--jpegquality', '92', '-v'])
         import re
         scanned_re=re.compile(r'Scanned page (\d+)\.')

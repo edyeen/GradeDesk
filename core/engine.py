@@ -1,6 +1,6 @@
 """GradeDesk v0.1.0. No API credentials are persisted."""
 import base64, copy, io, json, math, os, time, urllib.request, urllib.error
-from core.image_store import image_base64, image_mime, pdf_image_bytes
+from core.image_store import encode_jpeg, image_base64, image_mime, pdf_image_bytes
 import fitz
 from PIL import Image, ImageOps
 from core.marks import CHECK_VERDICTS, DECIDED, init_mark,check_points,partial_slash_points,valid_box
@@ -163,6 +163,7 @@ def pdf_pages(data,name):
  if len(doc)>200:raise ValueError('每个PDF最多200页，请拆分文件')
  for n,pg in enumerate(doc):
   pix=page_raster(pg)
+  rgb=Image.frombytes('RGB',(pix.width,pix.height),pix.samples)
   from core.pdf_reference import extract_fields
   fields=extract_fields(pg)
   result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pdf_page_bytes(pg,raster=pix)).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
@@ -207,8 +208,7 @@ def load_pages(path):
  original=reusable_jpeg(im,data)
  im.thumbnail((3600,3600))
  im=ImageOps.exif_transpose(im).convert('RGB')
- o=io.BytesIO();im.save(o,format='PNG')
- if not original or o.tell()<=len(data):data=o.getvalue()
+ if not original:data=encode_jpeg(im)
  return [{'image':base64.b64encode(data).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
 
 def probe_key(config):
