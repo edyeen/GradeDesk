@@ -776,6 +776,10 @@ def create_app(
     def questions_bulk_confirm(body: BulkConfirmBody):
         return _run(lambda: wf.bulk_confirm_questions(session, override_ids=body.override_ids))
 
+    @app.post('/api/questions/batch-edit')
+    def questions_batch_edit(payload: dict[str, Any]):
+        return _run(lambda: wf.edit_question_batch(session, payload))
+
     @app.post('/api/questions/approve-layout')
     def questions_approve_layout():
         return _run(lambda: wf.approve_question_layout(session))

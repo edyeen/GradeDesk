@@ -11,7 +11,6 @@ from core.api_pool import batch_budget, concurrency, parse_keys, parse_parallel_
 from core.auto_review import grade_with_review
 from core.batching import (
     append_duplex_pdf,
-    corner_marks,
     append_scan_pages,
     edit_pairing_page,
     latest_runs,
@@ -44,6 +43,7 @@ from core.review_cleanup import needs_saved_choice_check, recheck_saved_choices
 from core.roster_matcher import PAIR_FIELDS, apply_roster_results, pairing_locked, read_headers, roster_entries, switch_class
 from core.spending import SpendingStop, init_request_runtime, request_stopped
 from core.teacher_layout import aligned_samples, detects_coloured_answers, is_teacher_page, validate_template_layout_before_batch
+from server.question_batch import apply_batch, layout_token, synced_row
 
 
 def _page_meta(page: dict, index: int) -> dict:
@@ -560,6 +560,7 @@ def get_questions_state(session):
         issues_raw = validate_template_layout_before_batch(session.project, blank, qs) if qs and blank else []
         issues = [{'label': label, 'reasons': list(reasons)} for label, reasons in issues_raw]
         return {
+            'layout_token': layout_token(session),
             'regrade_batches': _pending_answers(session.project),
             'items': copy.deepcopy(qs),
             'blank_count': len(blank),
@@ -568,6 +569,12 @@ def get_questions_state(session):
             'notes': str(session.project.get('notes', '')),
             'confirmed_count': sum(1 for q in qs if q.get('confirmed')),
         }
+
+
+def edit_question_batch(session, payload: dict):
+    with session._lock:
+        undo_id = apply_batch(session, payload)
+        return {'questions': get_questions_state(session), 'state': session.state_summary(), 'undo_id': undo_id}
 
 
 def add_question(session, payload: dict):
@@ -728,20 +735,7 @@ def update_question(session, question_id: str, payload: dict):
                         continue
                     next_row = row.copy()
                     if sync_only:
-                        if (row.get('region_stale') or row.get('region_version', old_version) != old_version
-                                or run.get('coordinate_space') != 'template' or row.get('page') != updated['page']):
-                            raise ValueError('存在已失效或跨页的旧结果，请先重批此题。')
-                        if not row.get('position_pending'):
-                            # 清除旧参照，保留教师逐卷手动拖动的批注。整批算完才写回。
-                            next_row.pop('corner_target', None)
-                            corner_marks(preview, run, [next_row])
-                            if not valid_box(next_row.get('corner_target')):
-                                raise ValueError('新书写框无法映射到原纸，请检查位置。尚未修改任何批注。')
-                            next_row['mark_region_version'] = old_version + 1
-                        for key in ('verdict_region_version', 'transcription_region_version'):
-                            if next_row.get(key) == old_version:
-                                next_row[key] = old_version + 1
-                        next_row['region_version'] = old_version + 1
+                        next_row = synced_row(preview, run, row, updated)
                     else:
                         if answer_only:
                             next_row['answer_stale']=True
@@ -783,6 +777,9 @@ def update_question(session, question_id: str, payload: dict):
 
 def delete_question(session, question_id: str):
     with session._lock:
+        session._ensure_no_active_project_task('删除题目')
+        if session.project.get('runs'):
+            raise ValueError('已有批改记录，不能删除题目。')
         qs = session.project.get('questions', [])
         before = len(qs)
         session.project['questions'] = [q for q in qs if q['id'] != question_id]

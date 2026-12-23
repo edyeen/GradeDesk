@@ -391,6 +391,13 @@ export const api = {
 
   // Step 2
   getQuestions: () => request<QuestionsState>('/api/questions'),
+  editQuestionBatch: (body: { layout_token: string } & (
+    | { action: 'move'; page: number; ids: string[]; dx: number; dy: number; sync_marks_only: boolean }
+    | { action: 'delete'; page: number; ids: string[]; confirm_delete: true }
+    | { action: 'undo'; undo_id: string }
+  )) => request<{ questions: QuestionsState; state: WorkspaceState; undo_id: string | null }>(
+    '/api/questions/batch-edit', { method: 'POST', body: JSON.stringify(body) },
+  ),
   addQuestion: (body: Record<string, unknown>) =>
     request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions', { method: 'POST', body: JSON.stringify(body) }),
   updateQuestion: (
