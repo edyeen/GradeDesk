@@ -83,6 +83,7 @@ export function Step5PrintView({
   // Calibration modal
   const [calOpen, setCalOpen] = useState(false);
   const [calSide, setCalSide] = useState(1);
+  const [fixedOrigin, setFixedOrigin] = useState(false);
   const [cropSide, setCropSide] = useState<number | null>(null);
   const [edges, setEdges] = useState(['', '', '', '']);
   const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {label: string}) | null>(null);
@@ -325,7 +326,7 @@ export function Step5PrintView({
   }
   async function setupPaper(action:string, side=calSide, crop?: number[]) {
     await runAction(async()=>{
-      const res=await api.paperSetup(action,side,batchId || '',null,crop,action === 'student' ? printNumbers.trim() : '');
+      const res=await api.paperSetup(action,side,batchId || '',null,crop,action === 'student' ? printNumbers.trim() : '',!!crop && fixedOrigin);
       if(res.print) setData(res.print);
       if(res.state) onStateChange(res.state);
       setCalOpen(false);
@@ -660,7 +661,7 @@ export function Step5PrintView({
                       </button>
                       <button type="button" disabled={busy || loading || !validRange}
                         className="rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 font-medium text-teal-800 disabled:opacity-40"
-                        onClick={() => {setError(null); setEdges(['', '', '', '']); setCropSide(face.side);}}>
+                        onClick={() => {setError(null); setEdges(['', '', '', '']); setFixedOrigin(false); setCropSide(face.side);}}>
                         裁边补偿
                       </button>
                       <span className="text-slate-600">
@@ -958,15 +959,18 @@ export function Step5PrintView({
       </Modal>
       <Modal open={cropSide !== null} title={'裁边补偿 · ' + data?.faces.find(f => f.side === cropSide)?.label}
         onClose={() => setCropSide(null)}
-        footer={<button disabled={busy || !validRange || edges.some(v => !v.trim() || !Number.isFinite(+v) || Math.abs(+v) > 8)}
+        footer={<button disabled={busy || !validRange || edges.slice(0,fixedOrigin ? 2 : 4).some(v => !v.trim() || !Number.isFinite(+v) || Math.abs(+v) > 8)}
           className="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white disabled:opacity-40"
-          onClick={() => cropSide && void setupPaper('student',cropSide,edges.map(Number))}>
-          确认所选 {selected.length} 张裁边相同并重新定位</button>}>
+          onClick={() => cropSide && void setupPaper('student',cropSide,edges.slice(0,fixedOrigin ? 2 : 4).map(Number))}>
+          确认所选 {selected.length} 张{fixedOrigin ? '左上进纸边相同' : '裁边相同'}并重新定位</button>}>
         <div className="space-y-3 text-sm">
-          <p>{data?.paper.join(' × ')} mm · {partial ? '原纸 ' + printNumbers : '本批全部可印原纸'}。裁边不同时请先按原纸编号分组。</p>
+          <p>{data?.paper.join(' × ')} mm · {partial ? '原纸 ' + printNumbers : '本批全部可印原纸'}。进纸边不同时请按原纸编号分组。</p>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={fixedOrigin}
+            onChange={e => {setFixedOrigin(e.target.checked); setError(null);}} />按同一进纸边逐张适配</label>
+          {fixedOrigin && <p>仅限左边和上边固定的扫描件。填写这两边的实测值，按每张扫描尺寸计算右边和下边。居中裁切请取消勾选。</p>}
           <p>对照同印次完整纸面，按扫描图方向填写每边裁掉的毫米数。未裁填 0，多扫的边填负数，每边最多 8 mm。请勿猜测或均分差值。</p>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {['左','上','右','下'].map((name,i) => <label key={name}>{name}边（mm）
+            {['左','上','右','下'].slice(0,fixedOrigin ? 2 : 4).map((name,i) => <label key={name}>{name}边（mm）
               <input type="number" step="0.01" min="-8" max="8" className="mt-1 w-full rounded border p-2"
                 value={edges[i]} onChange={e => setEdges(edges.map((v,j) => j === i ? e.target.value : v))} />
             </label>)}
@@ -982,7 +986,7 @@ export function Step5PrintView({
           <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
             <button className="rounded border px-3 py-1 text-teal-800" onClick={() => setZoom(!zoom)}>{zoom ? '适应宽度' : '放大查看'}</button>
             <span>{proof.calibrated ? '红色笔画含打印机校准偏移' : '未应用打印机校准'}</span>
-            {proof.crop_mm && <span>左 / 上 / 右 / 下补偿 {proof.crop_mm.join(' / ')} mm</span>}
+            {proof.crop_mm && <span>左 / 上 / 右 / 下补偿 {proof.crop_mm.map(v => +v.toFixed(2)).join(' / ')} mm</span>}
           </div>
           <div className="overflow-x-auto border"><img alt="本面实际输出笔画叠加扫描原卷"
             className={zoom ? 'w-[200%] max-w-none' : 'w-full'} src={'data:image/png;base64,' + proof.image} /></div>

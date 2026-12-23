@@ -286,6 +286,7 @@ class PaperSetupBody(BaseModel):
     path: str | None = None
     batch_id: str = ''
     crop_mm: list[float] | None = None
+    fixed_origin: bool = False
     numbers: str = ''
 
 
@@ -925,7 +926,7 @@ def create_app(
     @app.post('/api/print/paper-setup')
     def paper_setup(body: PaperSetupBody):
         return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id,
-                                            crop_mm=body.crop_mm, numbers=body.numbers))
+                                            crop_mm=body.crop_mm, numbers=body.numbers, fixed_origin=body.fixed_origin))
 
     @app.post('/api/print/calibration/probe')
     def print_calibration_probe(body: CalibrationProbeBody):

@@ -1117,7 +1117,7 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     return {'path': str(target)}
 
 
-def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers=''):
+def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers='', fixed_origin=False):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
     from core.print_reframe import batch_frame,batch_sheets,update_print_frames,match_student_sheets
@@ -1138,7 +1138,7 @@ def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers=''):
         elif action=='student' and batch_id:
             if not 1 <= side <= len(project['blank']):
                 raise ValueError('找不到本面模板，请核对批次和页码。')
-            count=match_student_sheets(project,batch_id,side,paper,crop_mm=crop_mm,numbers=numbers)
+            count=match_student_sheets(project,batch_id,side,paper,crop_mm=crop_mm,numbers=numbers,fixed_origin=fixed_origin)
             message=f'已按 {count} 张学生原卷逐张定位，批改和复核结果均保留。请先按实际大小试印首张。'
         elif action in ('match','reset') and batch_id:
             frame=batch_frame(project,batch_id,side,paper) if action=='match' else None

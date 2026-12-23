@@ -42,6 +42,17 @@ def project(*crops):
 
 
 class ScanEdgeTests(unittest.TestCase):
+    def test_fixed_origin_varied_extents(self):
+        p = project((1,0,2,-3), (1,0,0,-1))
+        match_student_sheets(p,'b',1,PAPER,crop_mm=[1,0],fixed_origin=True)
+        for i, expected in enumerate(([1,0,2,-3], [1,0,0,-1])):
+            frame = p['batch_print_frames']['b']['1'][str(i)]
+            np.testing.assert_allclose(frame['crop_mm'],expected,atol=.05)
+            self.check_points(frame['homography'])
+        for size in (None, [180,270]):
+            with self.assertRaises(ValueError):
+                scan_edges(dict(pdf_mm=size), {}, PAPER,[0,0],fixed_origin=True)
+
     def check_points(self, matrix):
         for x in (.1, .5, .9):
             for y in (.1, .5, .9):

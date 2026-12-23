@@ -565,9 +565,9 @@ export const api = {
     request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
       method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
-  paperSetup: (action: string, side: number, batch_id: string, path?: string | null, crop_mm?: number[], numbers?: string) =>
+  paperSetup: (action: string, side: number, batch_id: string, path?: string | null, crop_mm?: number[], numbers?: string, fixed_origin = false) =>
     request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {
-      method: 'POST', body: JSON.stringify({action,side,batch_id,path,crop_mm,numbers}),
+      method: 'POST', body: JSON.stringify({action,side,batch_id,path,crop_mm,numbers,fixed_origin}),
     }),
   calibrationProbe: (direct_print: boolean) =>
     request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),

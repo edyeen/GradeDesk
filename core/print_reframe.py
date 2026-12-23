@@ -78,7 +78,7 @@ def print_frames(project,bid,side):
     return project.get('batch_print_frames',{}).get(bid,{}).get(str(side),{})
 
 
-def scan_edges(scan, reg, paper, crop_mm=None, *, require_size=False):
+def scan_edges(scan, reg, paper, crop_mm=None, *, require_size=False, fixed_origin=False):
     """Return signed left/top/right/bottom insets of the raw image on paper.
 
     The feeder's pdf_mm may be the *requested* sheet size even after trimming.
@@ -118,6 +118,14 @@ def scan_edges(scan, reg, paper, crop_mm=None, *, require_size=False):
     guidance = '请核对输出纸型，按实测填写「裁边补偿」。不确定裁边方向或题区不全时，关闭自动裁边并保留四边重扫。'
     if scan.get('suspect_feed') or scan.get('scan_policy') == 'rescan':
         raise ValueError('疑似粘纸或扫描尺寸异常，请分开补扫。')
+    if fixed_origin:
+        if not size:
+            raise ValueError('缺少实扫纸幅，无法逐张推算右边和下边。' + guidance)
+        if not (isinstance(crop_mm, (tuple, list)) and len(crop_mm) == 2 and
+                all(isinstance(x, (float,int)) and isfinite(x) for x in crop_mm)):
+            raise ValueError('逐张适配须填写固定的左、上两边实测值。')
+        l,t = crop_mm
+        crop_mm = [l,t,round(w-size[0]-l,4),round(h-size[1]-t,4)]
     if crop_mm is None:
         if size:
             # Legacy PDFs can include feeder overrun. Keep their existing output
@@ -207,7 +215,7 @@ def sheet_projection(template, run, sheet, side, paper, card_mode, frame, templa
     return None, False
 
 
-def match_student_sheets(project, bid, side, paper, *, crop_mm=None, numbers=''):
+def match_student_sheets(project, bid, side, paper, *, crop_mm=None, numbers='', fixed_origin=False):
     """Validate all eligible sheets before changing only this face's print settings."""
     from core.batching import latest_runs
     from core.app_state import invalidate_print_jobs
@@ -231,17 +239,21 @@ def match_student_sheets(project, bid, side, paper, *, crop_mm=None, numbers='')
         if not sheet.get('id') or sheet['id'] in frames or i not in runs:
             raise ValueError(f'原纸 {n:03d} 缺少独立编号或本轮批改结果，请先核对批改进度。')
         try:
-            matrix = student_projection(runs[i], sheet, side, paper, crop_mm)
-            if crop_mm is not None:
+            edges = crop_mm
+            if fixed_origin:
                 scan = sheet['pages'][sheet['mapping'].index(side)]
-                scan_key = page_key(scan)
+                reg = runs[i].get('registrations', {}).get(str(side), {})
+                edges = scan_edges(scan, reg, paper, crop_mm, fixed_origin=True)
+            matrix = student_projection(runs[i], sheet, side, paper, edges)
+            if edges is not None:
+                scan_key = page_key(sheet['pages'][sheet['mapping'].index(side)])
         except ValueError as exc:
             raise ValueError(f'原纸 {n:03d} · {exc}') from exc
         # 实际导出时重新读取最新批改记录，避免补扫后继续使用旧位移。
         frames[sheet['id']] = dict(student_scan=True, paper_mm=list(paper), template_key=template_key,
                                    homography=matrix, source_size=[1,1], target_size=[1,1])
-        if crop_mm is not None:
-            frames[sheet['id']].update(crop_mm=list(crop_mm), scan_key=scan_key)
+        if edges is not None:
+            frames[sheet['id']].update(crop_mm=list(edges), scan_key=scan_key)
     if not frames:
         raise ValueError('本批没有可定位的学生原卷。')
     data = project.setdefault('batch_print_frames',{}).setdefault(bid,{})
