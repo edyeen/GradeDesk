@@ -363,10 +363,20 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             reshape_mark_for_verdict(row, old_verdict, q, paper)
 
         if (teacher_decided and 'mark_box' not in payload
-                and not row.get('manual_mark') and not row.get('teacher_position')
-                and (row.get('position_pending') or row.get('geometry_review')
-                     or not valid_box(row.get('mark_box')))):
-            place_default_mark(row, q, paper, session.mark_options)
+                and not row.get('manual_mark') and not row.get('teacher_position')):
+            has_ink = any(valid_box(row.get(k)) for k in ('ink_bbox', 'answer_bbox',
+                                                          'final_answer_bbox'))
+            has_mark = valid_box(row.get('mark_box')) and not row.get('position_pending')
+            if has_ink or has_mark:
+                # Keep the existing ink-based position; only clear ordinary
+                # position flags after the teacher confirms the verdict.
+                if not any(row.get(k) for k in ('crop_suspect', 'source_location_conflict',
+                                                'model_request_failed', 'region_stale',
+                                                'incomplete_review_hold')):
+                    row['position_pending'] = False
+                    row['geometry_review'] = False
+            elif row.get('position_pending') or row.get('geometry_review') or not valid_box(row.get('mark_box')):
+                place_default_mark(row, q, paper, session.mark_options)
 
         if transcription_only_edit:
             reconcile_teacher_transcription(row, q, paper)

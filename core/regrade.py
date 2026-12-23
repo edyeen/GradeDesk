@@ -39,7 +39,10 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper):
     new_verdict = row.get('verdict')
     if new_verdict not in DECIDED or row.get('is_blank'):
         return
-    if old_verdict=='incorrect' and new_verdict in CHECK_VERDICTS and not row.get('position_pending'):
+    has_ink = any(valid_box(row.get(k)) for k in ('ink_bbox', 'answer_bbox', 'final_answer_bbox'))
+    if (old_verdict=='incorrect' and new_verdict in CHECK_VERDICTS
+            and not row.get('position_pending') and not has_ink
+            and not row.get('template_mark_fallback')):
         area=(question or {}).get('write_box')
         if row.get('manual_mark'):area=row.get('mark_box')
         if valid_box(area) and not (row.get('single_choice') or choice_key(question or {})):
