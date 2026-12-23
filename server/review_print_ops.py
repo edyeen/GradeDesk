@@ -36,8 +36,9 @@ from core.regrade import reconcile_teacher_transcription, reshape_mark_for_verdi
 from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
 from core.scorecard import render as render_scorecard
-from core.stat_sheet import ReportOptions, write_report
-from core.report_background import aligned_candidates, needs_background, report_templates
+from core.stat_sheet import ReportOptions, blank_overrides, report_pdf, write_report
+from core.report_background import aligned_candidates, requires_review, report_templates
+from server.report_preview import ReportPreview, report_signature
 from server.workflow_ops import _checkpoint
 
 
@@ -583,7 +584,7 @@ def get_print_state(session, batch_id: str | None = None):
             'printable': printable,
             'omitted': omitted,
             'swapped': swapped,
-            'needs_report_background': any(needs_background(t) for t in session.project.get('blank', [])),
+            'needs_report_background': any(requires_review(t) for t in session.project.get('blank', [])),
             'position_confirmed': print_position_confirmed(printer_name, paper) if printer_name else False,
             'faces': faces,
             'stats': stats,
@@ -930,61 +931,90 @@ def _report_scope(project, batch_id, batch_ids):
     return requested, '、'.join(labels[bid] for bid in requested)
 
 
-def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None, batch_ids=None,
-                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False, attendance=False, blank_path=None, preview_id=None):
-    if action not in ('preview', 'export', 'print'):
-        raise ValueError('不支持的讲评卷操作。')
-    options = ReportOptions(answers=answers, rates=rates, summary=summary,choices=choices,attendance=attendance)
-    with session._lock:
-        scope, name = _report_scope(session.project, batch_id, batch_ids)
-        stats = project_statistics(session.project, scope, name)
-        if attendance:
-            from core.project_stats import attendance_summary
-            stats['attendance']=attendance_summary(session.project,session.class_register.list(include_archived=True),scope)
-        templates = copy.deepcopy(session.project.get('blank', []))
-        if not templates:
-            raise ValueError('当前项目还没有空白试题页。')
-        needs_check = any(needs_background(t) for t in templates)
-        version = (session.project_generation, session.project.get('revision'), blank_path)
-        checked = needs_check or bool(blank_path)
-        if checked and action != 'preview':
-            cached = getattr(session, '_report_preview', None)
-            if not cached or cached[:2] != (version, preview_id):
-                raise ValueError('请先预览讲评卷，确认底图没有残留学生姓名或笔迹。')
-            templates = cached[2]
-        samples = aligned_candidates(session.project) if needs_check and not blank_path and action == 'preview' else None
-        paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        dev = _device_settings(session)
+def _report_inputs(session, batch_id, batch_ids, options, blank_path):
+    project = session.project
+    scope, name = _report_scope(project, batch_id, batch_ids)
+    stats = project_statistics(project, scope, name)
+    if options.attendance:
+        from core.project_stats import attendance_summary
+        stats['attendance'] = attendance_summary(project, session.class_register.list(include_archived=True), scope)
+    templates = project.get('blank', [])
+    if not templates:
+        raise ValueError('当前项目还没有空白试题页。')
+    paper = (project.get('settings') or {}).get('paper') or session.equipment['paper']
+    checked = blank_path or any(requires_review(t) for t in templates)
+    signature = report_signature(session, _active_runs(session), scope, stats, paper, options, blank_path) if checked else None
+    return signature, templates, stats, paper
 
+
+def _report_target(action, path, blank_path):
     if action == 'export':
         if not path:
             raise ValueError('请选择讲评卷保存路径。')
         target = Path(path).expanduser()
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if blank_path and (Path(blank_path).resolve() == target.resolve()
+                           or (target.exists() and target.samefile(blank_path))):
+            raise ValueError('请选择其他导出文件名，不能覆盖空白稿。')
     else:
-        folder = default_print_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f'GradeDesk_讲评卷_{uuid.uuid4().hex[:8]}.pdf'
+        target = default_print_dir() / f'GradeDesk_讲评卷_{uuid.uuid4().hex[:8]}.pdf'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
 
-    if blank_path and Path(blank_path).resolve() == target.resolve():
-        raise ValueError('请选择其他导出文件名，不能覆盖空白稿。')
-    if samples is not None:
-        templates = report_templates(templates, samples)
-    overrides = None
-    if blank_path:
-        from core.stat_sheet import blank_overrides
-        overrides = blank_overrides(templates, blank_path, stats['items']) if action == 'preview' else cached[3]
-    detail = write_report(target, templates, stats, paper, options, prepared=overrides)
-    detail['background'] = 'file' if blank_path else 'consensus' if needs_check else 'original'
-    if action == 'preview':
-        if checked:
-            with session._lock:
-                if version[:2] != (session.project_generation, session.project.get('revision')):
-                    raise ValueError('作业已经更换，请重新预览。')
-                detail['preview_id'] = uuid.uuid4().hex
-                session._report_preview = (version, detail['preview_id'], templates, overrides)
-        open_path(target)
-    elif action == 'print':
+
+def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None, batch_ids=None,
+                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False, attendance=False, blank_path=None, preview_id=None):
+    if action not in ('preview', 'export', 'print'):
+        raise ValueError('不支持的讲评卷操作。')
+    options = ReportOptions(answers=answers, rates=rates, summary=summary, choices=choices, attendance=attendance)
+    inputs = (session, batch_id, batch_ids, options, blank_path)
+    with session._lock:
+        previous = getattr(session, '_report_preview', None)
+        # Invalidate an earlier review immediately, even if the new source fails to load.
+        session._report_preview = None
+        signature, templates, stats, paper = _report_inputs(*inputs)
+        dev = {**session.project.get('settings', {}), **session.local_preferences.devices}
+        if preview_id is not None or (signature and action != 'preview'):
+            if not signature or not isinstance(previous, ReportPreview):
+                raise ValueError('请先预览讲评卷，逐页确认没有残留学生姓名或笔迹。')
+            previous.confirm(signature, preview_id, action)
+            if action != 'preview':
+                target = _report_target(action, path, blank_path)
+                target.write_bytes(previous.pdf)
+                detail = previous.detail
+        else:
+            previous = None
+            templates, stats, paper = copy.deepcopy((templates, stats, paper))
+            if signature and not blank_path:
+                samples = aligned_candidates(session.project)
+        if signature and action == 'preview':
+            # Rendering may take time. A concurrent request must supersede this one.
+            request = object()
+            session._report_preview = request
+
+    if not signature:
+        target = _report_target(action, path, blank_path)
+        detail = write_report(target, templates, stats, paper, options)
+        detail['background'] = 'original'
+        if action == 'preview':
+            open_path(target)
+    elif action == 'preview':
+        if previous is None:
+            overrides = None
+            if blank_path:
+                overrides = blank_overrides(templates, blank_path, stats['items'])
+            else:
+                templates = report_templates(templates, samples)
+            pdf, detail = report_pdf(templates, stats, paper, options, overrides)
+            detail['background'] = 'file' if blank_path else 'consensus'
+            previous = ReportPreview(signature, pdf, detail)
+        result = previous.next_page()
+        with session._lock:
+            if session._report_preview is not request or _report_inputs(*inputs)[0] != signature:
+                raise ValueError('讲评卷来源或内容已变，请重新预览。')
+            session._report_preview = previous
+        return result
+
+    if action == 'print':
         size = detail.get('paper') or paper
         print_pdf(dev.get('print_exe', ''), dev.get('printer_name', ''), target, size)
     return {'path': str(target), 'detail': detail}

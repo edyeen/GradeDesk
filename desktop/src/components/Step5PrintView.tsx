@@ -15,6 +15,8 @@ import {
 import { api, pickFolder, pickOpenFile, pickSaveFile } from '../api';
 import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
+import { ReportPreviewModal } from './ReportPreviewModal';
+import { readReportPage, type ReportPage } from '../reportPreview';
 
 interface Step5PrintViewProps {
   activeBatchId: string;
@@ -68,17 +70,20 @@ export function Step5PrintView({
 
   // Report options
   const [blankPath, setBlankPath] = useState<string | null>(null);
-  const [previewId, setPreviewId] = useState<string>();
+  const [reportPage, setReportPage] = useState<(ReportPage & { source: string }) | null>(null);
   const needsPreview = Boolean(data?.needs_report_background || blankPath);
   useEffect(() => {
     setBlankPath(null);
-    setPreviewId(undefined);
+    setReportPage(null);
   }, [state.project.id, state.project.revision]);
   const [repAnswers, setRepAnswers] = useState(true);
   const [repChoices,setRepChoices]=useState(false);
   const [repAttendance,setRepAttendance]=useState(false);
   const [repRates, setRepRates] = useState(true);
   const [repSummary, setRepSummary] = useState(true);
+  const reportSource = JSON.stringify([state.project.id, state.project.revision, state.project.counts, state.project.paper,
+    batchId, scope, reportGroup, blankPath, repAnswers, repChoices, repAttendance, repRates, repSummary]);
+  useEffect(() => { setReportPage(null); }, [reportSource]);
 
   // Calibration modal
   const [calOpen, setCalOpen] = useState(false);
@@ -279,12 +284,18 @@ export function Step5PrintView({
     });
   }
 
-  async function handleStatReport(action: 'preview' | 'export' | 'print') {
-    if (action !== 'preview' && needsPreview && !previewId) {
-      await handleStatReport('preview');
-      return;
-    }
-    if (action !== 'preview' && needsPreview && !window.confirm('已查看讲评卷并确认底图没有残留学生笔迹，题目和答案位置正确？')) return;
+  async function chooseReportBlank() {
+    await runAction(async () => {
+      const file = await pickOpenFile('仅用于讲评的同版空白稿，多页请选择 PDF', ['pdf', 'jpg', 'jpeg', 'png']);
+      if (file) {
+        setReportPage(null);
+        setBlankPath(file);
+      }
+    });
+  }
+
+  async function handleStatReport(requested: 'preview' | 'export' | 'print', confirmedId?: string) {
+    const action = needsPreview && !confirmedId ? 'preview' : requested;
     if (action === 'print' && !window.confirm(`确认用白纸打印讲评卷至 ${data?.printer_name}？`)) return;
     let path: string | null = null;
     if (action === 'export') {
@@ -293,18 +304,18 @@ export function Step5PrintView({
       if (!path) return;
     }
     await runAction(async () => {
-      if (action === 'preview') setPreviewId(undefined);
-      setProgress(action === 'preview' && needsPreview ? (blankPath ? '正在核对空白稿页数与位置…' : '正在本机合成空白讲评底图…') : '正在生成讲评卷…');
+      setProgress(action === 'preview' && needsPreview ? '正在准备讲评卷预览…' : '正在生成讲评卷…');
+      setReportPage(null);
       const res = await api.statReport({
-        blank_path: blankPath, preview_id: previewId,
+        blank_path: blankPath, preview_id: confirmedId,
         batch_id: reportBatch, batch_ids: reportGroup,
-        action,
-        path,
-        answers: repAnswers,
-        rates: repRates, choices:repChoices, attendance:repAttendance,
-        summary: repSummary,
+        action, path, answers: repAnswers, rates: repRates, choices: repChoices,
+        attendance: repAttendance, summary: repSummary,
       });
-      if (action === 'preview' && typeof res.detail.preview_id === 'string') setPreviewId(res.detail.preview_id);
+      if (action === 'preview' && (needsPreview || res.detail.preview_id)) {
+        setReportPage({ ...readReportPage(res.detail), source: reportSource });
+        return;
+      }
       onNotify(action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`);
     });
   }
@@ -736,19 +747,18 @@ export function Step5PrintView({
           <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
             <div className="flex flex-wrap items-center gap-2">
               <strong>讲评底图</strong>
-              <span className="break-all">{blankPath ? blankPath.split(/[\\/]/).pop() : data?.needs_report_background ? '从已对齐的作业自动合成空白页' : '使用现有空白试题'}</span>
-              <button type="button" disabled={busy} className="font-medium text-teal-800 underline" onClick={() => void runAction(async () => {
-                const file = await pickOpenFile('仅用于讲评的同版空白稿，多页请选择 PDF', ['pdf','jpg','jpeg','png']);
-                if (file) { setBlankPath(file); setPreviewId(undefined); }
-              })}>另选空白 PDF 或图片</button>
-              {blankPath && <button type="button" disabled={busy} onClick={() => {setBlankPath(null);setPreviewId(undefined);}}>恢复自动</button>}
+              <span className="break-all">{blankPath ? blankPath.split(/[\\/]/).pop() : data?.needs_report_background ? '学生卷合成底图' : '使用现有空白试题'}</span>
+              <button type="button" disabled={busy} className="font-medium text-teal-800 underline"
+                onClick={() => void chooseReportBlank()}>另选空白 PDF 或图片</button>
+              {blankPath && <button type="button" disabled={busy} onClick={() => setBlankPath(null)}>恢复自动</button>}
             </div>
             <p className="mt-1 leading-relaxed text-slate-600">
-              {blankPath ? '自动核对页数和位置，不改变批改结果。' : data?.needs_report_background ? '每面至少需要 5 份已对齐的学生卷。样卷不足可直接另选空白稿，无需返回第 1 步。' : '另选底图仅用于讲评，不影响批改。'}
-              {needsPreview && (previewId ? '请确认预览没有残留手写内容。' : '首次输出会先打开预览，核对后再导出或打印。')}
+              {blankPath ? '自动核对空白稿页数和位置，不改变批改结果。' : data?.needs_report_background ?
+                '合成底图可能保留相似笔迹。样卷不足或有残留时，请另选同版空白稿，不影响批改。' : '另选底图仅用于讲评，不影响批改。'}
+              {needsPreview && '每次导出或打印前，请逐页核对卷头和作答区。'}
             </p>
           </div>
-          <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-700">
+          <fieldset disabled={busy} className="mt-3 flex flex-wrap gap-4 text-xs text-slate-700">
             <button type="button" className="font-medium text-teal-800" onClick={() => {setRepAnswers(true);setRepRates(true);setRepChoices(true);setRepAttendance(true);setRepSummary(true);}}>五项全选</button>
             <label className="flex cursor-pointer items-center gap-1.5">
               <input type="checkbox" checked={repAnswers} onChange={(e) => setRepAnswers(e.target.checked)} className="accent-[#0D9488]" />
@@ -768,7 +778,8 @@ export function Step5PrintView({
               <input type="checkbox" checked={repSummary} onChange={(e) => setRepSummary(e.target.checked)} className="accent-[#0D9488]" />
               角落印总分汇总
             </label>
-          </div>
+          </fieldset>
+          {repAttendance && <p className="mt-2 text-xs text-amber-800">未交名单可能含姓名，公开讲评前请取消勾选。</p>}
           <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
@@ -949,6 +960,12 @@ export function Step5PrintView({
         </div>
       )}
 
+      {reportPage?.source === reportSource && (
+        <ReportPreviewModal key={reportPage.id} page={reportPage} busy={busy} attendance={repAttendance}
+          printerReady={!!data?.printer_ready} onClose={() => setReportPage(null)}
+          onChooseBlank={() => void chooseReportBlank()}
+          onConfirm={(action, id) => void handleStatReport(action, id)} />
+      )}
       <Modal open={!!scoreAction} title="确认成绩单上的作业名称" onClose={()=>setScoreAction(null)}
         footer={<button disabled={busy || !scoreTitle.trim()} className="rounded-lg bg-teal-600 px-4 py-2 text-white disabled:opacity-40"
           onClick={()=>scoreAction && void handleScorecard(scoreAction)}>
