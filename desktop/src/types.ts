@@ -447,6 +447,7 @@ export interface LayoutIssue {
 }
 
 export interface QuestionsState {
+  layout_token: string;
   regrade_batches?: {id:string; name:string; mode:'precise'|'fast'; question_ids:string[]}[];
   items: QuestionItem[];
   blank_count: number;
