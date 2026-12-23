@@ -131,6 +131,7 @@ export function Step4ReviewView({
     origBox: NormBox;
     liveBox: NormBox;
   } | null>(null);
+  const [hoverMark, setHoverMark] = useState(false);
 
   const loadState = useCallback(async () => {
     if (editing.current) return;
@@ -356,6 +357,15 @@ export function Step4ReviewView({
     return pt ? { x: pt.x - offsetShiftX / 1000, y: pt.y - offsetShiftY / 1000 } : null;
   }
 
+  function hitTestMark(pt: { x: number; y: number }) {
+    return sideItems.find((it) => {
+      const b = it.symbol?.box ?? it.mark_box;
+      if (!b) return false;
+      const pad = 0.012;
+      return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
+    });
+  }
+
   function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
     if (saving || e.button !== 0 || !runDetail || runIndex === null) return;
     const pt = stageMarkNorm(e);
@@ -374,12 +384,7 @@ export function Step4ReviewView({
     }
 
     // Hit-test mark_box to start dragging
-    const hit = sideItems.find((it) => {
-      const b = it.symbol?.box ?? it.mark_box;
-      if (!b) return false;
-      const pad = 0.012;
-      return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
-    });
+    const hit = hitTestMark(pt);
     if (hit && hit.mark_box) {
       e.preventDefault();
       setSelectedQid(hit.id);
@@ -879,14 +884,22 @@ export function Step4ReviewView({
                   <div
                     ref={stageRef}
                     onMouseDown={handleCanvasMouseDown}
-                    onMouseMove={handleCanvasMouseMove}
+                    onMouseMove={(e) => {
+                      if (dragState) {
+                        handleCanvasMouseMove(e);
+                        return;
+                      }
+                      const pt = stageMarkNorm(e);
+                      setHoverMark(Boolean(pt && hitTestMark(pt)));
+                    }}
                     onMouseUp={() => void handleCanvasMouseUp()}
                     onMouseLeave={() => {
                       if (dragState) void handleCanvasMouseUp();
+                      setHoverMark(false);
                     }}
                     style={{ width: `${Math.round(690 * zoom)}px` }}
                     className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
-                      placeMode ? 'cursor-crosshair' : dragState ? 'cursor-grabbing' : 'cursor-grab'
+                      placeMode ? 'cursor-crosshair' : dragState ? 'cursor-grabbing' : hoverMark ? 'cursor-grab' : 'cursor-default'
                     }`}
                   >
                     <img
