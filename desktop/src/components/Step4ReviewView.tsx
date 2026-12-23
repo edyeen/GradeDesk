@@ -1031,7 +1031,6 @@ export function Step4ReviewView({
                       </button>
                     ))}
                   </div>
-                  {hasOffset && <div className="mt-1.5 text-[10px] text-slate-400">画布红勾已按此偏移预览，指示放大 8×</div>}
                 </div>
               </div>
             )}
