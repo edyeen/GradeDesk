@@ -117,5 +117,8 @@ def confirm(session, bid, index, token):
         except Exception:
             session.project = p
             raise
+        # Old question undo records can refer to the retired run even if its index is unchanged.
+        session.project_generation += 1
+        session._question_undo = None
         session._rescan_preview = None
         return dict(batches=wf.get_batches_state(session), state=session.state_summary(), backup=str(backup))

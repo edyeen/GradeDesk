@@ -44,7 +44,11 @@ class SingleRescanTests(unittest.TestCase):
         plan=self.stage()
         self.assertEqual(len(plan['images']),2)
         self.assertEqual(self.s.project,self.before)
+        generation = self.s.project_generation
+        self.s._question_undo = {'id': 'prior-layout'}
         result=rescan.confirm(self.s,'a',0,plan['token'])
+        self.assertGreater(self.s.project_generation, generation)
+        self.assertIsNone(self.s._question_undo)
         old=load_project(result['backup'])
         self.assertTrue(latest_runs(old,'a')[0]['results'][0]['teacher_verdict'])
         self.assertEqual(image_bytes(old['submissions'][0]['pages'][1]),image_bytes(page(20)))
