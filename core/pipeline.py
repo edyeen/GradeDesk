@@ -618,6 +618,9 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             for q,t in zip(group,trans):
                 e=ink.get(q['id'],{})
                 kind=revision_state(t)
+                if kind=='inserted':
+                    # The insertion belongs to the full answer, not a separate replacement.
+                    kind='ambiguous' if has_choice_rubric(q) else None
                 normalize_choice_reading(q,t)
                 rect=rects.get(q['id'],[0,0,1,1])
                 candidate=to_page(t.get('answer_bbox'),rect)
@@ -747,8 +750,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 for key in failed:byid[key]={'id':key,'verdict':'needs_review','reason':'判分请求未完成，可单独继续'}
             for q,t in zip(group,trans):
                 v=byid[q['id']]
+                if not strict:v=engine.apply_rubric(q,t,v)
                 r={**t,**v,'id':q['id'],'label':q['label'],'page':page_no,'reviewed':False,'geometry_review':False}
-                if r['verdict']=='partial' and not engine.allows_partial(q):r['verdict']='needs_review'
                 if t['uncertain'] or (t.get('is_blank') is True and v['verdict'] in CHECK_VERDICTS):r['verdict']='needs_review'
                 bb=t.get('answer_bbox');r['source_answer_bbox']=copy.deepcopy(bb)
                 if t.get('rejected_read'):r['rejected_read']=t['rejected_read']
@@ -864,7 +867,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     for key in ('candidate_bbox','candidate_source','crossed_answer_bbox'):r.pop(key,None)
                 else:
                     for key in ('final_answer_bbox','crossed_answer_bbox','revision','revision_state'):r.pop(key,None)
-                    if revision_state(t)=='in_place':r['revision_state']='in_place'
+                    kind=revision_state(t)
+                    if kind in ('in_place','inserted'):r['revision_state']=kind
                 if q['id'] in competing:
                     r['other_choice_box']=competing[q['id']]
                     if r.get('revision_state')!='replaced' or not valid_box(r.get('final_answer_bbox')):
