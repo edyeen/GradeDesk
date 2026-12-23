@@ -34,6 +34,7 @@ class LanguagePrecisionTests(unittest.TestCase):
             result = dict(score, **change)
             self.assertEqual(apply_rubric(QUESTION, reading, result), result)
         self.assertFalse(allows_partial(dict(QUESTION, rubric='语法错误不给半对')))
+        self.assertFalse(allows_partial(dict(QUESTION, answer='只判对错，不给半分')))
         self.assertEqual(apply_rubric(dict(QUESTION, rubric='不给半对'), reading,
                                       dict(score, verdict='partial'))['verdict'], 'needs_review')
 

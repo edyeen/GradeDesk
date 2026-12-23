@@ -27,9 +27,8 @@ READ_PROMPT='''每项另返回is_blank布尔值（确定未作答才为true）�
 GRADE_PROMPT='''翻译、释义及开放表达按语义和题目实际要求判断，接受合理同义表达，不以参考答案逐字匹配；仅在题目明确要求原文措辞时核对原文。依据老师已确认的参考答案和评分规则批改以下转录。不要使用原教师勾叉作为判分依据。不改写学生答案。若uncertain为true，或缺资料、合理替代答案无法判定，必须needs_review。教师明确给半对或半分时，满足相应条件必须返回partial，例如内容达标但有语法错误且规则要求半对。理由需写明原答证据和适用规则。返回每个ID恰好一次：{"items":[{"id":"ID","verdict":"correct或partial或incorrect或needs_review","reason":"简短依据","suggested_answer":"建议答案"}]}。只判分，不输出坐标。'''
 
 ANSWER_PROMPT += (
- '英语造句、问答、中译英等要求用英文表达的题，若教师没有另定标准，在 rubric 写明'
- '“内容达标但有明确语法错误给半对”。合理简答和同义表达可得满分。'
- '此规则不用于选择、判断、拼写、指定词形、英译中或其他学科。'
+ '英语表达题的评分细则应如实保留教师明确要求的给分条件。'
+ '只有教师明确要求部分得分时才写入相应条件，其他情况不添加中间分值。'
 )
 GRADE_PROMPT += (
  '英语表达按本题规则区分内容与语法。内容达标但有明确语法错误且规则给半对时，'
@@ -332,7 +331,7 @@ def _call_model_network(config,prompt,pages):
 def allows_partial(q):
  import re
  if re.search(r'只判对错|(?:不|禁止|不得|不允许|不接受|无)(?:给|判|计|设)?\s*(?:半对|半分|部分分)|no partial credit',
-              str(q.get('rubric','')),re.I):return False
+              str(q.get('rubric',''))+' '+str(q.get('answer','')),re.I):return False
  return bool(re.search(r'半对|半分|一半分|部分分|0[.]5\s*分|partial credit',str(q.get('rubric',''))+' '+str(q.get('answer','')),re.I))
 
 def apply_rubric(q,reading,score):
