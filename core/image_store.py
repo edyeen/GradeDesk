@@ -212,6 +212,18 @@ def pdf_image_bytes(page):
     return stream.getvalue()
 
 
+def reusable_jpeg(image, data):
+    """Only reuse an unmodified, single, plain JPEG. Do not pass through
+    EXIF, comments, profiles, attached thumbnails or trailing data on import.
+    """
+    return (image.format == 'JPEG' and image.mode in ('L', 'RGB')
+            and max(image.size) <= 3600 and data.endswith(b'\xff\xd9')
+            and data.find(b'\xff\xd9') == len(data)-2
+            and all(key == 'APP0' and payload.startswith(b'JFIF\0')
+                    and len(payload) == 14 and payload[-2:] == b'\0\0'
+                    for key, payload in image.applist))
+
+
 def _image_suffix(data, label):
     if data.startswith(b'\x89PNG\r\n\x1a\n'):
         return 'png'

@@ -158,13 +158,14 @@ def page_raster(pg, *, scan=False):
  return pg.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csRGB,alpha=False)
 
 def pdf_pages(data,name):
+ from core.hanvon_stack import pdf_page_bytes
  doc=fitz.open(stream=data,filetype='pdf'); result=[]
  if len(doc)>200:raise ValueError('每个PDF最多200页，请拆分文件')
  for n,pg in enumerate(doc):
   pix=page_raster(pg)
   from core.pdf_reference import extract_fields
   fields=extract_fields(pg)
-  result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pix.tobytes('png')).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
+  result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pdf_page_bytes(pg,raster=pix)).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
  return result
 
 def _open_image_bytes(data, path):
@@ -202,10 +203,13 @@ def load_pages(path):
  if path.lower().endswith('.pdf'):return pdf_pages(data,path.split('/')[-1].split('\\')[-1])
  im=_open_image_bytes(data,path)
  if im.width*im.height>64_000_000:raise ValueError('图片过大')
+ from core.image_store import reusable_jpeg
+ original=reusable_jpeg(im,data)
  im.thumbnail((3600,3600))
  im=ImageOps.exif_transpose(im).convert('RGB')
  o=io.BytesIO();im.save(o,format='PNG')
- return [{'image':base64.b64encode(o.getvalue()).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
+ if not original or o.tell()<=len(data):data=o.getvalue()
+ return [{'image':base64.b64encode(data).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
 
 def probe_key(config):
  from PIL import ImageDraw

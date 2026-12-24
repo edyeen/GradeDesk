@@ -95,16 +95,19 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
     return pages
 
 
-def scan_jpeg(page):
-    # Preserve a single full-page JPEG only when no visible overlay is omitted.
+def scan_jpeg(page, *, raster=None):
+    # A mixed page (including invisible OCR) must keep the full PNG rendering.
     if page.rotation or page.first_annot or page.first_widget:return
     images=page.get_images()
     if len(images)!=1:return
     x,mask,w,h,bpc,space,_,_,codec,*_=images[0]
-    if mask or codec!='DCTDecode' or space not in ('DeviceGray','DeviceRGB') or bpc!=8:return
+    if mask or codec!='DCTDecode' or bpc!=8:return
+    if space not in ('DeviceGray','DeviceRGB') and not (raster is not None and space=='ICCBased'):return
     if max(w,h)>3600 or abs(w-page.rect.width*300/72)>1 or abs(h-page.rect.height*300/72)>1:return
     if page.parent.xref_get_key(x,'Decode')[0]!='null':return
-    if any(t[0] not in ('fill-image','ignore-text') for t in page.get_bboxlog()):return
+    if [t[0] for t in page.get_bboxlog()] != ['fill-image']:return
+    # A clipping path or transparency group need not add any bboxlog entry.
+    if page.get_drawings(extended=True):return
     info=page.get_image_info()
     if len(info)!=1 or info[0].get('has-mask'):return
     if any(abs(a-b)>.01 for a,b in zip(info[0]['transform'],(page.rect.width,0,0,page.rect.height,0,0))):return
@@ -112,13 +115,39 @@ def scan_jpeg(page):
     if not data or not data.startswith(b'\xff\xd8'):return
     import io
     with Image.open(io.BytesIO(data)) as im:
-        if im.size==(w,h) and im.getexif().get(274,1)==1 and im.mode in ('L','RGB'):return data
+        if im.size!=(w,h) or im.getexif().get(274,1)!=1 or im.mode not in ('L','RGB'):return
+        if raster is not None:
+            # Ordinary import used MuPDF pixels. JPEG decoders can disagree on
+            # chroma interpolation, clipping and profiles. Require exact parity.
+            from core.image_store import reusable_jpeg
+            if (w,h)!=(raster.width,raster.height) or not reusable_jpeg(im,data):return
+            pixels=raster.samples_mv
+            for top in range(0,h,128):
+                end=min(h,top+128)
+                strip=im.crop((0,top,w,end)).convert('RGB')
+                if strip.tobytes()!=pixels[top*raster.stride:end*raster.stride]:return
+        return data
+
+
+def pdf_page_bytes(page, *, raster=None):
+    from core.engine import page_raster
+    try:
+        data=scan_jpeg(page,raster=raster)
+    except MemoryError:
+        raise
+    except Exception:
+        data=None
+    if raster is None:
+        # Stack import must stay pagewise and never render an eligible JPEG.
+        return data or page_raster(page,scan=True).tobytes('png')
+    # Sparse worksheets can be smaller in PNG even when the input was JPEG.
+    png=raster.tobytes('png')
+    return data if data and len(data)<len(png) else png
 
 
 def read_stack_pdf(path, duplex, progress, *, staging=None):
     """Read scan PDFs from disk pagewise. Only the teacher may supply printed-field hints."""
     from core.pdf_reference import extract_fields
-    from core.engine import page_raster
     try:
         document = fitz.open(path)
     except fitz.FileDataError as exc:
@@ -133,10 +162,7 @@ def read_stack_pdf(path, duplex, progress, *, staging=None):
             progress(f'读取整叠 PDF {index+1}/{len(doc)}')
             size = page.rect
             # Limit malformed/oversize PDF pages before allocating a raster.
-            try:data=scan_jpeg(page)
-            except MemoryError:raise
-            except Exception:data=None
-            if not data:data=page_raster(page,scan=True).tobytes('png')
+            data=pdf_page_bytes(page)
             label = f'整叠扫描第 {index+1} 面'
             item = dict(name=label, pdf_mm=[size.width*25.4/72,size.height*25.4/72])
             if staging is None:
