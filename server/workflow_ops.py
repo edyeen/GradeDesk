@@ -43,6 +43,7 @@ from core.review_cleanup import needs_saved_choice_check, recheck_saved_choices
 from core.roster_matcher import PAIR_FIELDS, apply_roster_results, pairing_locked, read_headers, roster_entries, switch_class
 from core.spending import SpendingStop, init_request_runtime, request_stopped
 from core.teacher_layout import aligned_samples, detects_coloured_answers, is_teacher_page, validate_template_layout_before_batch
+from server.grade_trial import trial_summary
 from server.question_batch import apply_batch, layout_token, synced_row
 
 
@@ -1474,6 +1475,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         if batch is None:
             raise FileNotFoundError('找不到对应批次。')
         qs = copy.deepcopy(session.project.get('questions', []))
+        trial = submission_index is not None and question_id is None and not full
+        trial_questions = copy.deepcopy(qs) if trial else None
+        trial_profile = session.model_profile if trial else None
         if not qs:
             raise ValueError('请先在第 2 步生成或添加参考答案。')
         if any(not q.get('confirmed') for q in qs):
@@ -1602,11 +1606,16 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         attempted = resolved = remaining = 0
         completed = failed = 0
         records_buf = []
+        trial_records = []
+        trial_run = None
 
         def record_fn(entry):
             records_buf.append(entry)
+            if trial:
+                trial_records.append(entry)
 
         def save_partial_run(run_obj, touched_ids: set[str] | None = None):
+            nonlocal trial_run
             with session._lock:
                 if not _same_project_target(session, target_project, target_gen, target_pid):
                     cancel.set()
@@ -1855,6 +1864,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     records_buf.clear()
                 cache_dirty['flag'] = False
                 _checkpoint(session)
+                if trial:
+                    trial_run = run_obj
                 return True, final_summary
 
         def _run_has_unfinished_requests(run_dict: dict) -> bool:
@@ -2241,7 +2252,18 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 summary_message = '批改未完成：' + '，'.join(parts_msg) + '，请检查模型连接后继续批改'
         elif failed > 0 and completed == 0:
             summary_message = f'批改未完成：失败 {failed} 份，待复核 {remaining} 题'
-        return {
+        estimate = None
+        if trial and completed and not failed and not cancel.is_set():
+            with session._lock:
+                if (_same_project_target(session, target_project, target_gen, target_pid)
+                        and session.project.get('revision') == rev and session.project.get('questions') == trial_questions
+                        and session.model_profile is trial_profile):
+                    estimate = trial_summary(
+                        session.project, batch_id, submission_index, trial_run, mode=mode,
+                        records=trial_records, meter=grader.get('_meter', {}), token_limit=grader.get('token_stop'),
+                        fresh=fully_completed == 1 and work_items[0][1] is None and not budget_hit,
+                    )
+        summary = {
             'completed': completed,
             'fully_completed': fully_completed,
             'partial': partial,
@@ -2259,6 +2281,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             'summary_message': summary_message,
             'failures': failures,
         }
+        if estimate:
+            summary['trial'] = {**estimate, 'project_id': target_pid}
+        return summary
 
     return _submit_project_task(session, tasks, 'grade', work)
 

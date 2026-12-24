@@ -20,6 +20,8 @@ import {
 import { scanHint } from '../hanvon';
 import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
+import type { GradeTrial } from '../gradeTrial';
+import { GradeTrialNotice } from './GradeTrialNotice';
 import type {
   BackendConfig,
   BatchesState,
@@ -62,6 +64,9 @@ export function Step3GradingView({
   const selectedBatchId = activeBatchId, setSelectedBatchId = setActiveBatchId;
   const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(null);
   const [gradeMode, setGradeMode] = useState<'fast' | 'precise'>('fast');
+  // Bind the estimate to the exact post-task workspace. Saves, rescans and model edits replace it.
+  const [trial, setTrial] = useState<{ workspace: WorkspaceState; sample: GradeTrial } | null>(null);
+  useEffect(() => { setTrial(null); }, [selectedBatchId, gradeMode, visible]);
 
   // Pairing drafts for active batch
   const [assignments, setAssignments] = useState<Record<string, string>>({});
@@ -395,6 +400,7 @@ export function Step3GradingView({
 
   async function handleGrade(singleOnly: boolean) {
     if (locked) return;
+    setTrial(null);
     if(!data?.layout_approved){onNotify('批改前，请先核对并确认所有题框');onGoStep(1);return}
     if (!activeBatch) return;
     if (!state.model_configured) {
@@ -422,6 +428,12 @@ export function Step3GradingView({
       if (!mounted.current) return;
       onStateChange(nextState);
       if (done.status === 'done') {
+        const sample = done.result?.trial;
+        if (singleOnly && sample && sample.project_id === nextState.project.id &&
+            sample.revision === nextState.project.revision && sample.batch_id === activeBatch.id &&
+            sample.mode === gradeMode && sample.submission_index === selectedSubIdx) {
+          setTrial({ workspace: nextState, sample });
+        }
         onNotify(gradeNotification(done.result));
         const errNotes = [
           ...(done.result?.stop_detail ? [done.result.stop_detail] : []),
@@ -668,6 +680,9 @@ export function Step3GradingView({
       </div>
 
       {/* Status Warnings / SSE Progress */}
+      {!locked && trial?.workspace === state && trial.sample.batch_id === activeBatch?.id && trial.sample.mode === gradeMode && (
+        <GradeTrialNotice sample={trial.sample} onOpenModels={onOpenModels} onDismiss={() => setTrial(null)} />
+      )}
       {data && !data.questions_ready && (
         <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
           <span>参考答案尚未全部确认，开始批改前需先完成第 2 步答案与题框核对。</span>
