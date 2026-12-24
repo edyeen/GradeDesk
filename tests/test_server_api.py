@@ -456,6 +456,209 @@ class LocalBackendTests(unittest.TestCase):
         self.assertTrue(after['batches'][0]['submissions'][0]['graded'])
         self.assertEqual(after['batches'][0]['submissions'][0]['correct_count'], 1)
 
+    @staticmethod
+    def _make_pdf(path, pages, text='page'):
+        import fitz
+        with fitz.open() as doc:
+            for i in range(pages):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((72, 72), f'{text} {i + 1}')
+            doc.save(path)
+        return path
+
+    def _wait_task(self, task_id):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status, snap = _http_json(self.base_url, f'/api/tasks/{task_id}', token=self.token)
+            self.assertEqual(status, 200)
+            if snap['status'] in ('done', 'error', 'cancelled'):
+                return snap
+            time.sleep(0.03)
+        self.fail(f'Task {task_id} did not finish')
+
+    def test_duplex_late_preview_keeps_file_groups_and_preserves_graded_state(self):
+        from unittest.mock import patch
+        from core.engine import load_pages
+
+        def make_pdf(name, pages):
+            return self._make_pdf(Path(self.tmp.name) / name, pages, name)
+
+        blank = make_pdf('duplex_blank.pdf', 2)
+        students = make_pdf('duplex_students.pdf', 2)
+        one_a = make_pdf('late_one_a.pdf', 1)
+        three_a = make_pdf('late_three_a.pdf', 3)
+        one_b = make_pdf('late_one_b.pdf', 1)
+        two_a = make_pdf('late_two_a.pdf', 2)
+        two_b = make_pdf('late_two_b.pdf', 2)
+
+        status, _ = _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                               body={'kind': 'blank', 'paths': [str(blank)]})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                               body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '填空', 'prompt': 'p',
+                                     'answer': 'ok', 'rubric': 'ok', 'write_box': [0.2, 0.2, 0.5, 0.26], 'confirm': True})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                               body={'side': 'duplex', 'paths': [str(students)]})
+        self.assertEqual(status, 200)
+        status, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                       body={'name': '双面批次'})
+        self.assertEqual(status, 200)
+        bid = committed['batch_id']
+
+        fake_conn = ({'provider': 'mock', 'url': 'https://mock.local/v1', 'model': 'mock-flash', 'key': 'k',
+                      '_grading_mode': 'fast', 'timeout_seconds': 60, 'max_calls': 50, '_auto_max_calls': False,
+                      'parallel_limit': 1, '_meter': {'calls': 0, 'tokens': 0}}, None, 'issues')
+        fake_result = {'results': [
+            {'id': 'Q1', 'page': 1, 'verdict': 'correct', 'reviewed': False,
+             'mark_box': [0.22, 0.21, 0.28, 0.25], 'transcription': 'ok'},
+        ], 'auto_review_summary': {'attempted': 1, 'resolved': 1, 'remaining': 0}}
+        with patch('server.workflow_ops._build_grade_connections', return_value=fake_conn), \
+             patch('server.workflow_ops.grade_with_review', return_value=fake_result):
+            status, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST',
+                                      token=self.token, body={'mode': 'fast', 'submission_index': 0})
+            self.assertEqual(status, 200)
+            self.assertEqual(self._wait_task(task['id'])['status'], 'done')
+        status, state = _http_json(self.base_url, '/api/batches', token=self.token)
+        run_index = state['batches'][0]['submissions'][0]['run_index']
+        status, _ = _http_json(self.base_url, f'/api/review/runs/{run_index}/items/Q1', method='PUT',
+                               token=self.token, body={'verdict': 'incorrect'})
+        self.assertEqual(status, 200)
+
+        status, before_batches = _http_json(self.base_url, '/api/batches', token=self.token)
+        status, before_run = _http_json(self.base_url, f'/api/review/runs/{run_index}', token=self.token)
+        for pair in ((one_a, one_b), (three_a, one_b)):
+            status, err = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                     token=self.token, body={'paths': [str(p) for p in pair]})
+            self.assertEqual(status, 400, err)
+            self.assertIn('页数应为偶数', err['detail'])
+        status, after_batches = _http_json(self.base_url, '/api/batches', token=self.token)
+        status, after_run = _http_json(self.base_url, f'/api/review/runs/{run_index}', token=self.token)
+        self.assertEqual(after_batches, before_batches)
+        self.assertEqual(after_run, before_run)
+        self.assertIsNone(self.app.state.session._late_preview)
+
+        with patch('core.duplex_order.check_stack_order', side_effect=lambda pages, progress: pages):
+            status, preview = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                         token=self.token, body={'paths': [str(two_a), str(two_b)]})
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview['count'], 2)
+        self.assertEqual([r['mapping'] for r in preview['rows']], [[1, 2], [1, 2]])
+        papers = self.app.state.session._late_preview[5]
+        self.assertEqual(papers[0]['pages'][0]['image'], load_pages(str(two_a))[0]['image'])
+        self.assertEqual(papers[1]['pages'][0]['image'], load_pages(str(two_b))[0]['image'])
+        status, late = _http_json(self.base_url, f'/api/batches/{bid}/late/commit', method='POST',
+                                  token=self.token, body={'preview_id': preview['preview_id']})
+        self.assertEqual(status, 200, late)
+        self.assertEqual(len(late['ids']), 2)
+        status, final_state = _http_json(self.base_url, '/api/batches', token=self.token)
+        self.assertEqual(len(final_state['batches'][0]['submissions']), 3)
+        self.assertEqual(final_state['batches'][0]['submissions'][0]['correct_count'], 0)
+
+    def test_late_preview_is_bound_to_project_generation_and_batch(self):
+        def make_pdf(name, text):
+            return self._make_pdf(Path(self.tmp.name) / name, 1, text)
+
+        blank = make_pdf('bind_blank.pdf', 'blank')
+        students = make_pdf('bind_student.pdf', 'student')
+        first = make_pdf('first.pdf', 'first')
+        second = make_pdf('second.pdf', 'second')
+        third = make_pdf('third.pdf', 'third')
+        fourth = make_pdf('fourth.pdf', 'fourth')
+
+        status, _ = _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                               body={'kind': 'blank', 'paths': [str(blank)]})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                               body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '填空', 'prompt': 'p',
+                                     'answer': 'ok', 'rubric': 'ok', 'write_box': [0.2, 0.2, 0.5, 0.26], 'confirm': True})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                               body={'side': 'fronts', 'paths': [str(students)]})
+        self.assertEqual(status, 200)
+        status, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                       body={'name': '隔离批次'})
+        self.assertEqual(status, 200)
+        bid = committed['batch_id']
+
+        def media_status(preview_id, target_batch=bid):
+            path = (f'/api/media/late/0/0?token={self.token}'
+                    f'&preview_id={preview_id}&batch_id={target_batch}')
+            try:
+                with urlrequest.urlopen(f'{self.base_url}{path}', timeout=5) as resp:
+                    return resp.status
+            except urlerror.HTTPError as exc:
+                return exc.code
+
+        status, p1 = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                token=self.token, body={'paths': [str(first)]})
+        self.assertEqual(status, 200)
+        status, p2 = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                token=self.token, body={'paths': [str(second)]})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(p1['preview_id'], p2['preview_id'])
+        self.assertEqual(media_status(p1['preview_id']), 400)
+        self.assertEqual(media_status(p2['preview_id']), 200)
+        status, _ = _http_json(self.base_url, f'/api/batches/{bid}/late/commit', method='POST',
+                               token=self.token, body={'preview_id': p1['preview_id']})
+        self.assertEqual(status, 400)
+        status, _ = _http_json(self.base_url,
+                               f'/api/batches/{bid}/late/preview?preview_id={p1["preview_id"]}',
+                               method='DELETE', token=self.token)
+        self.assertEqual(status, 400)
+        status, ok = _http_json(self.base_url, f'/api/batches/{bid}/late/commit', method='POST',
+                                token=self.token, body={'preview_id': p2['preview_id']})
+        self.assertEqual(status, 200, ok)
+        self.assertEqual(ok['ids'], [1])
+
+        a_path = Path(self.tmp.name) / 'project_a.gradedesk.json'
+        b_path = Path(self.tmp.name) / 'project_b.gradedesk.json'
+        status, _ = _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token,
+                               body={'path': str(a_path)})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token,
+                               body={'path': str(b_path)})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                               body={'path': str(a_path), 'discard_unsaved': True})
+        self.assertEqual(status, 200)
+        status, pa = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                token=self.token, body={'paths': [str(third)]})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                               body={'path': str(b_path), 'discard_unsaved': True})
+        self.assertEqual(status, 200)
+        self.assertIsNone(self.app.state.session._late_preview)
+        self.assertEqual(media_status(pa['preview_id']), 400)
+        status, err = _http_json(self.base_url, f'/api/batches/{bid}/late/commit', method='POST',
+                                 token=self.token, body={'preview_id': pa['preview_id']})
+        self.assertEqual(status, 400)
+        status, _ = _http_json(self.base_url,
+                               f'/api/batches/{bid}/late/preview?preview_id={pa["preview_id"]}',
+                               method='DELETE', token=self.token)
+        self.assertEqual(status, 400)
+        self.assertNotIn('third.pdf', b_path.read_text(encoding='utf-8'))
+
+        status, pb = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                token=self.token, body={'paths': [str(fourth)]})
+        self.assertEqual(status, 200)
+        status, ok = _http_json(self.base_url, f'/api/batches/{bid}/late/commit', method='POST',
+                                token=self.token, body={'preview_id': pb['preview_id']})
+        self.assertEqual(status, 200, ok)
+        status, _ = _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token,
+                               body={'path': str(b_path)})
+        self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                               body={'path': str(b_path), 'discard_unsaved': True})
+        self.assertEqual(status, 200)
+        self.assertIn('fourth.pdf', b_path.read_text(encoding='utf-8'))
+        status, reopened = _http_json(self.base_url, '/api/batches', token=self.token)
+        self.assertEqual(len(reopened['batches'][0]['submissions']), 3)
+
     def test_step3_late_preview_commit_only_scope_and_single_rescan(self):
         import fitz
         from unittest.mock import patch
@@ -534,7 +737,9 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(preview['count'], 1)
         self.assertEqual(len(preview['rows']), 1)
         self.assertEqual(preview['rows'][0]['mapping'], [1])
-        with urlrequest.urlopen(f'{self.base_url}/api/media/late/0/0?token={self.token}', timeout=5) as resp:
+        media_path = (f'/api/media/late/0/0?token={self.token}'
+                      f'&preview_id={preview["preview_id"]}&batch_id={bid}')
+        with urlrequest.urlopen(f'{self.base_url}{media_path}', timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertTrue(resp.headers.get_content_type().startswith('image/'))
         photo = Path(self.tmp.name) / 'late_photo.png'
@@ -543,15 +748,15 @@ class LocalBackendTests(unittest.TestCase):
                                            token=self.token, body={'paths': [str(photo)], 'is_photos': True})
         self.assertEqual(status, 200)
         self.assertEqual(photo_preview['count'], 1)
-        status, _ = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
-                               token=self.token, body={'paths': [str(late)]})
+        status, latest_preview = _http_json(self.base_url, f'/api/batches/{bid}/late/preview', method='POST',
+                                            token=self.token, body={'paths': [str(late)]})
         self.assertEqual(status, 200)
         status, before_commit = _http_json(self.base_url, '/api/batches', token=self.token)
         self.assertEqual(len(before_commit['batches'][0]['submissions']), 2)
 
         # Commit appends only at the end, keeping existing bindings and results.
         status, committed_late = _http_json(self.base_url, f'/api/batches/{bid}/late/commit', method='POST',
-                                            token=self.token, body={})
+                                            token=self.token, body={'preview_id': latest_preview['preview_id']})
         self.assertEqual(status, 200)
         self.assertEqual(committed_late['ids'], [2])
         def assert_teacher_verdict(rows):

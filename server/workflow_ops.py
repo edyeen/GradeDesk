@@ -1569,7 +1569,7 @@ def late_preview(session, batch_id: str, *, scan: bool = False, scan_mode: str |
         duplex = len(blank) == 2 and not batch.get('booklet')
         booklet_mapping = batch.get('booklet_mapping') or []
     if scan:
-        pages = capture(session, paper, duplex, scan_mode)
+        files = [('扫描件', capture(session, paper, duplex, scan_mode))]
     else:
         paths = paths or []
         if not paths:
@@ -1577,50 +1577,72 @@ def late_preview(session, batch_id: str, *, scan: bool = False, scan_mode: str |
         if is_photos:
             if any(str(p).lower().endswith('.pdf') for p in paths):
                 raise ValueError('照片与 PDF 请分开导入。')
-            pages = read_photos(photo_order(paths), paper)
+            files = [('照片', read_photos(photo_order(paths), paper))]
         elif batch.get('booklet') and any(str(p).lower().endswith('.pdf') for p in paths):
             if not all(str(p).lower().endswith('.pdf') for p in paths):
                 raise ValueError('请分别导入 PDF 和图片。')
             groups = [load_pages(str(p)) for p in paths]
             if not booklet_mapping or any(not g or len(g) % len(booklet_mapping) for g in groups):
                 raise ValueError('补交 PDF 页数未对齐，不能跨文件拼接。')
-            pages = [p for g in groups for p in g]
+            files = [(Path(p).name, g) for p, g in zip(paths, groups)]
         else:
-            pages = [p for _, group in _student_files(paths) for p in group]
+            files = _student_files(paths)
+    if duplex:
+        _check_duplex_files(files)
+    pages = [page for _, group in files for page in group]
     if duplex:
         pages = check_stack_order(pages, lambda msg: setattr(session, 'scan_message', msg))
     with session._lock:
         if session.project is not project:
             raise ValueError('项目已切换，请重新导入补交卷。')
         papers = make_papers(project, batch, pages, False)
-        session._late_preview = (batch_id, papers)
-    return {'batch_id': batch_id, 'count': len(papers),
+        preview_id = uuid.uuid4().hex
+        session._late_preview = (preview_id, batch_id, session.project_generation,
+                                 project_id(session.project), project, papers)
+    return {'preview_id': preview_id, 'batch_id': batch_id, 'count': len(papers),
             'names': [p['name'] for p in papers],
             'rows': [{'name': p['name'], 'mapping': list(p['mapping'])} for p in papers]}
 
 
-def cancel_late_preview(session, batch_id: str):
+def _late_preview_state(session, preview_id, batch_id):
+    """Bind every preview to its own token, project generation and batch."""
+    pending = getattr(session, '_late_preview', None)
+    if not pending:
+        raise ValueError('没有待确认的补交卷，请重新导入。')
+    token, bid, generation, pid, project, papers = pending
+    if (not preview_id or preview_id != token or batch_id != bid
+            or generation != session.project_generation
+            or pid != project_id(session.project)
+            or project is not session.project):
+        raise ValueError('补交卷预览已过期，请重新导入补交卷。')
+    return papers
+
+
+def cancel_late_preview(session, batch_id: str, preview_id: str):
     with session._lock:
-        pending = getattr(session, '_late_preview', None)
-        if pending and pending[0] == batch_id:
-            session._late_preview = None
+        _late_preview_state(session, preview_id, batch_id)
+        session._late_preview = None
     return {'ok': True}
 
 
-def late_commit(session, batch_id: str):
+def late_commit(session, batch_id: str, preview_id: str):
     """Append held late papers to the original batch; caller decides pairing and grading scope."""
     from core.late_work import append_papers
     with session._lock:
-        pending = getattr(session, '_late_preview', None)
-        if not pending or pending[0] != batch_id:
-            raise ValueError('没有待确认的补交卷，请重新导入。')
+        papers = _late_preview_state(session, preview_id, batch_id)
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
             raise FileNotFoundError('找不到对应批次。')
-        papers = pending[1]
         ids = append_papers(session.project, batch, papers, [], lambda: _checkpoint(session))
         session._late_preview = None
     return {'batches': get_batches_state(session), 'state': session.state_summary(), 'ids': ids}
+
+
+def _check_duplex_files(files):
+    """Every duplex file must hold complete front/back pairs on its own."""
+    for label, group in files:
+        if len(group) % 2:
+            raise ValueError(f'{label} 有 {len(group)} 页。每个文件都需正背交替并保留空白背面，页数应为偶数。')
 
 
 def _student_files(paths):
@@ -1682,9 +1704,7 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
         else:
             files = _student_files(paths)
         if side == 'duplex':
-            for label, group in files:
-                if len(group) % 2:
-                    raise ValueError(f'{label} 有 {len(group)} 页。每个文件都需正背交替并保留空白背面，页数应为偶数。')
+            _check_duplex_files(files)
         pages = [page for _, group in files for page in group]
         if not pages:
             raise ValueError('所选文件中没有可导入的页面。')
@@ -2820,7 +2840,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
     return _submit_project_task(session, tasks, 'grade', work)
 
 
-def read_extra_media(session, kind: str, a: int, b: int | None = None):
+def read_extra_media(session, kind: str, a: int, b: int | None = None, *,
+                     preview_id: str | None = None, batch_id: str | None = None):
     with session._lock:
         if kind == 'submission':
             subs = session.project.get('submissions', [])
@@ -2832,10 +2853,7 @@ def read_extra_media(session, kind: str, a: int, b: int | None = None):
                 raise FileNotFoundError('找不到学生作业对应页面。')
             entry = pages[page_idx]
         elif kind == 'late':
-            pending = getattr(session, '_late_preview', None)
-            if not pending:
-                raise FileNotFoundError('找不到补交卷预览。')
-            papers = pending[1]
+            papers = _late_preview_state(session, preview_id, batch_id)
             if not (0 <= a < len(papers)):
                 raise FileNotFoundError('找不到对应补交卷。')
             pages = papers[a].get('pages', [])

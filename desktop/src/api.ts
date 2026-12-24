@@ -171,10 +171,14 @@ export function lateMediaUrl(
   paperIndex: number,
   pageIndex: number,
   cacheBust?: number | string,
+  previewId?: string,
+  batchId?: string,
 ): string {
   const params = new URLSearchParams();
   if (config.token) params.set('token', config.token);
   if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  if (previewId) params.set('preview_id', previewId);
+  if (batchId) params.set('batch_id', batchId);
   const qs = params.toString();
   return `${config.url}/api/media/late/${paperIndex}/${pageIndex}${qs ? `?${qs}` : ''}`;
 }
@@ -518,17 +522,17 @@ export const api = {
       { method: 'POST', body: JSON.stringify({}) },
     ),
   latePreview: (batchId: string, body: { scan?: boolean; scan_mode?: ScanMode; paths?: string[]; is_photos?: boolean }) =>
-    request<{ batch_id: string; count: number; names: string[]; rows: { name: string; mapping: number[] }[] }>(
+    request<{ preview_id: string; batch_id: string; count: number; names: string[]; rows: { name: string; mapping: number[] }[] }>(
       `/api/batches/${batchId}/late/preview`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  cancelLatePreview: (batchId: string) =>
-    request<{ ok: boolean }>(`/api/batches/${batchId}/late/preview`, { method: 'DELETE' }),
-  lateCommit: (batchId: string) =>
+  cancelLatePreview: (batchId: string, previewId: string) =>
+    request<{ ok: boolean }>(`/api/batches/${batchId}/late/preview?preview_id=${encodeURIComponent(previewId)}`, { method: 'DELETE' }),
+  lateCommit: (batchId: string, previewId: string) =>
     request<{ batches: BatchesState; state: WorkspaceState; ids: number[] }>(
       `/api/batches/${batchId}/late/commit`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify({ preview_id: previewId }) },
     ),
   setBatchClass: (batchId: string, class_id: string) =>
     request<{ restored: boolean; batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/class`, {
