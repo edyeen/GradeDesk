@@ -425,10 +425,16 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
 
     def work(report, cancel):
         from core.pdf_reference import apply_native_pages
+        from threading import Event
         from core.reference_pair import STUDENT_REFERENCE, answer_source_pages, map_answer_geometry
         from core.table_slots import split_comparison_rows
         from core.vision_layout import generate, primary_layout, uses_dashscope_official
 
+        if cancel is None:
+            cancel = Event()
+        if cancel.is_set():
+            return None
+        config['_cancel_event'] = cancel
         n = len(pages)
         student = bool(project_snapshot.get('student_answer_source'))
         mode = pages[0].get('answer_mode') if not teacher else None
@@ -487,10 +493,18 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 if not use_teacher:
                     obj['questions'] = apply_native_pages(obj['questions'], pages)
                     obj['questions'], _ = split_comparison_rows(obj['questions'], pages[:n], lambda msg: report(msg, 0.8))
+                samples = aligned_samples(project_snapshot, cancel=cancel) if use_teacher else None
+                if cancel.is_set():
+                    return None
+                def layout_progress(message):
+                    if cancel.is_set():
+                        raise InterruptedError('已取消识别')
+                    report(message, 0.9)
                 obj['questions'], obj['layout_report'], summary = primary_layout(
-                    obj['questions'], pages, work_data, lambda msg: report(msg, 0.9),
-                    use_teacher, aligned_samples(project_snapshot) if use_teacher else None,
+                    obj['questions'], pages, work_data, layout_progress, use_teacher, samples,
                 )
+                if cancel.is_set():
+                    return None
                 if card:
                     from core.card_layout import merge_answers,locate,check_key
                     from core.geometry import decode
@@ -506,7 +520,11 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                     obj['notes'] = (obj.get('notes') or '') + '\n' + summary
 
         except Exception as exc:
+            if cancel.is_set():
+                return None
             with session._lock:
+                if cancel.is_set():
+                    return None
                 if records and _same_project_target(session, target_project, target_gen, target_pid):
                     session.project.setdefault('records', []).extend(records)
                     _checkpoint(session)
@@ -515,6 +533,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             raise
 
         with session._lock:
+            if cancel.is_set():
+                return None
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 cancel.set()
                 return {'discarded': True, 'reason': '项目已切换，旧识别结果未写入当前项目。'}

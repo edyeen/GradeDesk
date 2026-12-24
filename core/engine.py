@@ -304,6 +304,8 @@ def _call_model_network(config,prompt,pages):
  from contextlib import nullcontext
  emit_progress=config.get('_progress',lambda text:None)
  def progress(message):
+  if config.get('_cancel_event') is not None and config['_cancel_event'].is_set():
+   raise InterruptedError('已取消识别')
   with config.get('_request_lock') or nullcontext():emit_progress(message)
  class NoRedirect(urllib.request.HTTPRedirectHandler):
   def redirect_request(self,*args,**kwargs): return None

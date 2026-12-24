@@ -4,7 +4,7 @@ from math import isfinite
 from core.marks import valid_box
 from core.regions import limit_horizontal,read_box
 
-TRUSTED_LAYOUT={'qwen4_direct','native_pdf_v084','ocr_lines_v085','local_structure_v086',
+TRUSTED_LAYOUT={'fraction_circle','qwen4_direct','native_pdf_v084','ocr_lines_v085','local_structure_v086',
                 'table_cell_v090','manual','ocr_print_anchor_v095','ocr_parentheses_v096','teacher_ink_v119'}
 
 

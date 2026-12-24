@@ -313,6 +313,15 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         if guided and (physical or teacher_choices):
             from core.ownership import separate_choice_ink
             competing={q['id']:box for q in qs if (box:=separate_choice_ink(scoring_question(q),peers,a,ref,ink))}
+        from core.fraction_symbols import grade_symbols, is_comparison
+        symbols=[q for q in qs if is_comparison(q)]
+        if symbols:
+            progress(f'第{page_no}面：核对 {len(symbols)} 个分数比较符号')
+            rows=grade_symbols(config,symbols,peers,template,send_a,paper,record,frame)
+            if review_modes is not None:
+                for row in rows:row['review_read_box']=row['read_box']
+            results.extend(rows)
+            qs=[q for q in qs if not is_comparison(q)]
         tf=[q for q in qs if q.get('confirmed') and not q.get('needs_context') and is_tf_question(q,peers)]
         tf_ids={q['id'] for q in tf}
         regular=[q for q in qs if q['id'] not in spelling and q['id'] not in tf_ids]
