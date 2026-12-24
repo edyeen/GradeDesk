@@ -84,7 +84,7 @@ export function Step3GradingView({
   // Modals & Preview
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardLate, setWizardLate] = useState(false);
-  const [latePreview, setLatePreview] = useState<{ count: number; rows: { name: string; mapping: number[] }[] } | null>(null);
+  const [latePreview, setLatePreview] = useState<{ id: string; count: number; rows: { name: string; mapping: number[] }[] } | null>(null);
   const [lateAutoPair, setLateAutoPair] = useState(true);
   const [lateAutoGrade, setLateAutoGrade] = useState(true);
   const [mobileMode, setMobileMode] = useState<'new' | 'late' | 'rescan' | null>(null);
@@ -363,7 +363,7 @@ export function Step3GradingView({
         <button type="button" title={expanded ? '收起' : '放大查看'} aria-expanded={expanded}
           className={expanded ? 'w-full cursor-zoom-out' : 'flex min-w-0 flex-1 cursor-zoom-in items-center gap-2'}
           onClick={() => setExpandedRow(expanded ? null : cellKey)}>
-          <img src={lateMediaUrl(backend, row, pageIdx, mediaVer)} alt={label} loading="lazy"
+          <img src={lateMediaUrl(backend, row, pageIdx, mediaVer, latePreview?.id, activeBatch?.id)} alt={label} loading="lazy"
             className={'rounded border border-slate-200 object-contain ' + (expanded ? 'w-full' : 'h-12 w-9')}/>
           <span className="block truncate text-slate-700">{latePreview?.rows[row]?.name ?? ''}</span>
         </button>
@@ -606,7 +606,7 @@ export function Step3GradingView({
   function closeWizard() {
     if (busy) return;
     if (wizardLate) {
-      if (latePreview && activeBatch) void api.cancelLatePreview(activeBatch.id).catch(() => {});
+      if (latePreview && activeBatch) void api.cancelLatePreview(activeBatch.id, latePreview.id).catch(() => {});
       setLatePreview(null);
       setModalError(null);
       setWizardOpen(false);
@@ -636,7 +636,7 @@ export function Step3GradingView({
         paths: scan ? [] : chosen,
         is_photos: isPhotos,
       });
-      setLatePreview({ count: res.count, rows: res.rows });
+      setLatePreview({ id: res.preview_id, count: res.count, rows: res.rows });
       onNotify(`已载入 ${res.count} 份补交卷预览，请核对后确认追加`);
     } catch (e) {
       setModalError((e as Error).message);
@@ -707,7 +707,7 @@ export function Step3GradingView({
       setBusy(true);
       setModalError(null);
       try {
-        const res = await api.lateCommit(activeBatch.id);
+        const res = await api.lateCommit(activeBatch.id, latePreview.id);
         setData(res.batches);
         onStateChange(res.state);
         setImgVersion((v) => v + 1);
@@ -1283,7 +1283,11 @@ export function Step3GradingView({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => { setLatePreview(null); if (activeBatch) void api.cancelLatePreview(activeBatch.id).catch(() => {}); }}
+                onClick={() => {
+                  const id = latePreview.id;
+                  setLatePreview(null);
+                  if (activeBatch) void api.cancelLatePreview(activeBatch.id, id).catch(() => {});
+                }}
                 className="mr-auto rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
               >
                 清空预览

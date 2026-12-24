@@ -142,6 +142,7 @@ class WorkspaceSession:
         self.path: Path | None = None
         self.dirty = False
         self.project_generation = 0
+        self._late_preview = None
         self._review_file_baseline = None
         self._review_sidecar_baseline = None
         self._active_project_tasks: set[str] = set()
@@ -505,6 +506,7 @@ class WorkspaceSession:
             self._review_sidecar_baseline = None
             self.dirty = False
             self.project_generation += 1
+            self._late_preview = None
             return self.state_summary()
 
     def _load_project_consistent(self, target: Path):
@@ -585,6 +587,7 @@ class WorkspaceSession:
             self._review_sidecar_baseline = sidecar_sig if merged_sidecar else None
             self.dirty = bool(has_sidecar)
             self.project_generation += 1
+            self._late_preview = None
             if self.path is not None:
                 try:
                     remember_project(self.recent_path, self.path)

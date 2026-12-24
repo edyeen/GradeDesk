@@ -235,6 +235,10 @@ class LatePreviewBody(BaseModel):
     is_photos: bool = False
 
 
+class LateConfirmBody(BaseModel):
+    preview_id: str
+
+
 class BatchOffsetBody(BaseModel):
     batch_id: str = ''
     side: int = 1
@@ -690,8 +694,10 @@ def create_app(
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/late/{paper_index}/{page_index}')
-    def media_late_page(paper_index: int, page_index: int):
-        raw, media_type = _run(lambda: wf.read_extra_media(session, 'late', paper_index, page_index))
+    def media_late_page(paper_index: int, page_index: int,
+                        preview_id: str = Query(...), batch_id: str = Query(...)):
+        raw, media_type = _run(lambda: wf.read_extra_media(session, 'late', paper_index, page_index,
+                                                           preview_id=preview_id, batch_id=batch_id))
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/submission/{sub_index}/{page_index}')
@@ -919,12 +925,12 @@ def create_app(
                                             is_photos=body.is_photos))
 
     @app.delete('/api/batches/{batch_id}/late/preview')
-    def batch_late_cancel(batch_id: str):
-        return _run(lambda: wf.cancel_late_preview(session, batch_id))
+    def batch_late_cancel(batch_id: str, preview_id: str = Query(...)):
+        return _run(lambda: wf.cancel_late_preview(session, batch_id, preview_id))
 
     @app.post('/api/batches/{batch_id}/late/commit')
-    def batch_late_commit(batch_id: str):
-        return _run(lambda: wf.late_commit(session, batch_id))
+    def batch_late_commit(batch_id: str, body: LateConfirmBody):
+        return _run(lambda: wf.late_commit(session, batch_id, body.preview_id))
 
     # ── Step 4: Review & Fast Issue Queue ──
 
