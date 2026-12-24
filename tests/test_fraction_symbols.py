@@ -185,6 +185,16 @@ class FractionSymbols(unittest.TestCase):
         self.assertEqual(review_plan([held], questions, scope='all'), {})
         row, state = _merge(clear, held, questions[0])
         self.assertEqual((state, row['verdict']), ('uncertain', 'needs_review'))
+        # The precise-mode agreement path must not release a symbol hold, even
+        # when both passes report the same inserted answer at the same place.
+        agreed = dict(clear, revision_state='inserted', auto_approved=True)
+        disputed = dict(agreed, comparison_hold=True)
+        for first, second in ((disputed, agreed), (agreed, disputed)):
+            pending, status = _merge(first, second, questions[0], precise=True)
+            self.assertEqual((status, pending['verdict']), ('uncertain', 'needs_review'))
+            self.assertTrue(pending['comparison_hold'])
+            self.assertFalse(pending['reviewed'])
+            self.assertNotIn('auto_approved', pending)
         breaker = dict(model='third')
         run = {'results':[row], 'dual_review':{'items':{'F0':{'state':state}}}}
         self.assertEqual(pending_ties(run, questions, breaker), {})
