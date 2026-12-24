@@ -56,10 +56,12 @@ def readings(symbols):
 
 
 class FractionSymbols(unittest.TestCase):
-    def grade(self, symbols, rows, *, change=None, only=None, review=None):
+    def grade(self, symbols, rows, *, change=None, only=None, review=None, obstacles=()):
         template, scan, questions = sheet(symbols)
         if change:
             change(questions)
+        for dy in obstacles:
+            cv2.line(scan, (146, 200+dy), (174, 200+dy), (40,40,40), 2)
         def read(config, prompt, images):
             self.assertNotIn('1/5', prompt)
             self.assertNotIn('3/5', prompt)
@@ -155,7 +157,30 @@ class FractionSymbols(unittest.TestCase):
         for i, row in enumerate(rows[:4]):
             l, t, r, b = row['mark_box']
             self.assertAlmostEqual((l+r)*450, 160+i%3*270, delta=2)
-            self.assertAlmostEqual((t+b)*500, 200+i//3*180, delta=2)
+            if row['verdict'] == 'correct':
+                self.assertLess(b, row['read_box'][1])
+                self.assertAlmostEqual((row['answer_bbox'][1]+row['answer_bbox'][3])*500, 200, delta=2)
+            else:
+                self.assertAlmostEqual((t+b)*500, 200+i//3*180, delta=2)
+
+    def test_correct_tick_uses_only_nearby_clear_space(self):
+        for obstacles in ((), (-30,), (-30, 30)):
+            with self.subTest(obstacles=obstacles):
+                row, = self.grade(['<'], readings(['<']), obstacles=obstacles)
+                self.assertEqual(row['verdict'], 'correct')
+                self.assertEqual(row['transcription'], '<')
+                self.assertEqual(row['geometry_review'], len(obstacles)==2)
+                if not obstacles:
+                    self.assertLess(row['mark_box'][3], row['read_box'][1])
+                elif len(obstacles)==1:
+                    self.assertGreater(row['mark_box'][1], row['read_box'][3])
+                else:
+                    self.assertTrue(row['position_pending'])
+                    self.assertIsNone(row['mark_box'])
+        compact, = self.grade(['<'], readings(['<']), obstacles=(-38, 38))
+        self.assertEqual(compact['check_mm'], 4)
+        self.assertLess(compact['mark_box'][3], compact['read_box'][1])
+        self.assertFalse(compact['geometry_review'])
 
     def test_unknown_disagreement_or_invented_blank(self):
         for evidence in (readings(['<']), readings(['blank']), [],
