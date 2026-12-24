@@ -147,14 +147,17 @@ def validate_items(obj,ids,grading=False):
    x.update(transcription=str(x.get('transcription','')),uncertain=True,note='模型转录格式异常，请人工检查')
  return its
 
-def page_raster(pg, *, scan=False):
+def _page_is_scan(pg):
  # Scanned worksheets may also contain an invisible searchable text layer.
- # Keep existing vector-only layout behaviour and bound oversized rasters.
  rect=pg.rect
+ return any(fitz.Rect(im['bbox']).get_area()>=rect.get_area()*.50
+            for im in pg.get_image_info())
+
+def page_raster(pg, *, scan=False):
+ # Keep existing vector-only layout behaviour and bound oversized rasters.
  if not scan:
-  scan=any(fitz.Rect(im['bbox']).get_area()>=rect.get_area()*.50
-           for im in pg.get_image_info())
- scale=min(300/72 if scan else 2,3600/max(rect.width,rect.height))
+  scan=_page_is_scan(pg)
+ scale=min(300/72 if scan else 2,3600/max(pg.rect.width,pg.rect.height))
  return pg.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csRGB,alpha=False)
 
 def pdf_pages(data,name):
@@ -162,11 +165,20 @@ def pdf_pages(data,name):
  doc=fitz.open(stream=data,filetype='pdf'); result=[]
  if len(doc)>200:raise ValueError('每个PDF最多200页，请拆分文件')
  for n,pg in enumerate(doc):
-  pix=page_raster(pg)
-  rgb=Image.frombytes('RGB',(pix.width,pix.height),pix.samples)
+  scan=_page_is_scan(pg)
+  pix=page_raster(pg,scan=scan)
+  # Text/vector pages rasterize smaller and sharper as PNG; scanned pages
+  # carry paper grain and benefit from high-quality JPEG. Reuse the exact
+  # source JPEG when pixel parity holds (alpha10), otherwise re-encode.
+  if scan:
+   image=pdf_page_bytes(pg,raster=pix)
+   if not image.startswith(b'\xff\xd8'):
+    image=encode_jpeg(Image.frombytes('RGB',(pix.width,pix.height),pix.samples))
+  else:
+   image=pix.tobytes('png')
   from core.pdf_reference import extract_fields
   fields=extract_fields(pg)
-  result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pdf_page_bytes(pg,raster=pix)).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
+  result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(image).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
  return result
 
 def _open_image_bytes(data, path):

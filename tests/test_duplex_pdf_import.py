@@ -1,4 +1,5 @@
-import unittest
+import base64, io, unittest
+from PIL import Image
 from core.batching import append_duplex_pdf,pair_pages
 from core.engine import pdf_pages,fitz
 
@@ -12,6 +13,24 @@ class DuplexPDFTest(unittest.TestCase):
         append_duplex_pdf(pending,pages)
         self.assertEqual([x['pages'] for x in pair_pages(**pending)],[pages[:2],pages[2:]])
         self.assertFalse(pending['reverse'])
+
+    def test_text_pdf_keeps_png_and_scan_pdf_uses_jpeg(self):
+        with fitz.open() as doc:
+            page=doc.new_page(width=595,height=842)
+            page.insert_text((40,60),'1. 2 + 3 = 5')
+            text=doc.tobytes()
+        [text_page]=pdf_pages(text,'文字卷.pdf')
+        self.assertTrue(base64.b64decode(text_page['image']).startswith(b'\x89PNG'))
+
+        buf=io.BytesIO(); Image.new('RGB',(600,900),'white').save(buf,format='PNG')
+        with fitz.open() as doc:
+            page=doc.new_page(width=595,height=842)
+            page.insert_image(page.rect,stream=buf.getvalue())
+            page.insert_text((10,20),'1. word',render_mode=3)
+            scan=doc.tobytes()
+        [scan_page]=pdf_pages(scan,'扫描卷.pdf')
+        self.assertTrue(base64.b64decode(scan_page['image']).startswith(b'\xff\xd8'))
+        self.assertEqual(scan_page['pdf_mm'],[595*25.4/72,842*25.4/72])
 
     def test_append(self):
         p=dict(fronts=[1,3],backs=[4,2],reverse=True)
