@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 import uuid
 
-from core.answers import confirm_rubric
+from core.answers import can_bulk_confirm, confirm_rubric
 from core.app_state import invalidate_print_jobs
 from core.api_pool import batch_budget, concurrency, parse_keys, parse_parallel_limit, route_batch_budget
 from core.auto_review import grade_with_review
@@ -673,6 +673,9 @@ def update_question(session, question_id: str, payload: dict):
         content_changed = False
         for text_field in ('group', 'label', 'type', 'prompt', 'answer', 'rubric', 'context_note'):
             if text_field in payload:
+                if (target.get('context_status_error') and text_field in ('answer', 'rubric')
+                        and not isinstance(payload[text_field], str)):
+                    raise ValueError('请填写参考答案和评分规则。')
                 val = str(payload[text_field]).strip()
                 if updated.get(text_field, '') != val:
                     updated[text_field] = val
@@ -684,10 +687,16 @@ def update_question(session, question_id: str, payload: dict):
                 updated['page'] = new_page
                 content_changed = True
         if 'needs_context' in payload:
+            if target.get('context_status_error') and type(payload['needs_context']) is not bool:
+                raise ValueError('请明确选择是否仍缺少必要资料。')
             new_missing = bool(payload['needs_context'])
             if bool(updated.get('needs_context', False)) != new_missing:
                 updated['needs_context'] = new_missing
                 content_changed = True
+        if target.get('context_status_error'):
+            if payload.get('confirm') is not True and not updated.get('needs_context'):
+                raise ValueError('请核对答案和评分规则后点“保存并确认此题”解除资料提示。')
+            updated['context_note'] = target.get('context_note') or target['context_status_error']
         geometry_changed = False
         region_changed = False
         keep_read_region = 'read_region' in payload and payload['read_region'] is not None
@@ -726,7 +735,7 @@ def update_question(session, question_id: str, payload: dict):
             if updated.get('needs_context') or not updated.get('answer', '').strip() or not updated.get('rubric', '').strip():
                 raise ValueError('请补全参考答案与评分规则并取消“缺少资料”后再确认。')
             before_rubric = updated.get('rubric', '')
-            confirm_rubric(updated)
+            confirm_rubric(updated, individual=True)
             if updated.get('rubric', '') != before_rubric:
                 content_changed = True
         elif payload.get('confirm') is False:
@@ -828,7 +837,7 @@ def bulk_confirm_questions(session, *, override_ids: list[str] | None = None):
             for q in qs:
                 if q['id'] not in id_set:
                     continue
-                if q.get('answer', '').strip() and q.get('rubric', '').strip():
+                if can_bulk_confirm(q, override=True):
                     before = (bool(q.get('confirmed')), bool(q.get('needs_context')), q.get('rubric', ''))
                     if q.get('needs_context'):
                         q['teacher_override_note'] = q.get('context_note', '')
@@ -845,7 +854,7 @@ def bulk_confirm_questions(session, *, override_ids: list[str] | None = None):
                     skipped += 1
         else:
             for q in qs:
-                if not q.get('needs_context') and q.get('answer', '').strip() and q.get('rubric', '').strip():
+                if can_bulk_confirm(q):
                     before = (bool(q.get('confirmed')), q.get('rubric', ''))
                     confirm_rubric(q)
                     after = (bool(q.get('confirmed')), q.get('rubric', ''))
