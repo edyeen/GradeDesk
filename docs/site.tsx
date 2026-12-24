@@ -39,6 +39,7 @@ export default function Home(){
  <h1>AI 批改作业，<br/><em>红勾印回原卷。</em></h1>
  <p>把整班纸质作业交给纸羽，集中核对有疑问的题目。<br className="large"/>从批改到讲评，学生依然能拿到自己的那张练习纸。</p>
  <div className="actions"><a className="btn" href={exe}><Download size={20}/>Windows 64 位</a><a className="btn light" href={mac}><Download size={20}/>Mac 苹果芯片</a><a className="btn light" href="#setup"><BookOpen size={19}/>查看搭建教程</a>{mirror&&<a className="btn light" href={mirror}>备用下载</a>}</div>
+ <div className="start-links"><a href="./guide.html">新手图文教程</a><a href="./guide.pdf" download="纸羽-教师图文入门.pdf">下载 PDF</a><a href="./practice.zip" download="纸羽-模拟练习.zip">下载练习卷</a></div>
  <small>3.0 第八次预览版 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>Windows 未签名，Mac 未经 Apple 公证。请核实来源，先用样卷试批。</small></div>
  <div className="art" role="img" aria-label="纸羽识别英语练习上的手写单词和选择题，并在原卷上标出红勾与错题圈"/></section></div>
 <section className="wrap" id="preview"><h2>从核对到出纸</h2><p>真实英语作业匿名演示（点击可放大查看细节）</p>
@@ -46,6 +47,8 @@ export default function Home(){
 <dialog aria-label={photo[1]} ref={dialog} onClick={e=>{if(e.target===dialog.current)dialog.current.close()}}><button aria-label="关闭预览" onClick={()=>dialog.current?.close()}><X/></button>{photo.length>0&&<img key={photo[0]} alt={photo[2]} src={"./"+photo[0]+".png"} onClick={e=>e.currentTarget.classList.toggle("actual")}/>}</dialog>
 </section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v3.0.0-alpha.8"}><b>3.0 第八次预览版 更新说明 ↗</b></a>　Windows 改为单文件，修复部分电脑解压后启动失败。苹果芯片 Mac 可直接下载独立应用，请扫描后导入 PDF 或照片。</p></section></div>
  <section id="setup" className="wrap setup">
+ <aside className="starter"><div><strong>第一次用纸羽，先试批两份</strong><p>跟着 16 页图文教程，从配置模型到导出批注。用模拟练习卷就能完成，无需扫描仪。教程以 Windows Alpha.9 为例，可在<a href={repo+"/releases"}>全部版本</a>下载。</p></div>
+ <div className="actions"><a className="btn" href="./guide.html"><BookOpen size={18}/>在线阅读</a><a className="btn light" href="./guide.pdf" download="纸羽-教师图文入门.pdf">下载 PDF</a><a className="btn light" href="./practice.zip" download="纸羽-模拟练习.zip">模拟练习卷</a></div></aside>
  <h2>你手边有哪些设备？</h2><p>勾选已有设备，可多选。下方会显示适合你的搭建步骤。</p>
  <div className="equipment">{devices.map((name,i)=>{const Icon=icons[i];return <button key={name} aria-pressed={d[i]} onClick={()=>change(i)}><Icon size={30} strokeWidth={1.6}/>{name}<span>{d[i]&&<Check size={14} strokeWidth={3}/>}</span></button>})}</div>
  {aio&&<label><input type="checkbox" checked={color} onChange={()=>change(5)}/> 一体机支持彩色打印</label>}
@@ -53,7 +56,7 @@ export default function Home(){
  {!pc&&<p className="notice">纸羽支持 Windows 64 位电脑和苹果芯片 Mac。手机可拍照传卷，无法独立完成批改。可以先借用学校的电脑，再按下面的步骤试用。</p>}
  <ol>
  <li><b>下载并启动</b>　<a href={exe}>Windows</a> 双击 EXE，<a href={mac}>苹果芯片 Mac</a> 打开 DMG 后拖入「应用程序」。在「设备与纸张」勾选设备，选择实际纸型，例如 A4 或 16K。</li>
- <li><b>连接 AI</b>　在「设置与高级维护」中打开批改连接，选择百炼官方，填写自己的 <a href="https://help.aliyun.com/zh/model-studio/get-api-key" target="_blank" rel="noreferrer">千问 API Key</a>，测试连接并保存。模型按使用量计费。联网会发送相关图文，请先用匿名样卷。</li>
+ <li><b>连接 AI</b>　<a href="https://help.aliyun.com/zh/model-studio/get-api-key" target="_blank" rel="noreferrer">百炼 API Key</a> 创建成功后，<b>先别关窗口，立即复制完整密钥并安全保存。</b>新版密钥只完整显示一次，关闭后无法再复制完整内容。没保存请重置或重新创建。在纸羽的模型配置中选择百炼，粘贴完整密钥，通过 5 位数字读图测试后保存。联网会发送相关图文，可能计费，请先用匿名样卷。</li>
  <li><b>导入两三份试卷试批</b>　{scanner?<>Mac 请用「图像捕捉」扫描并导入文件。Windows 直连请安装厂商驱动和 <a href="https://www.naps2.com/download" target="_blank" rel="noreferrer">NAPS2</a>，选中扫描设备。教师答案卷排第一，学生卷依次放好。用 300 dpi 彩色扫描，双面保留空白页。{phone&&"也可以用手机扫码上传照片。"}</>:phone?"手机与电脑接入同一局域网，按电脑提示扫码，先拍教师答案卷，再拍学生卷。纸面铺平、四角拍全。也可以传到电脑再按文件名导入。":"先用现有 PDF 或按页码排好序的图片。新建作业，导入教师答案卷或空白试卷，再导入学生卷。没有文件时，可先用学校的复印机扫描成 PDF。"}</li>
  <li><b>确认后再批整班</b>　检查参考答案、题号和答题框。先试批一份，确认无串题再继续。到「核对疑点」逐题确认。</li>
  <li><b>{red?"把批注印回原卷":"在电脑上看结果"}</b>　{red?<>Mac 可导出批注 PDF 后按实际大小打印。Windows 直接打印需 <a href="https://www.sumatrapdfreader.org/download-free-pdf-viewer" target="_blank" rel="noreferrer">SumatraPDF</a>。在首页「设备与纸张」选择纸型或自定义尺寸，按 100% 打印测试纸。量好横纵两条线，勾选确认，再扫描正面或导入扫描件。同一设备、同一尺寸只校准一次，正反面共用。先试印一张，再按批次顺序放回原卷，只打印批注。单面打印机请分正反两次进纸。</>:"在「打印与讲评」导出 PDF，或在屏幕上讲评。没有彩印设备也能核对、统计和归档。"}</li>
