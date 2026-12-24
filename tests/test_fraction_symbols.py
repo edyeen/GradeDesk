@@ -49,6 +49,21 @@ def sheet(symbols):
     return template, scan, questions
 
 
+def tight_pair(gap=70, block_bottom=False):
+    template, scan, (first,) = sheet(['<'])
+    template, scan = (cv2.copyMakeBorder(a, 0, 273, 0, 0, cv2.BORDER_CONSTANT,
+                                       value=(255,255,255)) for a in (template, scan))
+    for page in (template, scan):
+        page[175+gap:226+gap] = page[175:226].copy()
+    cv2.line(scan, (146, 165), (174, 165), (40,40,40), 2)
+    if block_bottom:
+        cv2.line(scan, (146, 235+gap), (174, 235+gap), (40,40,40), 2)
+    for field in ('write_box', 'bbox'):
+        first[field] = [v*1000/1273 if i%2 else v for i,v in enumerate(first[field])]
+    box = [v+gap/1273 if i%2 else v for i,v in enumerate(first['write_box'])]
+    return template, scan, [first, dict(first, id='F1', label='2', bbox=box, write_box=box)]
+
+
 def readings(symbols):
     shape = {'>': 'right', '<': 'left', '=': 'parallel', 'blank': 'empty'}
     return [dict(id=f'S{i}', symbol=s, shape=shape[s], confidence='high')
@@ -181,6 +196,38 @@ class FractionSymbols(unittest.TestCase):
         self.assertEqual(compact['check_mm'], 4)
         self.assertLess(compact['mark_box'][3], compact['read_box'][1])
         self.assertFalse(compact['geometry_review'])
+
+    def test_tight_rows_do_not_share_a_tick_even_on_single_regrade(self):
+        def grade(gap=70, blocked=False, reverse=False, only=None, scale=1):
+            template, scan, qs = tight_pair(gap, blocked)
+            if reverse:
+                qs.reverse()
+            frames = {1:dict(source_size=[900,1273],target_size=[900,1273],
+                             matrix=[[scale,0,450*(1-scale)],[0,scale,636.5*(1-scale)]])} if scale!=1 else None
+            with patch('core.engine.call_model', return_value=(
+                    json.dumps({'items':readings(['<']*(1 if only else 2))}), {})):
+                run = grade_template({'model':'fake'}, qs, [encode(template)], {'mapping':[1]},
+                                     [210,297], lambda _:None, only_ids=only, paper_frames=frames,
+                                     prepared={1:(encode(scan), {'accepted':True})})
+            for row in run['results']:
+                self.assertEqual(row['verdict'], 'correct')
+                self.assertEqual(row['position_pending'], row['geometry_review'])
+                self.assertEqual(row['position_pending'], row['mark_box'] is None)
+            return {r['id']:r['mark_box'] for r in run['results']}
+
+        boxes = grade()
+        self.assertIsNone(boxes['F0'])
+        self.assertGreater(boxes['F1'][1], 291/1273)
+        self.assertEqual(grade(reverse=True), boxes)
+        for key in boxes:
+            self.assertEqual(grade(only={key}), {key: boxes[key]})
+        self.assertEqual(grade(blocked=True), {'F0':None, 'F1':None})
+        reduced = grade(gap=73, scale=.85)
+        self.assertIsNone(reduced['F0'])
+        self.assertIsNotNone(reduced['F1'])
+        spacious = grade(gap=81, blocked=True)
+        self.assertLess(spacious['F0'][3]+.4/297, 241/1273)
+        self.assertGreater(spacious['F1'][1]-.4/297, 241/1273)
 
     def test_unknown_disagreement_or_invented_blank(self):
         for evidence in (readings(['<']), readings(['blank']), [],

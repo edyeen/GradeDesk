@@ -259,7 +259,22 @@ def _read(config, views, record):
     return {r['id']: r for r in rows}
 
 
-def _place_tick(row, scan, paper, frame):
+def _owns_margin(margin, key, matches, w, h):
+    """Keep the padded tick on this ring's side of every pairwise bisector."""
+    x, y = matches[key][0][:2]
+    for other, (ring, _) in matches.items():
+        if other == key:
+            continue
+        u, v = ring[:2]
+        # The corner furthest towards the neighbour must still be nearer our ring.
+        px = w * (margin[2] if u > x else margin[0])
+        py = h * (margin[3] if v > y else margin[1])
+        if (px-x)**2 + (py-y)**2 >= (px-u)**2 + (py-v)**2:
+            return False
+    return True
+
+
+def _place_tick(row, scan, paper, frame, matches):
     """Keep the full check stroke off the student's sign, including in monochrome."""
     from core.print_geometry import physical_box
     l, t, r, b = row['read_box']
@@ -277,7 +292,7 @@ def _place_tick(row, scan, paper, frame):
         x0, x1 = cx-size*sx/2, cx+size*sx/2
         # Leave clearance for pen width, antialiasing and small registration errors.
         margin = [x0-.4*sx, y0-.4*sy, x1+.4*sx, y1+.4*sy]
-        if not valid_box(margin):
+        if not valid_box(margin) or not _owns_margin(margin, row['id'], matches, w, h):
             continue
         a, c, u, v = margin
         patch = scan[int(c*h):int(np.ceil(v*h)), int(a*w):int(np.ceil(u*w))]
@@ -361,6 +376,6 @@ def grade_symbols(config, questions, peers, template, scan, paper, record, frame
             # A blank must be circled at this slot, never at the shared question number.
             place_mark(row, dict(q, write_box=box, number_bbox=None), paper)
             if row['verdict'] == 'correct' and not row.get('position_pending'):
-                _place_tick(row, scan, paper, frame)
+                _place_tick(row, scan, paper, frame, matches)
             results.append(row)
     return results
