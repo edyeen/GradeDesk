@@ -256,9 +256,9 @@ class ClassroomWindow(tk.Toplevel):
             messagebox.showerror('无法读取现有班级', str(exc), parent=self)
             return
         plan = plan_batch_class_import(sheets, existing)
-        self.preview_batch_import(plan)
+        self.preview_batch_import(plan, source=(path, sheets))
 
-    def preview_batch_import(self, plan):
+    def preview_batch_import(self, plan, *, source=None):
         dialog = tk.Toplevel(self)
         dialog.title('批量导入班级预览')
         dialog.transient(self)
@@ -322,6 +322,10 @@ class ClassroomWindow(tk.Toplevel):
             if not ready:
                 return
             try:
+                if source is not None:
+                    path, sheets = source
+                    if read_roster(path) != sheets:
+                        raise ValueError('名单文件在预览后发生变化，请重新预览。整批未导入。')
                 results = self.app.class_register.batch_import_classes(
                     ready, allow_conflicts=allow_conflicts.get(),
                 )

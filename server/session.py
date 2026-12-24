@@ -814,7 +814,10 @@ class WorkspaceSession:
         # Bind the preview to the actual parsed rows and destination rosters.
         ids={s.get('existing_class_id') for s in plan}
         prior=[c for c in existing if c.get('id') in ids]
-        raw=json.dumps([plan,prior],sort_keys=True,ensure_ascii=False)
+        # Keep the existing preview ID format. The private transaction guard
+        # duplicates information already bound by prior and must stay on the plan.
+        public_plan = [{k: v for k, v in item.items() if k != '_roster_digest'} for item in plan]
+        raw=json.dumps([public_plan,prior],sort_keys=True,ensure_ascii=False)
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def preview_batch_class_import(self, file_path: str):
@@ -869,7 +872,7 @@ class WorkspaceSession:
             existing = self.class_register.list(include_archived=True)
             plan = plan_batch_class_import(sheets, existing)
             if preview_id is not None and preview_id!=self._roster_snapshot(plan,existing):
-                raise ValueError('名单文件或目标班级在预览后发生变化，请重新选择文件预览，原名单未修改。')
+                raise ValueError('名单文件或目标班级在预览后发生变化，请重新预览。整批未导入。')
             plan_by_name = {item['sheet_name']: item for item in plan}
             if sheet_names is not None:
                 requested = list(dict.fromkeys(sheet_names))
