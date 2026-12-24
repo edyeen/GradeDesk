@@ -211,6 +211,8 @@ def primary_layout(qs,pages,work,progress,teacher=False,samples=None):
     elif teacher:
         for side,page in enumerate(pages,1):
             prepare_page(page,(samples or {}).get(side,()))
+    from core.fraction_symbols import refine_layout
+    refine_layout(out,pages)
     report=[]
     for side in range(1,len(pages)+1):
         items=[q for q in out if q['page']==side]

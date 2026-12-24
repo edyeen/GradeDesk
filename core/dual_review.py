@@ -349,6 +349,10 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None):
     r=deepcopy(first)
     if not new:return r,'missing'
     if new.get('model_request_failed'):return r,'missing'
+    if first.get('comparison_hold') or new.get('comparison_hold'):
+        r.update(comparison_hold=True,verdict='needs_review',uncertain=True,
+                 reason='比较符号笔迹或位置证据不足，请教师核对原卷')
+        return r,'uncertain'
     agreement=both_wrong(first,new,q)
     if agreement:return agreement,'resolved'
     if first.get('other_choice_box') or new.get('other_choice_box'):
@@ -441,6 +445,7 @@ def pending_ties(run,questions,breaker):
     audits=run.get('dual_review',{}).get('items',{})
     held=locked_choice_conflicts(run,questions)
     return {r['id']:'arbiter' for r in run['results'] if r['id'] not in completed|held
+            and not r.get('comparison_hold')
             and review_issue(r) and not any(r.get(k) for k in ('tf_status','revision_expert','glyph_expert','reviewed','teacher_verdict','manual_mark'))
             and valid_box(byid.get(r['id'],{}).get('write_box'))
             and audits.get(r['id'],{}).get('state') in ('conflict','uncertain')

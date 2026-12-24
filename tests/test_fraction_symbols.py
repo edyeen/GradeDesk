@@ -1,0 +1,217 @@
+"""Synthetic fraction slots, with no teacher scans or network calls."""
+import copy
+import json
+import unittest
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from core.geometry import encode
+from core.fraction_symbols import SOURCE, is_comparison, slots, refine_layout
+from core.pipeline import grade_template
+
+
+def sheet(symbols):
+    template = np.full((1000, 900, 3), 255, 'uint8')
+    questions = []
+    for i, symbol in enumerate(symbols):
+        x, y = 160 + i%3*270, 200 + i//3*180
+        cv2.circle(template, (x, y), 20, (0, 0, 0), 2)
+        for u, n in ((x-45, 1), (x+45, 3)):
+            cv2.line(template, (u-12, y), (u+12, y), (0, 0, 0), 1)
+            for v, label in ((y-6, n), (y+18, 5)):
+                cv2.putText(template, str(label), (u-6, v), cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 0, 0), 1)
+        box = [(x-2)/900, (y+2)/1000, (x+20)/900, (y+22)/1000]
+        questions.append(dict(id=f'F{i}', label=str(i+1), page=1, type='填空题', group='分数比较',
+                              prompt='1/5 ○ 3/5', answer='<', rubric='只看符号',
+                              bbox=box, write_box=box[:], confirmed=True))
+    scan = template.copy()
+    for i, symbol in enumerate(symbols):
+        x, y = 160 + i%3*270, 200 + i//3*180
+        if symbol in ('>', '<'):
+            s = 1 if symbol == '>' else -1
+            for v in (-9, 9):
+                cv2.line(scan, (x-9*s, y+v), (x+9*s, y), (0, 0, 0), 2)
+        elif symbol == '=':
+            for v in (-5, 5):
+                cv2.line(scan, (x-10, y+v), (x+10, y+v), (0, 0, 0), 2)
+        elif symbol == 'x':
+            for v in (-10, 10):
+                cv2.line(scan, (x-9, y+v), (x+9, y-v), (0, 0, 0), 2)
+        elif symbol == '-':
+            cv2.line(scan, (x-10, y), (x+10, y), (0, 0, 0), 2)
+        elif symbol == 'faint':
+            for v in (-8, 8):
+                cv2.line(scan, (x-9, y+v), (x+9, y), (221, 221, 221), 2, cv2.LINE_AA)
+        elif symbol == 'broken':
+            for v in (-1, 1):
+                cv2.line(scan, (x-9, y+8*v), (x+2, y+3*v), (40, 40, 40), 2)
+    return template, scan, questions
+
+
+def readings(symbols):
+    shape = {'>': 'right', '<': 'left', '=': 'parallel', 'blank': 'empty'}
+    return [dict(id=f'S{i}', symbol=s, shape=shape[s], confidence='high')
+            for i, s in enumerate(symbols, 1)]
+
+
+class FractionSymbols(unittest.TestCase):
+    def grade(self, symbols, rows, *, change=None, only=None, review=None):
+        template, scan, questions = sheet(symbols)
+        if change:
+            change(questions)
+        def read(config, prompt, images):
+            self.assertNotIn('1/5', prompt)
+            self.assertNotIn('3/5', prompt)
+            self.assertNotIn('F0', prompt)
+            for image in images:
+                self.assertRegex(image['tag'], r'^S[1-8]$')
+                self.assertEqual(image['name'], image['tag'])
+            return json.dumps({'items': rows}), {'finish_reason': 'stop'}
+        with patch('core.engine.call_model', side_effect=read) as call:
+            run = grade_template({'model':'fake', '_grading_mode':'fast'}, questions,
+                                 [encode(template)], {'mapping':[1]}, [210, 297], lambda _: None,
+                                 prepared={1:(encode(scan), {'accepted':True})},
+                                 only_ids=only, review_modes=review)
+        self.calls = call.call_count
+        return run['results']
+
+    def test_print_anchors_and_manual_exclusion(self):
+        template, _, questions = sheet(['<', '>','='])
+        questions[1].update(layout_source='manual')
+        questions[2].update(layout_confirmed=True)
+        before = copy.deepcopy(questions)
+        refine_layout(questions, [encode(template)])
+        self.assertEqual(questions[1:], before[1:])
+        q = questions[0]
+        self.assertEqual(q['layout_source'], SOURCE)
+        self.assertAlmostEqual(q['anchor'][0]*900, 160, delta=1)
+        self.assertAlmostEqual(q['anchor'][1]*1000, 200, delta=1)
+        self.assertEqual(q['answer'], '<')
+        self.assertFalse(is_comparison(dict(q, answer='1/5 < 3/5')))
+        self.assertFalse(is_comparison(dict(q, prompt='选择运算符', group='运算')))
+        self.assertFalse(is_comparison(dict(q, answer='B')))
+
+    def test_integer_and_arithmetic_circles_stay_in_normal_grading(self):
+        for prompt, answer in [('16○6+8', '>'), ('4+9○13', '='), ('9○3=6', '-')]:
+            self.assertFalse(is_comparison(dict(prompt=prompt, group='在○里填符号', answer=answer)))
+
+    def test_adjacent_blanks_and_collision(self):
+        template, _, (q,) = sheet(['>'])
+        left = dict(q, id='L', answer='1/5', write_box=[.09,.18,.15,.22])
+        right = dict(q, id='R', answer='3/5', write_box=[.20,.18,.26,.22])
+        self.assertEqual(slots(template, [q, dict(q, id='dup')]), {})
+        refine_layout([left, q, right], [encode(template)])
+        self.assertLess(left['write_box'][2], q['write_box'][0])
+        self.assertLess(q['write_box'][2], right['write_box'][0])
+        self.assertEqual([r['layout_source'] for r in (left, q, right)], [SOURCE]*3)
+
+    def test_teacher_sheet_missing_direct_ids(self):
+        from core.vision_layout import primary_layout
+        from core.teacher_layout import validate_template_layout_before_batch
+        template, filled, questions = sheet(['>', '<', '='])
+        filled[np.any(filled != template, axis=2)] = (230,10,10)
+        page = dict(encode(filled), teacher_layout='colour', clean_reference=encode(template))
+        for i, q in enumerate(questions):
+            q.update(id=f'P1:Q1-{i+1}-1', confirmed=False)
+        with patch('core.auto_layout.ocr_rows', return_value=[]):
+            out, report, _ = primary_layout(questions, [page], ({}, {1:(filled,{})}), lambda _:None, True)
+        self.assertEqual(report[0]['local'], 3)
+        self.assertEqual(validate_template_layout_before_batch({}, [page], out), [])
+        self.assertEqual([q['answer'] for q in out], ['<']*3)
+
+    def test_obscured_ring_is_not_blank(self):
+        template, scan, questions = sheet(['blank'])
+        scan[170:231,130:191] = 255
+        with patch('core.engine.call_model', side_effect=AssertionError):
+            run = grade_template({}, questions, [encode(template)], {'mapping':[1]}, [210,297],
+                                 lambda _:None, prepared={1:(encode(scan), {})})
+        row, = run['results']
+        self.assertFalse(row['is_blank'])
+        self.assertEqual(row['verdict'], 'needs_review')
+
+    def test_light_pencil_or_broken_stroke_never_scored_as_blank(self):
+        for s in ('faint', 'broken'):
+            with self.subTest(ink=s):
+                result, = self.grade([s], readings(['blank']))
+                self.assertEqual(result['verdict'], 'needs_review')
+                self.assertFalse(result['is_blank'])
+                self.assertTrue(result['comparison_hold'])
+                self.assertEqual(self.calls, 0)
+        blank, = self.grade(['blank'], readings(['blank']))
+        self.assertTrue(blank['is_blank'])
+        self.assertEqual(blank['verdict'], 'incorrect')
+
+    def test_actual_strokes_before_answer(self):
+        def change(qs):
+            qs[2].update(prompt='1/5 ○ 1/5', answer='＝')
+        rows = self.grade(['<','>','=','blank','x','-'], readings(['<','>','=','blank']), change=change)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual([r['verdict'] for r in rows],
+                         ['correct','incorrect','correct','incorrect','needs_review','needs_review'])
+        self.assertEqual([r['transcription'] for r in rows[:3]], ['<','>','='])
+        self.assertTrue(rows[3]['is_blank'])
+        self.assertFalse(any(r['is_blank'] for r in rows[4:]))
+        for i, row in enumerate(rows[:4]):
+            l, t, r, b = row['mark_box']
+            self.assertAlmostEqual((l+r)*450, 160+i%3*270, delta=2)
+            self.assertAlmostEqual((t+b)*500, 200+i//3*180, delta=2)
+
+    def test_unknown_disagreement_or_invented_blank(self):
+        for evidence in (readings(['<']), readings(['blank']), [],
+                         [dict(readings(['>'])[0], confidence='low')],
+                         [dict(readings(['>'])[0], shape='left')],
+                         [dict(readings(['>'])[0], uncertain=True)],
+                         readings(['>'])*2):
+            result, = self.grade(['>'], evidence)
+            self.assertEqual(result['verdict'], 'needs_review')
+            self.assertFalse(result['is_blank'])
+
+    def test_missing_location_never_guessed(self):
+        def move(qs):
+            qs[0].update(layout_source='manual', write_box=[.7,.8,.8,.85])
+        result, = self.grade(['>'], [], change=move)
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(result['verdict'], 'needs_review')
+        self.assertTrue(result['position_pending'])
+
+    def test_ambiguous_sign_cannot_be_solved_by_general_review(self):
+        from core.auto_review import review_plan
+        from core.dual_review import _merge, pending_ties
+        from core.card_judge import judge_pending
+        held, = self.grade(['>'], readings(['<']))
+        clear, = self.grade(['>'], readings(['>']))
+        questions = sheet(['>'])[2]
+        self.assertEqual(review_plan([held], questions, scope='all'), {})
+        row, state = _merge(clear, held, questions[0])
+        self.assertEqual((state, row['verdict']), ('uncertain', 'needs_review'))
+        breaker = dict(model='third')
+        run = {'results':[row], 'dual_review':{'items':{'F0':{'state':state}}}}
+        self.assertEqual(pending_ties(run, questions, breaker), {})
+        with patch('core.card_judge.card', side_effect=AssertionError):
+            judge_pending({'_tie_breaker':breaker}, run, questions, [210,297], lambda _:None, lambda _:None)
+        self.assertEqual(run['results'][0]['verdict'], 'needs_review')
+
+    def test_recheck_single_symbol_preserves_teacher(self):
+        from core.regrade import merge_results
+        from core.auto_review import review_plan
+        rows = self.grade(['<','>'], readings(['>']), only={'F1'}, review={'F1':'line'})
+        self.assertEqual(rows[0]['id'], 'F1')
+        self.assertEqual(rows[0]['verdict'], 'incorrect')
+        q = sheet(['<','>'])[2]
+        saved = dict(rows[0], teacher_verdict=True, reviewed=True, teacher_transcription=True,
+                     transcription='<', verdict='correct', reason='教师确认', manual_mark=True,
+                     mark_box=[.44,.17,.50,.23])
+        self.assertEqual(review_plan([saved], q, scope='all'), {})
+        old = {'coordinate_space':'template', 'results':[saved], 'original_results':rows}
+        new = {'coordinate_space':'template', 'results':copy.deepcopy(rows), 'original_results':rows,
+               'auto_review_summary':{}}
+        for ids in ({'F1'}, None):
+            with self.subTest(ids=ids):
+                merged = merge_results(copy.deepcopy(old), copy.deepcopy(new), ids, q, [210,297],
+                                       preserve_teacher=True)
+                row, = merged['results']
+                self.assertEqual(row['verdict'], 'correct')
+                self.assertEqual(row['reason'], '教师确认')
+                self.assertEqual(row['transcription'], '<')
+                self.assertEqual(row['mark_box'], saved['mark_box'])

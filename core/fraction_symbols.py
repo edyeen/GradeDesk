@@ -1,0 +1,329 @@
+"""Bind fraction comparisons by printed geometry, never by the expected sign."""
+import re
+import unicodedata
+from collections import Counter
+
+import cv2
+import numpy as np
+
+from core.geometry import decode, print_gray
+from core.marks import valid_box
+
+SOURCE = 'fraction_circle'
+FRACTION = re.compile(r'\d+\s*[/／⁄]\s*\d+')
+
+
+def sign(value):
+    glyph = unicodedata.normalize('NFKC', str(value)).strip()
+    return glyph if glyph in ('<', '>', '=') else None
+
+
+def is_comparison(q):
+    if not sign(q.get('answer')) or q.get('omr_boxes') or q.get('answer_slot'):
+        return False
+    prompt = str(q.get('prompt', ''))
+    text = str(q.get('group', '')) + prompt
+    return (('分数' in text or len(FRACTION.findall(prompt)) == 2)
+            and re.search('比较|比一比|大小|○|〇|[<>＞＜]', text) is not None)
+
+
+def _rings(gray):
+    """Outer contours of small printed rings. Skip letters and filled disks."""
+    h, w = gray.shape
+    contours, _ = cv2.findContours((gray < 165).astype('uint8'), cv2.RETR_LIST,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    rings = []
+    for c in contours:
+        x, y, b, t = cv2.boundingRect(c)
+        if not (max(14, .009 * h) <= t <= .055 * h and .8 <= b/t <= 1.2):
+            continue
+        if not .70 <= cv2.contourArea(c)/(b*t) <= .82:
+            continue
+        cx, cy = x+b/2, y+t/2
+        points = c.reshape(-1, 2) + .5
+        radii = np.linalg.norm((points - (cx, cy))/(b, t), axis=1)
+        if np.min(radii) < .41 or np.max(radii) > .56:
+            continue
+        centre = gray[y+t//5:y+t-t//5, x+b//5:x+b-b//5]
+        if np.mean(centre < 165) > .38:
+            continue
+        rings.append((cx, cy, b, t))
+    found = []
+    for ring in sorted(rings, key=lambda r: -r[2]*r[3]):
+        x, y, b, t = ring
+        if not any(abs(x-u) < .3*b and abs(y-v) < .3*t for u, v, _, _ in found):
+            found.append(ring)
+    return found
+
+
+def _bars(ink, ring):
+    # Both bars must be on the ring's equator. Their values play no role.
+    x, y, b, t = ring
+    bars = []
+    for side in (-1, 1):
+        u, v = sorted((x+side*.53*b, x+side*2.45*b))
+        l, top = max(0, round(u)), max(0, round(y-.18*t))
+        strip = ink[top:round(y+.18*t), l:round(v)]
+        if not strip.size:
+            return
+        lines = cv2.morphologyEx(strip, cv2.MORPH_OPEN, np.ones((1, round(.38*b)), np.uint8))
+        candidates = [(l+i+width/2, top+j+height/2, width)
+                      for i, j, width, height, _ in cv2.connectedComponentsWithStats(lines)[2][1:].tolist()
+                      if .39*b <= width <= 1.15*b and height <= .15*t
+                      and abs(top+j+height/2-y) <= .105*t]
+        if len(candidates) != 1:
+            return
+        bars.append(candidates[0])
+    if abs(bars[0][0]+bars[1][0]-2*x) < .36*b:
+        return bars
+
+
+def slots(image, questions):
+    """Require an unambiguous one-to-one match, including when grading a single item."""
+    items = [q for q in questions if is_comparison(q)]
+    if not items:
+        return {}
+    h, w = image.shape[:2]
+    ink = (image.min(axis=2) < 165).astype('uint8')
+    targets = [(ring, bars) for ring in _rings(print_gray(image)) if (bars := _bars(ink, ring))]
+    matched = {}
+    for q in items:
+        box = q.get('write_box') or q.get('bbox')
+        if not valid_box(box):
+            continue
+        l, t, r, b = box
+        distances = []
+        for i, ((x, y, rw, rh), _) in enumerate(targets):
+            dx, dy = abs(x-(l+r)*w/2), abs(y-(t+b)*h/2)
+            if q.get('layout_source') == 'manual' and not (l <= x/w <= r and t <= y/h <= b):
+                continue
+            if dx <= 1.5*rw and dy <= 1.35*rh:
+                distances.append((np.hypot(dx/rw, dy/rh), i))
+        distances.sort()
+        if distances and (len(distances) == 1 or distances[1][0]-distances[0][0] > .25):
+            matched[q['id']] = distances[0][1]
+    counts = Counter(matched.values())
+    return {key: targets[i] for key, i in matched.items() if counts[i] == 1}
+
+
+def _place(q, box):
+    if (q.get('layout_confirmed') or q.get('answer_slot') or
+            q.get('layout_source') in ('manual', 'native_pdf_v084', 'table_cell_v090')):
+        return
+    if not valid_box(box):
+        return
+    for field in ('read_region', 'choice_slot_box', 'slot_box', 'auto_layout_note'):
+        q.pop(field, None)
+    cy = (box[1]+box[3])/2
+    q.update(write_box=box, bbox=box[:], anchor=[(box[0]+box[2])/2, cy],
+             ink_row_y=cy, layout_source=SOURCE, layout_confirmed=False)
+
+
+def refine_layout(questions, pages):
+    changed = False
+    for side, page in enumerate(pages, 1):
+        items = [q for q in questions if q.get('page') == side]
+        if (not any(is_comparison(q) and q.get('layout_source') != SOURCE for q in items)
+                or not (page.get('image') or page.get('image_ref'))):
+            continue
+        image = decode(page)
+        h, w = image.shape[:2]
+        matches = slots(image, items)
+        for i, q in enumerate(items):
+            if q['id'] not in matches:
+                continue
+            (x, y, b, t), bars = matches[q['id']]
+            _place(q, [(x-.55*b)/w, (y-.55*t)/h, (x+.55*b)/w, (y+.55*t)/h])
+            changed |= q.get('layout_source') == SOURCE
+            # Only adjust explicit fraction blanks flanking this comparison.
+            if not (0 < i < len(items)-1):
+                continue
+            pair = (items[i-1], items[i+1])
+            if not all(s.get('group') == q.get('group') and FRACTION.fullmatch(str(s.get('answer', '')).strip())
+                       for s in pair):
+                continue
+            for other, (cx, cy, length) in zip(pair, bars):
+                box = other.get('write_box') or other.get('bbox')
+                if not valid_box(box) or abs((box[1]+box[3])*h/2-cy) > t or abs((box[0]+box[2])*w/2-cx) > b:
+                    continue
+                dx = min(.91*b, max(.6*b, .84*length), abs(cx-x)-.59*b)
+                if dx >= max(.4*b, length/2):
+                    _place(other, [(cx-dx)/w, (cy-.74*t)/h, (cx+dx)/w, (cy+.74*t)/h])
+    return changed
+
+
+def _shape(mask):
+    """Independently check two bars or a lone two-stroke angle. None means abstain."""
+    h, w = mask.shape
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    pieces = [i for i in range(1, len(stats)) if stats[i, cv2.CC_STAT_AREA] >= max(3, .003*w*h)]
+    if len(pieces) == 2:
+        first, second = sorted((stats[i] for i in pieces), key=lambda row: row[1])
+        for x, y, width, height, area in (first, second):
+            if width < .31*w or height > .36*width or area < .45*width:
+                return None
+        if (second[1] - (first[1]+first[3]) >= .065*h
+                and abs(first[0]+first[2]/2-second[0]-second[2]/2) <= .20*w):
+            return '='
+    if len(pieces) != 1:
+        return None
+    points = np.column_stack(np.where(labels == pieces[0]))[:, ::-1].copy().astype('int32')
+    if not .018*w*h <= len(points) <= .165*w*h:
+        return None
+    hull = cv2.approxPolyDP(cv2.convexHull(points), .105*w, True).reshape(-1, 2)
+    if len(hull) != 3:
+        return None
+    # Require ink on both arms and no third stroke across the opening.
+    candidates = []
+    for i, tip in enumerate(hull):
+        a, b = hull[(i+1)%3], hull[(i+2)%3]
+        dx, ex = tip[0]-a[0], tip[0]-b[0]
+        if (dx*ex <= 0 or min(abs(dx), abs(ex)) < .16*w or abs(a[1]-b[1]) < .28*h
+                or not min(a[1], b[1])-.11*h <= tip[1] <= max(a[1], b[1])+.11*h):
+            continue
+        distances = []
+        for end in (a, b):
+            arm = end-tip
+            t = np.clip((points-tip) @ arm / (arm @ arm), 0, 1)
+            distances.append(np.linalg.norm(points-tip-t[:, None]*arm, axis=1))
+        if np.percentile(np.minimum(*distances), 95) <= .104*w:
+            candidates.append('>' if dx > 0 else '<')
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _clear_interior(gray, inside):
+    """A faint continuous pencil stroke can veto a blank, never supply a direction."""
+    paper = gray[inside]
+    if not paper.size or paper.min() < 211:
+        return False
+    # Compare with local paper brightness instead of a single darkness cutoff.
+    # Ignore isolated compression flecks, but hold even a short broken stroke.
+    faint = (inside & (gray <= np.percentile(paper, 90) - 10)).astype('uint8')
+    stats = cv2.connectedComponentsWithStats(faint)[2][1:]
+    span = max(3, .12*min(gray.shape))
+    return not any(max(w, h) >= span for _, _, w, h, _ in stats)
+
+
+def inspect(scan, ring, rings):
+    """Check that the printed boundary survives registration; return only this ring."""
+    x, y, b, t = ring
+    nearby = [r for r in rings if np.hypot(r[0]-x, r[1]-y) < .2*b
+              and .82*b <= r[2] <= 1.18*b and .82*t <= r[3] <= 1.18*t]
+    if len(nearby) == 1:
+        x, y, b, t = nearby[0]
+    h, w = scan.shape[:2]
+    l, top = round(x-b/2), round(y-t/2)
+    if l < 0 or top < 0 or l+b > w or top+t > h:
+        return
+    crop = scan[top:top+t, l:l+b].copy()
+    gray = crop.min(axis=2)
+    yy, xx = np.indices(gray.shape)
+    dx, dy = (xx+.5)/b-.5, (yy+.5)/t-.5
+    radius = np.hypot(dx, dy)
+    rim = (radius > .415) & (radius < .55) & (gray < 180)
+    if np.count_nonzero(np.histogram(np.arctan2(dy[rim], dx[rim]), 24, (-np.pi, np.pi))[0]) < 22:
+        return
+    inside = radius < .40
+    ink = (inside & (gray < 165)).astype('uint8')
+    glyph = _shape(ink)
+    if len(nearby) == 1 and _clear_interior(gray, inside):
+        glyph = 'blank'
+    view = [l/w, top/h, (l+b)/w, (top+t)/h]
+    crop[radius > .50] = 255
+    return view, glyph, cv2.resize(crop, (160, 160), interpolation=cv2.INTER_CUBIC)
+
+
+PROMPT = """逐张只读印刷圆圈里面实际手写的比较符号。圆周不算手写。禁止解题或猜答案。
+两笔相接看尖端方向，尖端朝左是 <，朝右是 >；两条分开的平行横线是 =。
+完全没有作答才填 blank。断笔、叠写、像数字或无法确定时填 unclear，不要补笔。
+按图片编号返回 JSON 对象 {"items":[{"id":"S1","symbol":"<|>|=|blank|unclear",
+"shape":"left|right|parallel|empty|unclear","confidence":"high|low"}]}。每图恰好一项。"""
+
+
+def _read(config, views, record):
+    from core import engine
+    from core.geometry import encode
+    from core.pipeline import request_reading
+    from core.spending import SpendingStop
+    images = [dict(encode(image, key), tag=key) for key, image in views.items()]
+    try:
+        raw, rec = request_reading(dict(config, _system_prompt=PROMPT), PROMPT, images,
+                                   '比较符号笔迹识别', record)
+        rows = engine.parse_json(raw, rec).get('items')
+    except (ValueError, OSError, SpendingStop):
+        return {}
+    if (not isinstance(rows, list) or len(rows) != len(views)
+            or any(not isinstance(r, dict) or not isinstance(r.get('id'), str) for r in rows)
+            or {r['id'] for r in rows} != set(views)):
+        return {}
+    return {r['id']: r for r in rows}
+
+
+def grade_symbols(config, questions, peers, template, scan, paper, record, frame=None):
+    """Send only isolated student circles. No answer key, question or adjacent operands."""
+    from core.grading_modes import group_route
+    from core.layout import place_mark
+    from core.print_geometry import physical_box
+    from core.spending import init_request_runtime
+    init_request_runtime(config)
+    shapes = {'<':'left', '>':'right', '=':'parallel', 'blank':'empty'}
+    matches = {}
+    if scan is not None and (template.get('image') or template.get('image_ref')):
+        image = decode(template)
+        if image.shape[:2] == scan.shape[:2]:
+            matches = slots(image, peers)
+    rings = _rings(print_gray(scan)) if matches else []
+    results = []
+    for start in range(0, len(questions), 8):
+        group = questions[start:start+8]
+        numbered = {f'S{i}': q for i, q in enumerate(group, 1)}
+        observations = {}
+        views = {}
+        for key, q in numbered.items():
+            match = matches.get(q['id'])
+            if (not match or not q.get('confirmed') or q.get('needs_context')
+                    or q.get('native_multi_review') or q.get('native_binding_conflict')):
+                continue
+            observed = inspect(scan, match[0], rings)
+            if observed:
+                view, local, crop = observed
+                observations[key] = view, local
+                if local:
+                    views[key] = crop
+        client = config
+        if config.get('_adaptive_stage'):
+            client = dict(config, model=group_route(config, False, group[0]))
+        readings = _read(client, views, record) if views else {}
+        for key, q in numbered.items():
+            view, local = observations.get(key, (None, None))
+            box = physical_box(view, frame) if frame is not None else view
+            answer = readings.get(key, {})
+            glyph = 'blank' if answer.get('symbol') == 'blank' else sign(answer.get('symbol'))
+            certain = (local is not None and glyph == local and answer.get('shape') == shapes[local]
+                       and not answer.get('uncertain') and not answer.get('ambiguous')
+                       and answer.get('confidence') == 'high' and valid_box(box))
+            row = dict(id=q['id'], label=q.get('label',''), page=q['page'], read_box=view,
+                       answer_bbox=box, geometry_review=not valid_box(box), reviewed=False,
+                       is_blank=False, uncertain=True, transcription='', verdict='needs_review',
+                       reason='未能唯一定位分数比较圆圈，请核对书写框' if not view else
+                              '圈内笔迹不清或识别证据不一致，请核对原卷')
+            if key in views:
+                row['read_model'] = client.get('model')
+                if key not in readings:
+                    row.update(model_request_failed=True, reason='比较符号识别未完成，请复核或重试')
+            if not certain and not row.get('model_request_failed'):
+                row['comparison_hold'] = True
+            if certain:
+                expected = sign(q['answer'])
+                ok = glyph == expected
+                blank = glyph == 'blank'
+                reason = ('已核对完整圆圈，未见作答' if blank else
+                          f'圈内手写 {glyph}，与参考符号 {expected}{"一致" if ok else "不一致"}')
+                row.update(uncertain=False, transcription='' if blank else glyph, is_blank=blank,
+                           verdict='correct' if ok else 'incorrect', reason=reason)
+                if blank:
+                    row['answer_bbox'] = None
+            # A blank must be circled at this slot, never at the shared question number.
+            place_mark(row, dict(q, write_box=box, number_bbox=None), paper)
+            results.append(row)
+    return results
