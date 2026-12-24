@@ -369,8 +369,13 @@ def allows_partial(q):
  rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
  for text in (rubric, answer):
   compact = text.replace(' ', '')
-  if (re.search(r'只判对错|只给满分或零分|(?:不|禁止|严禁|拒绝|无|取消|勿|别|未)'
-                r'(?:可|能|得|应|要|准|建议|允许|接受|支持|可以|再|予以|给予|给出|给|判|计|设|算|打|评|为){0,5}' + _HALF, compact)
+  # Leave questions, discretionary decisions and negated instructions to
+  # the teacher. Adverbs may intervene between the negation and the award.
+  if (re.search(r'只判对错|只给满分或零分|(?:不|禁止|严禁|拒绝|无|取消|勿|别|未|请勿|不得)'
+                r'[^。;!?\n]*' + _HALF, compact)
+      or re.search(r'是否|能否|可否|要不要|给不给|判不判|酌情|待定|另议|视情况|[?]|'
+                   r'(?:老师|教师|人工).{0,8}(?:决定|确定|裁定|判断|核对|复核|确认|处理|裁决|把握)', compact)
+      or re.search(_HALF + r'(?:吗|么|呢|需|待|由|仅供)', compact)
       or re.search(_HALF + r'(?:不适用|不允许|不予采用|禁止|不可|无效)', compact)
       or re.search(r'\b(?:no|not|never|without|deny|disallow)\b[^.;!?]*\bpartial credit\b', text)
       or re.search(r'\bpartial credit (?:is )?(?:not|forbidden|disallowed)\b', text)):

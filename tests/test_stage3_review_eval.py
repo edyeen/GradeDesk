@@ -340,6 +340,8 @@ class ReviewFixControls(unittest.TestCase):
                  dict(Q, rubric='按题意判断', answer='一分半分都不能少'),
                  dict(Q, rubric='', answer='partial credit')]
         for rule in ('不可给半分', '本题不允许半对', '只判对错，不给半分', '半对需讨论',
+                     '不予判半对', '不能酌情给半分', '是否给半分由老师决定', '给半分吗？',
+                     '语法错误给半对，须教师确认', '语法错误给半对？', 'should we give partial credit?',
                      '不能给 0.5 分', '不可以判半对', 'do not award partial credit',
                      'no partial credit', 'partial credit is not allowed'):
             cases.append(dict(Q, rubric=rule))
