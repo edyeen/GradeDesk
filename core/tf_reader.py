@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from math import radians,tan
 import re
-import time
 
 import cv2
 import numpy as np
@@ -19,6 +18,7 @@ from core.pipeline import extend_review_crop, request_reading
 from core.print_geometry import physical_box
 from core.revisions import _ink_supported
 from core.spending import SpendingStop, forget_response, init_request_runtime
+from core.model_response import mark_request_failed, request_failure_reason
 
 
 TF_READER_VERSION = 118
@@ -102,26 +102,19 @@ def _read(config, q, crop, record, *, check=False, focus=None, arbitration=False
     if focus:
         prompt+=f'\n保留笔迹中心在 x={focus[0]:.0f}, y={focus[1]:.0f}（0–1000）。只读该绿色框。'
     stage='判断题字形仲裁' if arbitration else '判断题字形复读' if check else '判断题字形识别'
-    for attempt in range(3):
-        log={}
-        try:
-            raw,log=request_reading({**config,'_system_prompt':PROMPT,'stream':False},prompt,[crop.image],
-                                    stage,lambda rec:record({**rec,'attempt':attempt+1}))
-            items=engine.parse_json(raw,log).get('items')
-            if (isinstance(items,list) and len(items)==1 and isinstance(items[0],dict)
-                and items[0].get('id')==key and items[0].get('letter') in ('T','F','uncertain')):
-                if log.get('fallback_model'):
-                    return {**items[0],'_official_fallback_model':log['fallback_model']}
-                return items[0]
-        except (ValueError,OSError,AttributeError):
-            pass
+    raw,log=request_reading({**config,'_system_prompt':PROMPT,'stream':False},prompt,[crop.image],stage,record)
+    try:
+        items=engine.parse_json(raw,log).get('items')
+        if (isinstance(items,list) and len(items)==1 and isinstance(items[0],dict)
+            and items[0].get('id')==key and items[0].get('letter') in ('T','F','uncertain')):
+            if log.get('fallback_model'):
+                return {**items[0],'_official_fallback_model':log['fallback_model']}
+            return items[0]
+        raise ValueError('判断题返回题号或字母格式异常')
+    except ValueError:
         if log.get('cache_key'):
             forget_response(config,log['cache_key'])
-        status=log.get('http_status')
-        if attempt==2 or status in (400,401,403,404,405,413,422):
-            break
-        time.sleep(2**attempt)
-    return {}
+        raise
 
 
 def _model_option(config,name):
@@ -412,6 +405,7 @@ def grade_tf_group(config, questions, scan, ref, ink, competing, paper, record, 
         crop=None
         primary={};checked={};arb=None;recheck=False;risk=False;failed=False;local_f=None
         arbitration_required=False
+        failure=None
         if scan is not None and valid_box(q.get('write_box')) and not (
             q.get('native_multi_review') or q.get('native_binding_conflict')):
             try:
@@ -439,17 +433,23 @@ def grade_tf_group(config, questions, scan, ref, ink, competing, paper, record, 
                         used={endpoint_identity(actual(primary_route,primary)),endpoint_identity(actual(second_route,checked))}
                         if arb and endpoint_identity(actual(third_route,arb)) in used:arb={}
                     failed=not primary or (recheck and bool(second_client) and not checked)
-            except (ValueError,cv2.error):
+            except cv2.error:
                 pass
-            except SpendingStop:
+            except (ValueError,OSError,SpendingStop) as exc:
                 failed=True
-        return fuse_tf_readings(q,evidence,primary,checked,scan,ref,crop,outside,recheck,paper,
+                stage='判断题仲裁' if arbitration_required else '判断题复读' if primary else '判断题识别'
+                failure=request_failure_reason(stage,exc)
+        row=fuse_tf_readings(q,evidence,primary,checked,scan,ref,crop,outside,recheck,paper,
                                 frame=frame,failed=failed,peers=peers,ink=ink,arbitrated=arb,risk=risk,
                                 primary_strong=strong_tf_model(actual(primary_route,primary)),
                                 checked_strong=strong_tf_model(actual(second_route,checked)),
                                 local_f=local_f,arbitration_required=arbitration_required,models={key:route.get('model') for key,route in
                                         (('primary',actual(primary_route,primary)),('second',actual(second_route,checked)),
                                          ('arbitration',actual(third_route,arb or {}))) if route})
+        if failed:
+            mark_request_failed(row,failure or '判断题独立复读未完成，请教师核对')
+            row['tf_status']='pending'
+        return row
 
     # Separate from the group executor, whose workers may be waiting here.
     return list(TF_POOL.map(one,questions))

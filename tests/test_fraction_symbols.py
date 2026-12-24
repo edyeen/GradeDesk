@@ -93,6 +93,20 @@ class FractionSymbols(unittest.TestCase):
         self.calls = call.call_count
         return run['results']
 
+    def test_failed_comparison_is_not_a_blank_or_illegible_symbol(self):
+        template, scan, questions = sheet(['<','>','='])
+        with patch('core.engine.call_model', return_value=('', {'http_status':403})) as call:
+            run = grade_template({'model':'fake', '_grading_mode':'fast'}, questions,
+                                 [encode(template)], {'mapping':[1]}, [210,297], lambda _:None,
+                                 prepared={1:(encode(scan), {'accepted':True})})
+        call.assert_called_once()
+        self.assertEqual(len(run['results']), 3)
+        for row in run['results']:
+            self.assertEqual(row['verdict'], 'needs_review')
+            self.assertFalse(row['is_blank'])
+            self.assertTrue(row['model_request_failed'])
+            self.assertIn('HTTP 403', row['reason'])
+
     def test_print_anchors_and_manual_exclusion(self):
         template, _, questions = sheet(['<', '>','='])
         questions[1].update(layout_source='manual')

@@ -8,6 +8,7 @@ from core.layout import review_issue
 from core.marks import DECIDED, valid_box
 from core.spelling import spelling_spec
 from core.spending import SpendingStop
+from core.model_response import request_failure_reason
 
 
 def deduction_requires_review(row,question):
@@ -39,7 +40,7 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
                     or (q and has_choice_rubric(q)) or rev_risk(r))
         proposed_deduction=guarded and r.get('verdict')=='incorrect' and not r.get('is_blank') and not clear_deduction(r)
         if (not q or not q.get('confirmed') or q.get('needs_context') or q.get('native_multi_review')
-                or r.get('comparison_hold')
+                or r.get('comparison_hold') or (r.get('revision_expert')=='missing' and r.get('model_request_failed'))
                 or r.get('tf_status') or r.get('revision_expert') in ('resolved','ambiguous') or r.get('glyph_expert') or r.get('teacher_verdict') or r.get('manual_mark') or r.get('reviewed')
                 or (r.get('auto_review') and not independent)
                 or (scope!='all' and not risk_check and not review_issue(r) and not unresolved_revision and not pair and not proposed_deduction
@@ -146,12 +147,17 @@ def merge_auto_review(rows,replies,questions,plan):
     out=[];resolved=0
     for previous in rows:
         key=previous['id'];r=deepcopy(previous)
-        if key not in plan:
+        if key not in plan or r.get('teacher_verdict'):
             out.append(r);continue
         deduction=deduction_requires_review(r,byid.get(key))
         new=second.get(key)
         if not new or new.get('model_request_failed'):
-            if r.get('revision_state')=='inserted':
+            if new and new.get('model_request_failed'):
+                r.update(verdict='needs_review',is_blank=False,reviewed=False,
+                         reason=new.get('reason') or '自动复读请求未完成，请核对调用记录')
+                r.pop('auto_approved',None)
+                r.pop('score_ratio',None)
+            elif r.get('revision_state')=='inserted':
                 r.update(verdict='needs_review',reason='插入补写未完成复读，请核对完整原答')
             elif r.get('revision_state')=='cancelled':
                 r.update(verdict='needs_review',reason='划掉的答案尚未完成扩大范围复核，请确认是否另写了新答案')
@@ -283,7 +289,7 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
         error=str(exc)
         checked={'results':[]}
     except (ValueError,OSError) as exc:
-        error=str(exc)
+        error=request_failure_reason('自动复读',exc)
         checked={'results':[]}
     finally:
         if previous is None:config.pop('rewrite_second_look',None)
@@ -293,7 +299,12 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
         # An interrupted optional pass can be resumed later with the same
         # saved first-pass evidence. Do not tag it permanently as attempted.
         for r in rows:
-            if r['id'] in plan and r.get('auto_review')=='incomplete':r.pop('auto_review')
+            if r['id'] in plan and r.get('auto_review')=='incomplete' and not r.get('teacher_verdict'):
+                r.pop('auto_review')
+                if not config.get('_grading_mode'):continue
+                r.update(verdict='needs_review',reviewed=False,is_blank=False,reason=error)
+                r.pop('auto_approved',None)
+                r.pop('score_ratio',None)
     summary=dict(resolved=resolved,attempted=len(plan),remaining=sum(bool(review_issue(r)) for r in rows))
     if error:summary['error']=error
     progress(f'自动复核完成：解决 {resolved} 题；剩余 {summary["remaining"]} 题交给老师')
@@ -413,17 +424,20 @@ def _grade_prepared_sheet(config,planned,templates,submission,paper,record,progr
     if reviewer is not None:
         from core.dual_review import collect_usage
         initial['dual_first_usage']=collect_usage(logs)['grading']
-    local=[r for r in initial['results'] if 'omr_levels' in r]
-    if not local:
+    # Failed first passes must wait for a teacher or an explicit retry.
+    # Keep them out of every automatic reader, including expert passes.
+    skipped={r['id']:r for r in initial['results'] if 'omr_levels' in r or r.get('model_request_failed')}
+    if not skipped:
         return recheck_completed(config,initial,planned,templates,submission,paper,record,progress,prepared=prepared,
                                  reviewer=reviewer,scope=scope,evidence_cache=evidence_cache)
     original=initial['original_results']
-    rest={**initial,**{k:[r for r in initial[k] if 'omr_levels' not in r] for k in ('results','original_results')}}
+    rest={**initial,**{k:[r for r in initial[k] if r['id'] not in skipped] for k in ('results','original_results')}}
     if rest['results']:
         rest=recheck_completed(config,rest,planned,templates,submission,paper,record,progress,prepared=prepared,
                                reviewer=reviewer,scope=scope,evidence_cache=evidence_cache)
     else:rest['auto_review_summary']=dict(attempted=0,resolved=0)
-    byid={r['id']:r for r in rest['results']+local}
+    byid={r['id']:r for r in rest['results']}
+    byid.update(skipped)
     rest.update(results=[byid[r['id']] for r in original],original_results=original)
     rest['auto_review_summary']['remaining']=sum(review_issue(r) for r in rest['results'])
     return rest

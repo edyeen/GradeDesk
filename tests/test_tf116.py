@@ -94,21 +94,24 @@ class FocusedTFTest(unittest.TestCase):
         self.assertTrue(review_issue(fuse(primary,second,primary_strong=True)))
         self.assertFalse(review_issue(fuse(reading('q','T'),second,arbitrated=reading('q','F'))))
 
-    def test_reread_retries_network_and_bad_format(self):
+    def test_reread_stops_on_network_or_bad_format_and_can_retry(self):
         config=run_config()
         config['tf_primary_model']='qwen3.7-flash'
         self.scan[211:219,205:215]=255
         primary=json.dumps({'items':[reading('q','F',1)]})
         second=json.dumps({'items':[reading('q','F')]})
-        responses=[(primary,{}),('',{'http_status':503,'error':'mock'}),
-                   ('{"items":[]}',{}),(second,{})]
-        with patch('core.engine.call_model',side_effect=responses) as call, patch('core.tf_reader.time.sleep') as wait:
-            row,=grade_tf_group(config,[self.q],self.scan,self.ref,
-                                {'q':{'ink_state':'ink','ink_bbox':self.box}},{},PAPER,lambda _:None)
-        self.assertEqual([args.args[0]['model'] for args in call.call_args_list],
-                         ['qwen3.7-flash','qwen3.8-max','qwen3.8-max','qwen3.8-max'])
-        self.assertEqual([args.args[0] for args in wait.call_args_list],[1,2])
-        self.assertFalse(review_issue(row))
+        for reply,reason in [(('',{'http_status':503,'error':'mock'}),'HTTP 503'),
+                             (('{"items":[]}',{}),'格式异常'),((second,{}),None)]:
+            with self.subTest(reason=reason), patch('core.engine.call_model',side_effect=[(primary,{}),reply]) as call:
+                row,=grade_tf_group(config,[self.q],self.scan,self.ref,
+                                    {'q':{'ink_state':'ink','ink_bbox':self.box}},{},PAPER,lambda _:None)
+                self.assertEqual([args.args[0]['model'] for args in call.call_args_list],
+                                 ['qwen3.7-flash','qwen3.8-max'])
+                if reason:
+                    self.assertTrue(row['model_request_failed'])
+                    self.assertEqual(row['verdict'],'needs_review')
+                    self.assertIn(reason,row['reason'])
+                else:self.assertFalse(review_issue(row))
 
 
 @unittest.skipUnless(os.environ.get('GRADEDESK_602_SAMPLE') and os.environ.get('GRADEDESK_602_115_ARCHIVE'),

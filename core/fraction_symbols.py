@@ -8,6 +8,8 @@ import numpy as np
 
 from core.geometry import decode, print_gray
 from core.marks import valid_box
+from core.model_response import mark_request_failed, request_failure_reason
+from core.spending import SpendingStop
 
 SOURCE = 'fraction_circle'
 FRACTION = re.compile(r'\d+\s*[/／⁄]\s*\d+')
@@ -244,14 +246,10 @@ def _read(config, views, record):
     from core import engine
     from core.geometry import encode
     from core.pipeline import request_reading
-    from core.spending import SpendingStop
     images = [dict(encode(image, key), tag=key) for key, image in views.items()]
-    try:
-        raw, rec = request_reading(dict(config, _system_prompt=PROMPT), PROMPT, images,
-                                   '比较符号笔迹识别', record)
-        rows = engine.parse_json(raw, rec).get('items')
-    except (ValueError, OSError, SpendingStop):
-        return {}
+    raw, rec = request_reading(dict(config, _system_prompt=PROMPT), PROMPT, images,
+                               '比较符号笔迹识别', record)
+    rows = engine.parse_json(raw, rec).get('items')
     if (not isinstance(rows, list) or len(rows) != len(views)
             or any(not isinstance(r, dict) or not isinstance(r.get('id'), str) for r in rows)
             or {r['id'] for r in rows} != set(views)):
@@ -343,7 +341,12 @@ def grade_symbols(config, questions, peers, template, scan, paper, record, frame
         client = config
         if config.get('_adaptive_stage'):
             client = dict(config, model=group_route(config, False, group[0]))
-        readings = _read(client, views, record) if views else {}
+        failure = request_failure_reason('比较符号识别')
+        try:
+            readings = _read(client, views, record) if views else {}
+        except (ValueError, OSError, SpendingStop) as exc:
+            failure = request_failure_reason('比较符号识别', exc)
+            readings = {}
         for key, q in numbered.items():
             view, local = observations.get(key, (None, None))
             box = physical_box(view, frame) if frame is not None else view
@@ -360,7 +363,7 @@ def grade_symbols(config, questions, peers, template, scan, paper, record, frame
             if key in views:
                 row['read_model'] = client.get('model')
                 if key not in readings:
-                    row.update(model_request_failed=True, reason='比较符号识别未完成，请复核或重试')
+                    mark_request_failed(row, failure)
             if not certain and not row.get('model_request_failed'):
                 row['comparison_hold'] = True
             if certain:

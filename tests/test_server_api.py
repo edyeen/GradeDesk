@@ -2153,13 +2153,18 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(kw['only_ids'],{'Q1'})
             return dict(coordinate_space='template',pipeline_version=121,
                         results=[dict(rows[0],verdict='incorrect',reviewed=False,auto_approved=False)])
-        for mock in (RuntimeError('未完成'),grade):
+        def forbidden(*args, **kwargs):
+            return dict(results=[dict(id='Q1', verdict='needs_review', model_request_failed=True,
+                                      reason='学生识别请求未完成。HTTP 403，网关拒绝访问')])
+        for mock in (RuntimeError('未完成'),forbidden,grade):
             conn=({'provider':'mock','url':'https://mock.local/v1','model':'m','key':'k',
                    '_grading_mode':'fast','max_calls':10,'_auto_max_calls':False,'parallel_limit':1},None,'issues')
             with patch('server.workflow_ops._build_grade_connections',return_value=conn), patch('server.workflow_ops.grade_with_review',side_effect=mock):
                 task=post(f'batches/{bid}/grade',dict(mode='fast',question_id='Q1'))
                 result=self._wait_task(task['id'])
             self.assertEqual(result['status'],'done',result)
+            if mock is forbidden:
+                self.assertIn('HTTP 403', result['result']['failures'][0])
             first,second=project['runs'][-1]['results']
             self.assertEqual(second,other)
             self.assertEqual(bool(first.get('answer_stale')),mock!=grade,result)

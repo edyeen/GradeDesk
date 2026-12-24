@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from threading import BoundedSemaphore, Event, RLock, Thread
 from core.api_pool import ApiKeyPool, parse_keys
 from core.model_response import request_options
+from core.review_fallback import temporary_failure
 from core.image_store import image_base64_hash
 class SpendingStop(RuntimeError):pass
 
@@ -95,8 +96,7 @@ def guarded_call(config,prompt,pages,transport):
     key=signature_key(signature)
     cache=config.setdefault('_cache',{});meter=config.setdefault('_meter',{'calls':0,'tokens':0})
     lock=config.get('_request_lock') or nullcontext()
-    flights=config.get('_inflight')
-    owner=None
+    flights=config['_inflight']
     # Older projects included the entire route in every request key. Consult
     # that namespace only for identical requests on the original route.
     legacy_namespace = config.get('_legacy_cache_namespace')
@@ -104,21 +104,25 @@ def guarded_call(config,prompt,pages,transport):
         legacy_key = signature_key({**signature, 'namespace': legacy_namespace})
         if legacy_key in cache:
             key = legacy_key
-    while True:
-        with lock:
-            _check_cancel(config)
-            if key in cache:
-                saved=cache[key]
-                rec=copy.deepcopy(saved['record'])
-                rec.update(cached=True,seconds=0,time=time.strftime('%Y-%m-%d %H:%M:%S'),
-                           usage={'prompt_tokens':0,'completion_tokens':0,'total_tokens':0},
-                           request_number=meter['calls'],task_tokens=meter['tokens'],cache_key=key)
-                return saved['output'],rec
-            active=flights.get(key) if flights is not None else None
-            if active is None:
-                if flights is not None:owner=flights[key]=Future()
-                break
-        active.result()
+    with lock:
+        _check_cancel(config)
+        if key in cache:
+            saved=cache[key]
+            rec=copy.deepcopy(saved['record'])
+            rec.update(cached=True,seconds=0,time=time.strftime('%Y-%m-%d %H:%M:%S'),
+                       usage={'prompt_tokens':0,'completion_tokens':0,'total_tokens':0},
+                       request_number=meter['calls'],task_tokens=meter['tokens'],cache_key=key)
+            return saved['output'],rec
+        active=flights.get(key)
+        if active is None:owner=flights[key]=Future()
+    if active is not None:
+        # A waiter shares the attempt even if its result is not cacheable.
+        # Only a new, explicit call may retry after this flight has ended.
+        output,shared=active.result()
+        _check_cancel(config)
+        rec=copy.deepcopy(shared)
+        rec.update(cached=True,seconds=0,usage={'prompt_tokens':0,'completion_tokens':0,'total_tokens':0})
+        return output,rec
     try:
         with config['_request_slots']:
             output,rec=network_attempts(config,prompt,pages,transport,meter,lock)
@@ -128,6 +132,8 @@ def guarded_call(config,prompt,pages,transport):
             if body.startswith('```'):body='\n'.join(body.splitlines()[1:-1])
             good=(bool(body) if config.get('_plain_ocr') else isinstance(json.loads(body),(dict,list)))
             good=good and rec.get('finish_reason') in (None,'stop') and not rec.get('error')
+            status=rec.get('http_status')
+            good=good and not rec.get('transport_failure') and (status is None or 200<=status<300)
         except (ValueError,TypeError):good=False
         if good:
             with lock:
@@ -135,12 +141,14 @@ def guarded_call(config,prompt,pages,transport):
                 entry={'output':output,'record':copy.deepcopy(rec)}
                 cache[key]=entry
                 if config.get('_cache_write'):config['_cache_write'](key,entry)
+        owner.set_result((output,copy.deepcopy(rec)))
         return output,rec
+    except BaseException as exc:
+        owner.set_exception(exc)
+        raise
     finally:
-        if owner is not None:
-            with lock:
-                flights.pop(key,None)
-                owner.set_result(None)
+        with lock:
+            flights.pop(key,None)
 
 
 def network_attempts(config,prompt,pages,transport,meter,lock):
@@ -193,6 +201,6 @@ def network_attempts(config,prompt,pages,transport,meter,lock):
         finally:
             switch=pool.release(credential,failed) if pool else False
             if switch:status(0)
-        if not switch:return output,rec
+        if not switch or not temporary_failure(output,rec):return output,rec
         attempted.add(credential)
         if len(attempted)>=len(keys):return output,rec

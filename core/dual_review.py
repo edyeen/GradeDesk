@@ -11,6 +11,7 @@ from core.auto_review import (_certain, _text as _normalized_text, review_plan, 
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
 from core.spending import SpendingStop
+from core.model_response import request_failure_reason
 
 SCOPES={'risk':'复核选择、疑点、扣分和高风险题','issues':'只审核有疑点的题','all':'审核全部可复读题'}
 STATUS={'agreed':'一致','resolved':'复判解决','conflict':'两模型分歧','uncertain':'仍有疑点','missing':'未取得复判'}
@@ -599,9 +600,11 @@ def precision_verify(grader,breaker,run,questions,templates,submission,paper,rec
             lambda rec:record({**rec,'model_role':'review','stage':'精确复核'}),progress,
             only_ids=set(plan),review_modes=plan,prepared=prepared,paper_frames=paper_frames,evidence_cache=evidence_cache,review_floor=review_read_floor(run))
     except (ValueError,OSError,SpendingStop) as exc:
-        tie_error=str(exc)
+        tie_error=request_failure_reason('仲裁',exc)
         checked={'results':[]}
     byid={q['id']:q for q in questions}; third={r['id']:r for r in checked['results']}
+    if not tie_error:
+        tie_error=next((r['reason'] for r in third.values() if r.get('model_request_failed') and r.get('reason')),None)
     audits=run['dual_review']['items']; rows=[]; fixed=0
     for current in run['results']:
         key=current['id']
@@ -617,7 +620,10 @@ def precision_verify(grader,breaker,run,questions,templates,submission,paper,rec
                 current,state=reconcile_tie(current,item['first'],item['second'],third.get(key),byid[key],
                                             arbiter_model=breaker.get('model'),initial_model=item['first'].get('read_model') or grader.get('model'))
             if state=='missing':
-                current={**current,'verdict':'needs_review','reviewed':False}
+                reason=answer.get('reason') or tie_error or '请核对调用记录'
+                if '仲裁' not in reason:reason='仲裁未完成。'+reason
+                current={**current,'verdict':'needs_review','reviewed':False,'is_blank':False,'reason':reason}
+                current.pop('score_ratio',None)
                 current.pop('auto_approved',None)
             details[key]={'state':state,'third':compact(third.get(key),default_model=breaker.get('model'))}
             fixed+=state=='resolved'
@@ -657,7 +663,7 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
                                   rewrite_ids={qid for qid,mode in plan.items() if mode=='rewrite'},
                                   evidence_cache=evidence_cache,review_floor=review_read_floor(initial))
             replies={r['id']:r for r in result['results']}
-        except (ValueError,OSError,SpendingStop) as exc:error=str(exc)
+        except (ValueError,OSError,SpendingStop) as exc:error=request_failure_reason('复判',exc)
     byid={q['id']:q for q in questions};rows=[];resolved=0
     original={r['id']:r for r in initial.get('original_results',())}
     failed_ids={r['id'] for r in initial['results'] if r.get('model_request_failed')
@@ -678,7 +684,7 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
                                      prepared=prepared,paper_frames=paper_frames,evidence_cache=evidence_cache,
                                      review_floor=review_read_floor(initial))
             recovery={r['id']:r for r in recovered['results']}
-        except (ValueError,OSError,SpendingStop) as exc:error=str(exc)
+        except (ValueError,OSError,SpendingStop) as exc:error=request_failure_reason('补读',exc)
     for first in initial['results']:
         qid=first['id']
         if qid not in plan:
@@ -693,7 +699,12 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
             place_mark(merged,byid[qid],paper)
         if state=='missing':
             merged=deepcopy(first)
-            if first.get('revision_state')=='inserted':
+            failed_read=next((r for r in (second,recovery.get(qid)) if r and r.get('model_request_failed')),None)
+            if (failed_read or (error and (is_precise or grader.get('_grading_mode')))) and not first.get('teacher_verdict'):
+                reason=(failed_read or {}).get('reason') or error or '独立复判请求未完成，请核对调用记录'
+                merged.update(verdict='needs_review',reviewed=False,is_blank=False,reason=reason)
+                merged.pop('score_ratio',None)
+            elif first.get('revision_state')=='inserted':
                 merged.update(verdict='needs_review',reviewed=False,reason='插入补写未完成复读，请核对完整原答')
             elif first.get('other_choice_box'):
                 merged.update(verdict='needs_review',reviewed=False,reason='框内外疑似有两处作答，复判未完成')
@@ -702,7 +713,7 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
             elif deduction_requires_review(first,byid[qid]) or (initial.get('grading_mode') and first['verdict']=='incorrect' and not first.get('is_blank') and not clear_deduction(first)):
                 merged.update(verdict='needs_review',reviewed=False,reason='拟扣分的作答未完成复读，请核对原字迹后判分')
             elif is_precise and not first.get('teacher_verdict'):
-                merged.update(verdict='needs_review',reviewed=False,reason='精确模式独立复判未完成（可能达到请求或 Token 上限），请教师复核或继续批改')
+                merged.update(verdict='needs_review',reviewed=False,reason='精确模式独立复判未完成，请教师复核或继续批改')
             if merged.get('verdict')=='needs_review':merged.pop('auto_approved',None)
         details[qid]={
             'state':state,
@@ -717,7 +728,7 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
                  conflicts=sum(v['state']=='conflict' for v in details.values()),
                  unavailable=sum(v['state']=='missing' for v in details.values()))
     if not error and summary['unavailable']:
-        error=next((str(log['error']) for log in reversed(logs) if log.get('error')),None)
+        error=next((r['reason'] for r in replies.values() if r.get('model_request_failed') and r.get('reason')),None)
     if error:summary['error']=error
     if plan:
         progress(f'双模型复判：收到 {len(replies)}/{len(plan)} 题，{summary["conflicts"]} 题存在分歧')

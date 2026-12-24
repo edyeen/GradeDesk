@@ -2110,7 +2110,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                 (grader.get('_meter') or {}).get('stop_reason')
                                 or '达到本次请求次数或 Token 预算上限，本份作业尚未开始识别。'
                             )
-                        return idx, None, RuntimeError('模型请求未完成，未取得有效识别结果。')
+                        reason = next((r['reason'] for r in fresh_rows if r.get('reason')), None)
+                        return idx, None, RuntimeError(reason or '模型请求未完成，未取得有效识别结果。')
 
                 if question_id and {v.get('id') for v in raw_result.get('results',())}!={question_id}:
                     raise ValueError('未获得本题独立判分，保留原记录。')
