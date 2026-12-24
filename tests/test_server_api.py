@@ -912,10 +912,18 @@ class AuditRegressionTests(unittest.TestCase):
         wb2.save(xlsx2)
         wb2.close()
 
+        def preview_second():
+            status, result = _http_json(
+                self.base_url, '/api/classes/batch-import/preview', method='POST', token=self.token,
+                body={'path': str(xlsx2)},
+            )
+            self.assertEqual(status, 200)
+            return result['preview_id']
+
         # Without allow_conflicts, full commit is rejected and 四年级4班 is NOT created
         s, err = _http_json(
             self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
-            body={'path': str(xlsx2)},
+            body={'path': str(xlsx2), 'preview_id': preview_second()},
         )
         self.assertEqual(s, 400)
         self.assertIn('学号冲突', err['detail'])
@@ -934,7 +942,8 @@ class AuditRegressionTests(unittest.TestCase):
         # Explicit allow_conflicts updates 四年级1班
         s, override = _http_json(
             self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
-            body={'path': str(xlsx2), 'sheet_names': ['四年级1班'], 'allow_conflicts': True},
+            body={'path': str(xlsx2), 'sheet_names': ['四年级1班'], 'allow_conflicts': True,
+                  'preview_id': preview_second()},
         )
         self.assertEqual(s, 200)
         self.assertEqual(override['updated_count'], 1)

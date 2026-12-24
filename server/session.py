@@ -895,6 +895,8 @@ class WorkspaceSession:
                 selected = [item for item in plan if item['status'] == 'ready']
             if not selected:
                 raise ValueError('文件中没有可导入的班级工作表。请确认工作表包含「姓名」列及学生名单。')
+            if preview_id is None and any(item['action'] == 'update' for item in selected):
+                raise ValueError('更新现有班级前，请重新预览并确认名单。整批未导入。')
             imported = self.class_register.batch_import_classes(selected, allow_conflicts=allow_conflicts)
             return {
                 'imported': imported,

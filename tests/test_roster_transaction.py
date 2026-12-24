@@ -69,6 +69,15 @@ class RosterTransactionTests(unittest.TestCase):
         self.other.replace_students(original, [dict(original['students'][0], id='different')])
         self.assert_stale(plan)
 
+    def test_legacy_request_cannot_overwrite_an_existing_class_without_preview(self):
+        self.create_target()
+        before = self.other.list()
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.session.batch_import_classes(str(self.file), allow_conflicts=True)
+        self.assertEqual(self.other.list(), before)
+        result = self.session.batch_import_classes(str(self.file), ['新班'])
+        self.assertEqual(result['created_count'], 1)
+
     def test_server_rechecks_after_preview_id_passes_before_writing(self):
         original = self.create_target()
         preview = self.session.preview_batch_class_import(str(self.file))
