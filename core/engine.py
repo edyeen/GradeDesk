@@ -108,11 +108,19 @@ def validate_questions(obj,pages):
   if not isinstance(q.get('id'),str) or not q['id'] or q['id'] in ids: raise ValueError('题号为空或重复')
   ids.add(q['id'])
   if type(q.get('page')) is not int or not 1<=q['page']<=pages: raise ValueError('题目页码超出空白卷范围')
+  # 文本字段的容错也会设置 needs_context，先检查模型原值，不能把 0 或 "false" 当成布尔值。
+  if type(q.get('needs_context')) is not bool:
+   issue='类型异常' if 'needs_context' in q else '缺失'
+   label=q.get('label')
+   number=(label.strip() if isinstance(label,str) else '') or q['id']
+   note=f"第{q['page']}页 · 题号 {number} 的资料状态{issue}，待教师核对。请核对答案和评分规则，取消勾选缺资料后点“保存并确认此题”。"
+   prior=q.get('context_note')
+   if isinstance(prior,str) and prior.strip():note+=' 原提示：'+prior.strip()
+   q.update(needs_context=True,context_note=note,context_status_error=note)
   for k in ['label','type','prompt','answer','rubric']:
    if not isinstance(q.get(k),str):
     q[k]=json.dumps(q[k],ensure_ascii=False) if q.get(k) is not None else ''
     q['needs_context']=True
-  if type(q.get('needs_context')) is not bool:raise ValueError('缺少资料状态')
   b=q.get('bbox')
   if not valid_box(b):
    q['bbox']=None;q['geometry_note']='模板答题区未定位，不影响答案确认；批改时按学生卷重新定位'

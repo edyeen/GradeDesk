@@ -618,7 +618,7 @@ class App(Workflow):
     for side,page in enumerate(pages[:len(self.project['blank'])],1):
      check_key(decode(page),[q for q in qs if q['page']==side],external=True)
     for q in qs:
-     if q.get('omr_boxes') and q.get('answer'):q['confirmed']=True
+     if q.get('omr_boxes') and q.get('answer') and not q.get('context_status_error'):q['confirmed']=True
     self.invalidate();self.refresh();self.checkpoint();self.tabs.select(1)
     self.status.set('已在本地读取教师示范卡填涂答案（0 次大模型请求），请核对题框后开始批改。')
     return
@@ -1284,9 +1284,11 @@ class App(Workflow):
  def override_answers(self):
   if self.locked():return
   ids=self.qtree.selection();qs=[q for q in self.project['questions'] if q['id'] in ids]
-  eligible=[q for q in qs if q.get('answer','').strip() and q.get('rubric','').strip()]
+  from core.answers import can_bulk_confirm
+  eligible=[q for q in qs if can_bulk_confirm(q,override=True)]
   if not qs:messagebox.showinfo('选择题目','请先选择题目，Ctrl/Shift可多选');return
-  if messagebox.askyesno('教师裁定',f'确认选中{len(eligible)}题的答案和规则已足够，解除模型缺资料提示？另有{len(qs)-len(eligible)}题答案或规则为空，需先补充。'):
+  if not eligible:messagebox.showinfo('需单题核对','请双击题目，核对资料、参考答案和评分规则后逐题保存并确认。');return
+  if messagebox.askyesno('教师裁定',f'确认选中{len(eligible)}题的答案和规则已足够，解除模型缺资料提示？另有{len(qs)-len(eligible)}题答案、规则不完整或资料状态异常，需单独处理。'):
    for q in eligible:
     from core.answers import confirm_rubric
     q['teacher_override_note']=q.get('context_note','');q['needs_context']=False;confirm_rubric(q)
@@ -1298,7 +1300,8 @@ class App(Workflow):
   else:self.grade_confirmed_stack(trial=True)
  def bulk_answers(self,*,trial=False):
   if self.locked():return
-  qs=self.project['questions'];eligible=[q for q in qs if not q.get('needs_context') and q.get('answer','').strip() and q.get('rubric','').strip()]
+  from core.answers import can_bulk_confirm
+  qs=self.project['questions'];eligible=[q for q in qs if can_bulk_confirm(q)]
   scope='确认后只试批第一份未批作业。' if trial else ''
   if messagebox.askyesno('批量确认答案',f'{scope}将确认{len(eligible)}题；跳过{len(qs)-len(eligible)}道缺资料或答案不完整的题。请确认已核对答案和规则。继续？'):
    from core.answers import confirm_rubric
@@ -1346,7 +1349,7 @@ class App(Workflow):
     if missing.get() or not d['answer'] or not d['rubric']:raise ValueError('请补全答案与评分规则，解决缺失资料后再确认')
     if new and any(x['id']==d['id'] for x in self.project['questions']):raise ValueError('题号ID已存在')
     from core.answers import confirm_rubric
-    confirm_rubric(d)
+    confirm_rubric(d,individual=True)
     if not d['rubric']:raise ValueError('请填写实际评分规则。')
     if new:self.project['questions'].append(d)
     else:q.clear();q.update(d)
