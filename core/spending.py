@@ -2,11 +2,51 @@
 import hashlib,json,copy,time
 from contextlib import nullcontext
 from concurrent.futures import Future
-from threading import BoundedSemaphore, RLock
+from threading import BoundedSemaphore, Event, RLock, Thread
 from core.api_pool import ApiKeyPool, parse_keys
 from core.model_response import request_options
 from core.image_store import image_base64_hash
 class SpendingStop(RuntimeError):pass
+
+
+# urllib may be blocked waiting for headers. Only the transport may outlive a
+# cancelled analysis, never the retries, cache writer or project callbacks.
+_analysis_slots = BoundedSemaphore(8)
+
+
+def _check_cancel(config):
+    event = config.get('_cancel_event')
+    if event is not None and event.is_set():
+        raise SpendingStop('已取消识别')
+
+
+def _transport(config, prompt, pages, transport):
+    if config.get('_cancel_event') is None:
+        return transport(config, prompt, pages)
+    while not _analysis_slots.acquire(timeout=.05):
+        _check_cancel(config)
+    finished = Event()
+    result = Future()
+
+    def run():
+        try:
+            _check_cancel(config)
+            result.set_result(transport(config, prompt, pages))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _analysis_slots.release()
+            finished.set()
+
+    try:
+        Thread(target=run, name='gradedesk-analyze-request', daemon=True).start()
+    except Exception:
+        _analysis_slots.release()
+        raise
+    while not finished.wait(.05):
+        _check_cancel(config)
+    _check_cancel(config)
+    return result.result()
 
 def forget_response(config,key):
     with config.get('_request_lock') or nullcontext():
@@ -47,6 +87,7 @@ def signature_key(signature):
 
 
 def guarded_call(config,prompt,pages,transport):
+    _check_cancel(config)
     init_request_runtime(config)
     signature={'version':2,'system':config.get('_system'),**request_profile(config),
                'prompt':prompt,'pages':[(p.get('tag'),p.get('name'),image_base64_hash(p)) for p in pages]}
@@ -65,6 +106,7 @@ def guarded_call(config,prompt,pages,transport):
             key = legacy_key
     while True:
         with lock:
+            _check_cancel(config)
             if key in cache:
                 saved=cache[key]
                 rec=copy.deepcopy(saved['record'])
@@ -89,6 +131,7 @@ def guarded_call(config,prompt,pages,transport):
         except (ValueError,TypeError):good=False
         if good:
             with lock:
+                _check_cancel(config)
                 entry={'output':output,'record':copy.deepcopy(rec)}
                 cache[key]=entry
                 if config.get('_cache_write'):config['_cache_write'](key,entry)
@@ -118,13 +161,20 @@ def network_attempts(config,prompt,pages,transport,meter,lock):
             configured=config.get('_pool_key_count',len(keys))
             cooling=sum(p.summary()[1] for p in config['_api_pools'].values())
             report(meter['active'],configured,cooling)
+    cancel = config.get('_cancel_event')
     while True:
-        credential=pool.acquire(attempted,wait=not attempted) if pool else None
+        credential=pool.acquire(attempted,wait=not attempted and cancel is None) if pool else None
+        # During analysis, an entire key pool may be cooling down after a 429.
+        while pool and credential is None and not attempted and cancel is not None:
+            if cancel.wait(.05):
+                raise SpendingStop('已取消识别')
+            credential = pool.acquire()
         if pool and credential is None:return output,rec
         request_config={**config,'key':credential} if pool else config
         failed=None
         try:
             with lock:
+                _check_cancel(config)
                 if meter['calls']>=config.get('max_calls',20) or meter['tokens']>=config.get('token_stop',100000):
                     meter['stopped']=True
                     limit='请求次数上限' if meter['calls']>=config.get('max_calls',20) else '累计 token 停止线'
@@ -134,7 +184,7 @@ def network_attempts(config,prompt,pages,transport,meter,lock):
                 meter['calls']+=1
                 number=meter['calls']
             status(1)
-            try:output,rec=transport(request_config,prompt,pages)
+            try:output,rec=_transport(request_config,prompt,pages,transport)
             finally:status(-1)
             failed=rec.get('http_status')
             with lock:

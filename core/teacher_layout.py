@@ -390,7 +390,7 @@ def build_layout(questions,pages,samples,progress):
     return out,report
 
 
-def aligned_samples(project,batch_id=None):
+def aligned_samples(project,batch_id=None,*,cancel=None):
     """Gather up to TARGET_SAMPLES distinct, well-aligned student pages per side (min MIN_SAMPLES)."""
     from core.scan_alignment import prepare_submission
     pages=project['blank']
@@ -408,6 +408,8 @@ def aligned_samples(project,batch_id=None):
     basis_hashes={side:image_base64_hash(pages[side-1]) for side in needed}
     pool_limit=TARGET_SAMPLES+3
     for index,sub in enumerate(subs):
+        if cancel is not None and cancel.is_set():
+            return {}
         if not needed:break
         if sub.get('excluded') or (batch_id and sub.get('batch_id')!=batch_id):continue
         sides=needed.intersection(sub.get('mapping',()))
