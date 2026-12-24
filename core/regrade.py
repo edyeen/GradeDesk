@@ -39,18 +39,21 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper):
     new_verdict = row.get('verdict')
     if new_verdict not in DECIDED or row.get('is_blank'):
         return
-    if old_verdict=='incorrect' and new_verdict in CHECK_VERDICTS and not row.get('position_pending'):
+    if row.get('manual_mark') or row.get('teacher_position'):
+        if old_verdict != new_verdict:
+            row.pop('corner_target', None)
+        return
+    # Keep an existing mark anchored to the handwriting (wqh227, #34).
+    has_ink = any(valid_box(row.get(k)) for k in ('ink_bbox', 'answer_bbox', 'final_answer_bbox'))
+    if (old_verdict=='incorrect' and new_verdict in CHECK_VERDICTS
+            and not row.get('position_pending') and not has_ink
+            and not row.get('template_mark_fallback')):
         area=(question or {}).get('write_box')
-        if row.get('manual_mark'):area=row.get('mark_box')
         if valid_box(area) and not (row.get('single_choice') or choice_key(question or {})):
             u,v=area[2:]
             row['mark_box']=[max(.001,u-6/paper[0]),max(.001,v-4.5/paper[1]),u,v]
             row.pop('corner_target',None)
             return
-    if row.get('manual_mark'):
-        if old_verdict != new_verdict:
-            row.pop('corner_target', None)
-        return
     b = row.get('mark_box')
     if not valid_box(b) or row.get('position_pending'):
         return

@@ -25,6 +25,34 @@ class LiveReviewTests(unittest.TestCase):
             submissions=[dict(batch_id=bid, mapping=[1, 2]) for bid in ('a', 'b')], runs=self.runs,
         )
 
+    def test_manual_mark_survives_verdict_round_trip(self):
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.12, .44, .15, .47], answer='>')
+        row = self.runs[0]['results'][0]
+        row.update(answer_bbox=q['write_box'], verdict='correct', transcription='>')
+        anchor = [.126, .418, .148, .432]
+        update_review_item(self.s, 0, 'Q2', dict(mark_box=anchor))
+        for verdict in ('incorrect', 'correct'):
+            update_review_item(self.s, 0, 'Q2', dict(verdict=verdict))
+            self.assertEqual(row['mark_box'], anchor)
+            self.assertTrue(row['manual_mark'])
+
+    def test_return_to_correct_with_ink_keeps_mark_center_and_pending_conflict(self):
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.12, .44, .15, .47], answer='>')
+        row = self.runs[0]['results'][0]
+        row.update(ink_bbox=q['write_box'], verdict='incorrect', transcription='>',
+                   mark_box=[.12, .41, .15, .43])
+        update_review_item(self.s, 0, 'Q2', dict(verdict='correct'))
+        x,y,u,v = row['mark_box']
+        self.assertAlmostEqual((x+u)/2, .135)
+        self.assertAlmostEqual((y+v)/2, .42)
+        row.update(position_pending=True, geometry_review=True, verdict='incorrect')
+        update_review_item(self.s, 0, 'Q2', dict(verdict='correct'))
+        self.assertTrue(row['position_pending'])
+        self.assertTrue(row['geometry_review'])
+        self.assertFalse(row['reviewed'])
+
     def test_queue_keeps_page_order_and_identity_as_other_class_finishes(self):
         self.s.register_project_task('grading')
         state = get_review_state(self.s)
