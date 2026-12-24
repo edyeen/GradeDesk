@@ -352,11 +352,31 @@ def _call_model_network(config,prompt,pages):
  record['usage_known']=bool(record['usage'])
  return record['output'],record
 
+_HALF = r'(?:半对|半分|一半分|部分分|0\.5分)'
+_GRAMMAR_HALF = r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[，,]*(?:给|判|计|算|得)?' + _HALF
+
+def _scoring_text(q, field):
+ import unicodedata
+ return ' '.join(unicodedata.normalize('NFKC', str(q.get(field) or '')).lower().split())
+
 def allows_partial(q):
+ """Require an affirmative scoring instruction, not a mention in the answer."""
  import re
- if re.search(r'只判对错|(?:不|禁止|不得|不允许|不接受|无)(?:给|判|计|设)?\s*(?:半对|半分|部分分)|no partial credit',
-              str(q.get('rubric',''))+' '+str(q.get('answer','')),re.I):return False
- return bool(re.search(r'半对|半分|一半分|部分分|0[.]5\s*分|partial credit',str(q.get('rubric',''))+' '+str(q.get('answer','')),re.I))
+ rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
+ for text in (rubric, answer):
+  compact = text.replace(' ', '')
+  if (re.search(r'只判对错|只给满分或零分|(?:不|禁止|严禁|拒绝|无|取消|勿|别|未)'
+                r'(?:可|能|得|应|要|准|建议|允许|接受|支持|可以|再|予以|给予|给出|给|判|计|设|算|打|评|为){0,5}' + _HALF, compact)
+      or re.search(_HALF + r'(?:不适用|不允许|不予采用|禁止|不可|无效)', compact)
+      or re.search(r'\b(?:no|not|never|without|deny|disallow)\b[^.;!?]*\bpartial credit\b', text)
+      or re.search(r'\bpartial credit (?:is )?(?:not|forbidden|disallowed)\b', text)):
+   return False
+ # Older projects store the explicit conditional grammar rule beside the key.
+ if re.search(_GRAMMAR_HALF, answer.replace(' ', '')):
+  return True
+ return bool(re.search(r'(?:给|给予|给出|判|计|算|得|打|评|允许|接受|可给|可判)(?:为)?' + _HALF,
+                       rubric.replace(' ', ''))
+             or re.search(r'\b(?:allow|give|award|accept) partial credit\b', rubric))
 
 def apply_rubric(q,reading,score):
  """Apply a confirmed grammar rule only to an evidenced English response."""
@@ -370,11 +390,10 @@ def apply_rubric(q,reading,score):
      or reading.get('uncertain') or reading.get('is_blank') or not allows_partial(q)):
   return score
  kind=q.get('type','')
- grammar_rule=r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[\s，,]*(?:给|判|计|算|得)?\s*(?:半对|半分|0\.5分)'
  error=score.get('grammar_error')
  if (not re.search(r'造句|问答|简答|中译英|翻译|开放|写作|作文|表达|仿写|改写|translation|short answer|open.ended',kind,re.I)
      or re.search(r'选择|判断|拼写|词形|英译中|英译汉',kind)
-     or not any(re.search(grammar_rule,str(q.get(field) or '')) for field in ('rubric','answer'))):
+     or not any(re.search(_GRAMMAR_HALF,_scoring_text(q,field).replace(' ','')) for field in ('rubric','answer'))):
   return score
  if (score.get('meaning_correct') is not True or not isinstance(error,str)
      or not re.search('[a-zA-Z]',error) or error.strip() not in (reading.get('transcription') or '')):

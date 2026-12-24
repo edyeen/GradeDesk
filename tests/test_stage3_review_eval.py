@@ -336,7 +336,14 @@ class ReviewFixControls(unittest.TestCase):
             self.assertNotIn('precision_review', run)
 
     def test_teacher_veto_in_either_field_overrides_model_half(self):
-        for q in (dict(Q, rubric='只判对错', answer=TEXT + RULE), dict(Q, answer=TEXT + '。不给半对')):
+        cases = [dict(Q, rubric='只判对错', answer=TEXT + RULE), dict(Q, answer=TEXT + '。不给半对'),
+                 dict(Q, rubric='按题意判断', answer='一分半分都不能少'),
+                 dict(Q, rubric='', answer='partial credit')]
+        for rule in ('不可给半分', '本题不允许半对', '只判对错，不给半分', '半对需讨论',
+                     '不能给 0.5 分', '不可以判半对', 'do not award partial credit',
+                     'no partial credit', 'partial credit is not allowed'):
+            cases.append(dict(Q, rubric=rule))
+        for q in cases:
             evidence = dict(meaning_correct=True, grammar_error='It carry')
             score = dict(verdict='partial', score_ratio=.5, reason='主谓不一致', **evidence)
             checked = apply_rubric(q, read(MISS), score)
