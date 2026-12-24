@@ -222,3 +222,90 @@ class PhonePhotoCalibration(unittest.TestCase):
   vals_f,info_f=measure_with_info(flush_crop,paper)
   self.assertEqual(info_f['source'],'photo')
   self.assertTrue(np.allclose(vals_f[:4],[1.5,-2.0,1.0,-1.0],atol=0.6),vals_f)
+
+
+class ReframePreviewBindingTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory()
+  self.addCleanup(self.tmp.cleanup)
+  from server.session import WorkspaceSession
+  self.s=WorkspaceSession(data_dir=Path(self.tmp.name))
+  frame={'marker':'calibrated','paper_mm':[195,270]}
+  self.frame=frame
+  for mock in (patch('server.review_print_ops._checkpoint'),
+               patch('core.print_reframe.fit_print_sheet',return_value=frame),
+               patch('core.print_reframe.sample_overlay',return_value={'image':'AAAA'})):
+   mock.start();self.addCleanup(mock.stop)
+  self._install_project()
+
+ def _install_project(self):
+  with self.s._lock:
+   self.s.project['settings']['paper']=[195.0,270.0]
+   self.s.project['blank']=[{'name':'模板','image':'TEMPLATE','pdf_mm':[195,270]}]
+   self.s.project['batches']=[{'id':'b1','name':'一班'}]
+   self.s.project['submissions']=[{'id':'id1','batch_id':'b1','mapping':[1],
+                                   'pages':[{'name':'p','image':'PAGE'}]}]
+
+ def call(self,action):
+  from server.review_print_ops import paper_setup
+  return paper_setup(self.s,action,1,None,'b1',numbers='1',sample_no='1')
+
+ def test_preview_rejects_stale_paper_template_and_project(self):
+  self.assertEqual(self.call('reframe_preview')['numbers'],[1])
+  with self.s._lock:self.s.project['settings']['paper']=[210.0,297.0]
+  with self.assertRaisesRegex(ValueError,'过期'):self.call('reframe_apply')
+  with self.s._lock:self.s.project['settings']['paper']=[195.0,270.0]
+
+  self.assertEqual(self.call('reframe_preview')['numbers'],[1])
+  with self.s._lock:self.s.project['blank'][0]['image']='CHANGED'
+  with self.assertRaisesRegex(ValueError,'过期'):self.call('reframe_apply')
+  with self.s._lock:self.s.project['blank'][0]['image']='TEMPLATE'
+
+  self.assertEqual(self.call('reframe_preview')['numbers'],[1])
+  with self.s._lock:stale=self.s._reframe_frame
+  self.s.new_assignment(discard_unsaved=True)
+  self.assertIsNone(self.s._reframe_frame)
+  self._install_project()
+  with self.s._lock:self.s._reframe_frame=stale
+  with self.assertRaisesRegex(ValueError,'过期'):self.call('reframe_apply')
+  with self.s._lock:
+   self.assertNotIn('id1',self.s.project.get('batch_print_frames',{}).get('b1',{}).get('1',{}))
+
+
+class TaskMutexTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory()
+  self.addCleanup(self.tmp.cleanup)
+  from server.session import WorkspaceSession
+  self.s=WorkspaceSession(data_dir=Path(self.tmp.name))
+
+ def test_active_task_blocks_rescan_late_import_setup_scan_reframe_and_new_task(self):
+  from server.session import ProjectConflictError
+  from server.workflow_ops import (rescan_submission, late_preview, late_commit,
+                                   import_pending_pages, import_setup_files, _submit_project_task)
+  from server.review_print_ops import paper_setup
+  class Tasks:
+   def submit(self, kind, work, *, on_start=None, on_finish=None):
+    if on_start:on_start('task-1')
+    return {'kind':kind}
+  self.s.register_project_task('grading')
+  try:
+   calls=[
+    ('补扫',lambda:rescan_submission(self.s,'b1',0)),
+    ('补交预览',lambda:late_preview(self.s,'b1')),
+    ('补交确认',lambda:late_commit(self.s,'b1','preview')),
+    ('待配对导入',lambda:import_pending_pages(self.s,side='fronts',paths=['x.pdf'])),
+    ('试题扫描导入',lambda:import_setup_files(self.s,kind='blank',paths=[],scan=True)),
+    ('套印校准',lambda:paper_setup(self.s,'reframe_info',1,None,'b1')),
+    ('启动后台任务',lambda:_submit_project_task(self.s,Tasks(),'grade',lambda *_:None)),
+   ]
+   for label,fn in calls:
+    with self.subTest(label=label),self.assertRaises(ProjectConflictError) as raised:
+     fn()
+    self.assertEqual(raised.exception.code,'task_busy')
+  finally:
+   self.s.unregister_project_task('grading')
+  self.assertEqual(_submit_project_task(self.s,Tasks(),'grade',lambda *_:None),{'kind':'grade'})
+  self.s.unregister_project_task('task-1')
+  with self.assertRaisesRegex(ValueError,'请选择作业批次和纸面'):
+   paper_setup(self.s,'reframe_info',1,None,'b1')

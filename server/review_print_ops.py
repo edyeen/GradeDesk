@@ -1121,6 +1121,20 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     return {'path': str(target)}
 
 
+def _reframe_cache_key(session, side, batch_id):
+    """Bind a pending reframe preview to the exact project, paper and template."""
+    from core.project_store import project_id
+    project = session.project
+    paper = (project.get('settings') or {}).get('paper') or session.equipment['paper']
+    blanks = project.get('blank', [])
+    template = blanks[side - 1] if 1 <= side <= len(blanks) else {}
+    digest = hashlib.sha256()
+    for key in ('name', 'pdf_mm', 'image'):
+        digest.update(repr(template.get(key) if isinstance(template, dict) else None).encode('utf-8', 'replace'))
+    return (session.project_generation, project_id(project), batch_id, side,
+            tuple(paper), digest.hexdigest(), project.get('revision'))
+
+
 def _reframe_sample(session, side, path, batch_id, sample_no, numbers, scan, scan_mode):
     """Resolve selected sheet numbers and fit one sample of the same print run."""
     from core.app_state import invalidate_print_jobs
@@ -1164,6 +1178,8 @@ def paper_setup(session, action, side, path, batch_id, *, numbers='', sample_no=
     from core.print_reframe import batch_frame,batch_sheets,print_frames,selected_sheets,update_print_frames,match_student_sheets
     if action != 'student' and side not in (1,2):
         raise ValueError('请选择正面或背面。')
+    with session._lock:
+        session._ensure_no_active_project_task('调整套印或扫描样张')
     if action == 'reframe_info':
         with session._lock:
             project = session.project
@@ -1186,6 +1202,7 @@ def paper_setup(session, action, side, path, batch_id, *, numbers='', sample_no=
         )
         with session._lock:
             session._reframe_frame = {
+                'key': _reframe_cache_key(session, side, batch_id),
                 'batch_id': batch_id, 'side': side, 'numbers': chosen, 'frame': frame,
             }
         return {
@@ -1198,10 +1215,13 @@ def paper_setup(session, action, side, path, batch_id, *, numbers='', sample_no=
         chosen = None
         with session._lock:
             cached = getattr(session, '_reframe_frame', None)
-            if cached and cached['batch_id'] == batch_id and cached['side'] == side:
+            if cached and cached.get('key') == _reframe_cache_key(session, side, batch_id):
                 frame = cached['frame']
                 chosen = cached['numbers']
                 session._reframe_frame = None
+            elif cached:
+                session._reframe_frame = None
+                raise ValueError('套印预览已过期（项目、纸型或模板已变化），请重新生成样张预览后再应用。')
         if frame is None:
             frame, _, chosen, _ = _reframe_sample(
                 session, side, path, batch_id, sample_no, numbers, scan, scan_mode,

@@ -455,10 +455,13 @@ export function Step3GradingView({
     }
   }
 
-  async function handleGrade(singleOnly: boolean, full = false, onlyIds?: number[], forcedIndex?: number | null) {
+  async function handleGrade(singleOnly: boolean, full = false, onlyIds?: number[], forcedIndex?: number | null,
+                             override?: { batchId: string; layoutApproved: boolean }) {
     if (locked) return;
-    if(!data?.layout_approved){onNotify('批改前，请先核对并确认所有题框');onGoStep(1);return}
-    if (!activeBatch) return;
+    const batchId = override?.batchId ?? activeBatch?.id;
+    const layoutApproved = override?.layoutApproved ?? data?.layout_approved;
+    if (!layoutApproved) { onNotify('批改前，请先核对并确认所有题框'); onGoStep(1); return; }
+    if (!batchId) return;
     if (!state.model_configured) {
       onOpenModels();
       return;
@@ -471,7 +474,7 @@ export function Step3GradingView({
     setLaunching(true);
     setError(null);
     try {
-      const started = await api.startGradeBatch(activeBatch.id, {
+      const started = await api.startGradeBatch(batchId, {
         mode: gradeMode,
         submission_index: targetIndex,
         full,
@@ -518,13 +521,21 @@ export function Step3GradingView({
         const fresh = await api.getBatches();
         setData(fresh);
         const batch = fresh.batches.find((b) => b.id === activeBatchId);
-        const first = batch?.submissions.find((s) => !s.excluded && !s.graded);
+        if (!batch) {
+          onNotify('当前批次已不存在，请重新选择批次。');
+          return;
+        }
+        const first = batch.submissions.find((s) => !s.excluded && !s.graded);
         if (!first) {
           onNotify('没有尚未批改的有效作业，请到第 4 步查看已有结果。');
           return;
         }
         setSelectedSubIdx(first.index);
-        await handleGrade(true, false, undefined, first.index);
+        // Pass the freshly fetched batch state instead of relying on the stale
+        // handleGrade closure captured when the trial effect was registered.
+        await handleGrade(true, false, undefined, first.index, {
+          batchId: batch.id, layoutApproved: fresh.layout_approved,
+        });
       } catch (e) {
         setError((e as Error).message);
       }
@@ -667,13 +678,16 @@ export function Step3GradingView({
       const paths = (await api.mobileCollect(mobile.id)).paths;
       if (!paths.length) throw new Error('未收到文件，请重新扫码。');
       const mode = mobileMode;
-      setMobileMode(null);
-      setMobile(null);
+      // Keep the receiver alive until the import finishes reading these paths.
+      // Clearing mobileMode early fires the cleanup effect -> mobileStop, which
+      // deletes the temporary upload folder before import can read the files.
       if (mode === 'rescan') await handleRescan('fronts', true, false, undefined, paths);
       else await importPages('fronts', true, false, undefined, paths);
     } catch (e) {
       setModalError((e as Error).message);
     } finally {
+      setMobileMode(null);
+      setMobile(null);
       setMobileBusy(false);
     }
   }
@@ -787,7 +801,7 @@ export function Step3GradingView({
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
+      <div className="flex max-h-[35vh] shrink-0 flex-wrap items-center justify-between gap-3 overflow-y-auto border-b border-slate-200 bg-white px-5 py-3">
         <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="text-base font-bold text-slate-900">3 · 扫卷导入与批改</h1>
           {data && data.batches.length > 0 && (
@@ -915,7 +929,7 @@ export function Step3GradingView({
 
       {/* Status Warnings / SSE Progress */}
       {data && !data.questions_ready && (
-        <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
+        <div className="flex shrink-0 items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
           <span>参考答案尚未全部确认，开始批改前需先完成第 2 步答案与题框核对。</span>
           <button
             type="button"
@@ -928,7 +942,7 @@ export function Step3GradingView({
       )}
 
       {task && (
-        <div className="flex items-center justify-between gap-4 border-b border-teal-200 bg-teal-50 px-5 py-2.5 text-xs text-teal-950">
+        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-teal-200 bg-teal-50 px-5 py-2.5 text-xs text-teal-950">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 font-medium">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
@@ -954,7 +968,7 @@ export function Step3GradingView({
       )}
 
       {error && !(wizardOpen || rescanTarget) && (
-        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
+        <div className="shrink-0 border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
       )}
 
       {/* Main Content */}
@@ -1100,10 +1114,11 @@ export function Step3GradingView({
                             )}
                             <button
                               type="button"
-                              disabled={locked || pairingDirty || sub.excluded || sub.graded}
+                              disabled={locked || pairingDirty || sub.excluded || sub.graded || sub.page_count > 1}
                               onClick={() => openRescan(sub.index, sub.name, sub.page_count > 1)}
                               className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30"
-                              title={sub.graded ? '请先点左侧橡皮擦清除此份批改状态，再补扫这张'
+                              title={sub.page_count > 1 ? '多页作业不支持单张补扫，请重新导入整份作业'
+                                : sub.graded ? '请先点左侧橡皮擦清除此份批改状态，再补扫这张'
                                 : sub.excluded ? '已暂时移除的纸张不可补扫'
                                 : pairingDirty ? '请先保存名单配对再补扫' : '只补扫选中这一张'}
                               aria-label={`补扫 ${sub.name}`}
@@ -1130,12 +1145,13 @@ export function Step3GradingView({
           </div>
 
           {/* Right: Classroom & Pairing Panel */}
-          <div className="flex w-64 shrink-0 flex-col overflow-y-auto border-l border-slate-200 bg-slate-50/60 p-3 xl:w-76 xl:p-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+          <div className="flex w-64 shrink-0 flex-col overflow-hidden border-l border-slate-200 bg-slate-50/60 p-3 xl:w-76 xl:p-4">
+            <div className="flex shrink-0 items-center gap-2 text-sm font-semibold text-slate-900">
               <Users className="h-4 w-4 text-teal-600" />
               班级与名单配对
             </div>
 
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
             <div className="mt-3">
               <label className="mb-1 block text-xs text-slate-500">本批次关联班级</label>
               <select
@@ -1218,17 +1234,19 @@ export function Step3GradingView({
                   )}
                 </div>
 
-                {pairingDirty && (
-                  <button
-                    type="button"
-                    disabled={pairingLocked}
-                    onClick={() => void handleSavePairing()}
-                    className="sticky bottom-0 mt-3 w-full shrink-0 rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
-                  >
-                    保存名单配对
-                  </button>
-                )}
               </>
+            )}
+            </div>
+
+            {pairingDirty && (
+              <button
+                type="button"
+                disabled={pairingLocked}
+                onClick={() => void handleSavePairing()}
+                className="mt-3 w-full shrink-0 rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+              >
+                保存名单配对
+              </button>
             )}
           </div>
         </div>

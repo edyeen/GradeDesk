@@ -164,18 +164,21 @@ def answer_mark_area(q, r=None):
 
 
 def default_mark_box(q, verdict, paper, options=None, r=None):
-    """Fixed-size tick/cross at the bottom-right of the answer box."""
+    """Fixed-size base tick/cross at the bottom-right of the answer box.
+
+    ``options`` is accepted for call-site compatibility but does not scale the
+    saved box: check_pct/wrong_pct are display-only settings applied once by
+    ``core.marks.styled_box``. Scaling here would apply them twice.
+    """
     area = answer_mark_area(q, r)
     if not area or verdict not in DECIDED:
         return None
-    opts = mark_options(options)
     pw, ph = (paper if (paper and len(paper) == 2 and paper[0] > 10 and paper[1] > 10)
               else (195.0, 270.0))
     x, y, u, v = area
-    factor = opts.get('wrong_pct' if verdict == 'incorrect' else 'check_pct', 100) / 100
     w_mm, h_mm = (6.0, 4.32) if verdict in CHECK_VERDICTS else (5.2, 4.2)
-    w = min(.994, factor * w_mm / pw, max(.004, u - x))
-    h = min(.994, factor * h_mm / ph, max(.003, v - y))
+    w = min(.994, w_mm / pw, max(.004, u - x))
+    h = min(.994, h_mm / ph, max(.003, v - y))
     bx = max(.003, min(.997 - w, u - w))
     by = max(.003, min(.997 - h, v - h))
     box = [round(z, 5) for z in (bx, by, bx + w, by + h)]

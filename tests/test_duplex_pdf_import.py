@@ -1,7 +1,9 @@
 import base64, io, unittest
+import numpy as np
 from PIL import Image
 from core.batching import append_duplex_pdf,pair_pages
 from core.engine import pdf_pages,fitz
+from core.image_store import encode_jpeg
 
 class DuplexPDFTest(unittest.TestCase):
     def test_pdf(self):
@@ -31,6 +33,17 @@ class DuplexPDFTest(unittest.TestCase):
         [scan_page]=pdf_pages(scan,'扫描卷.pdf')
         self.assertTrue(base64.b64decode(scan_page['image']).startswith(b'\xff\xd8'))
         self.assertEqual(scan_page['pdf_mm'],[595*25.4/72,842*25.4/72])
+
+    def test_high_entropy_large_page_encodes_as_jpeg(self):
+        rng = np.random.default_rng(20261224)
+        for height, width in ((1300, 1300), (3508, 2480)):
+            with self.subTest(size=(width, height)):
+                noisy = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+                data = encode_jpeg(noisy)
+                self.assertTrue(data.startswith(b'\xff\xd8\xff'))
+                with Image.open(io.BytesIO(data)) as im:
+                    self.assertEqual(im.size, (width, height))
+                    self.assertEqual(im.mode, 'RGB')
 
     def test_append(self):
         p=dict(fronts=[1,3],backs=[4,2],reverse=True)
