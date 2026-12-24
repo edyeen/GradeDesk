@@ -145,6 +145,7 @@ class WorkspaceSession:
         self.dirty = False
         self.project_generation = 0
         self._late_preview = None
+        self._reframe_frame = None
         self._review_file_baseline = None
         self._review_sidecar_baseline = None
         self._active_project_tasks: set[str] = set()
@@ -387,8 +388,10 @@ class WorkspaceSession:
                 'marks': self.mark_options,
             }
 
-    def register_project_task(self, task_id: str):
+    def register_project_task(self, task_id: str, *, exclusive: bool = False):
         with self._lock:
+            if exclusive:
+                self._ensure_no_active_project_task('启动新任务', exclude=task_id)
             self._active_project_tasks.add(task_id)
 
     def unregister_project_task(self, task_id: str):
@@ -414,6 +417,7 @@ class WorkspaceSession:
         """Guard a multi-step operation so project switches cannot race with writes."""
         token = f'op-{uuid.uuid4().hex[:12]}'
         with self._lock:
+            self._ensure_no_active_project_task('执行此操作')
             target = (self.project, self.project_generation, project_id(self.project), token)
             self._active_project_tasks.add(token)
         try:
@@ -509,6 +513,7 @@ class WorkspaceSession:
             self.dirty = False
             self.project_generation += 1
             self._late_preview = None
+            self._reframe_frame = None
             return self.state_summary()
 
     def _load_project_consistent(self, target: Path):
@@ -590,6 +595,7 @@ class WorkspaceSession:
             self.dirty = bool(has_sidecar)
             self.project_generation += 1
             self._late_preview = None
+            self._reframe_frame = None
             if self.path is not None:
                 try:
                     remember_project(self.recent_path, self.path)
@@ -634,6 +640,7 @@ class WorkspaceSession:
             clear_review_edits_if_matches(resolved, expected_sidecar)
             if old_path and not same_path:
                 clear_merged_review_edits(old_path, self.project, old_base)
+                self._reframe_frame = None
             self.path = resolved
             self._review_file_baseline = saved_base
             self._review_sidecar_baseline = None

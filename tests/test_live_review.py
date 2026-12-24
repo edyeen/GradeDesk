@@ -193,3 +193,33 @@ class LiveReviewTests(unittest.TestCase):
                 self.assertAlmostEqual((shown[0] + shown[2]) / 2, center[0], places=3)
                 self.assertAlmostEqual((shown[1] + shown[3]) / 2, center[1], places=3)
                 self.assertLess(shown[2], .45)
+
+    def test_teacher_default_mark_scales_only_once_in_display(self):
+        from core.layout import default_mark_box
+        from core.marks import review_symbol, styled_box
+        q = self.s.project['questions'][0]
+        q.update(write_box=[.10, .60, .80, .80], bbox=[.08, .50, .90, .90])
+        paper = (self.s.project.get('settings') or {}).get('paper') or self.s.equipment['paper']
+        opts = {'check_pct': 150, 'wrong_pct': 150, 'wrong': 'cross'}
+        self.s.mark_options = opts
+        for verdict, blank, mm in (('correct', True, 5.2), ('correct', False, 6.0),
+                                   ('incorrect', False, 5.2)):
+            with self.subTest(verdict=verdict, blank=blank):
+                saved_verdict = 'incorrect' if blank else verdict
+                base = default_mark_box(q, saved_verdict, paper, opts)
+                self.assertAlmostEqual((base[2] - base[0]) * paper[0], mm, delta=.05)
+                row = self.runs[0]['results'][0]
+                row.update(mark_box=None, position_pending=True, geometry_review=True,
+                           ink_bbox=None, answer_bbox=None, final_answer_bbox=None,
+                           is_blank=blank, verdict='needs_review', reviewed=False,
+                           teacher_verdict=False, manual_mark=False, teacher_position=False)
+                update_review_item(self.s, 0, 'Q2', dict(verdict=verdict, is_blank=blank, reviewed=True))
+                self.assertTrue(row['teacher_verdict'])
+                self.assertAlmostEqual(row['mark_box'][2] - row['mark_box'][0],
+                                       base[2] - base[0], places=5)
+                shown = styled_box(row, q, opts, paper)
+                self.assertAlmostEqual((shown[2] - shown[0]) / (row['mark_box'][2] - row['mark_box'][0]),
+                                       1.5, places=3)
+                symbol = review_symbol(row, q, opts, paper)
+                self.assertAlmostEqual((symbol['box'][2] - symbol['box'][0]) * paper[0],
+                                       mm * 1.5, delta=.1)

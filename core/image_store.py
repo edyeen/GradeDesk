@@ -234,7 +234,10 @@ def encode_jpeg(image, quality=95):
     if rgb.mode != 'RGB':
         rgb = rgb.convert('RGB')
     stream = io.BytesIO()
-    rgb.save(stream, format='JPEG', quality=quality, subsampling=0, optimize=True)
+    # Pillow's optimize=True can raise "broken data stream" on high-entropy
+    # large scans when writing to BytesIO; indexed Huffman tables are not worth
+    # risking a failed import of a whole stack.
+    rgb.save(stream, format='JPEG', quality=quality, subsampling=0)
     return stream.getvalue()
 
 

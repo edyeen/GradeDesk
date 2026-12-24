@@ -80,7 +80,7 @@ def _submit_project_task(session, tasks, kind: str, work):
     return tasks.submit(
         kind,
         work,
-        on_start=session.register_project_task,
+        on_start=lambda task_id: session.register_project_task(task_id, exclusive=True),
         on_finish=session.unregister_project_task,
     )
 
@@ -253,8 +253,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
         raise ValueError('请至少选择一个文件。')
     with session.project_operation() as (target_project, target_gen, target_pid, op_token):
         with session._lock:
-            if kind == 'blank':
-                session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
+            session._ensure_no_active_project_task('导入试题或扫描', exclude=op_token)
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
             if append:
                 _check_append(target_project)
@@ -1503,6 +1502,7 @@ def rescan_submission(session, batch_id: str, sub_index: int, *, scan_mode: str 
     from core.scan_alignment import prepare_submission
     from core.scan_size import replace_scan, scan_problem
     with session._lock:
+        session._ensure_no_active_project_task('补扫原卷')
         project = session.project
         batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1557,6 +1557,7 @@ def late_preview(session, batch_id: str, *, scan: bool = False, scan_mode: str |
     from core.equipment import photo_order, read_photos
     from core.late_work import make_papers
     with session._lock:
+        session._ensure_no_active_project_task('载入补交卷')
         project = session.project
         batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1629,6 +1630,7 @@ def late_commit(session, batch_id: str, preview_id: str):
     """Append held late papers to the original batch; caller decides pairing and grading scope."""
     from core.late_work import append_papers
     with session._lock:
+        session._ensure_no_active_project_task('确认补交卷')
         papers = _late_preview_state(session, preview_id, batch_id)
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1675,6 +1677,7 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
         raise ValueError('请至少选择一个文件。')
     with session.project_operation() as (target_project, target_gen, target_pid, _op_token):
         with session._lock:
+            session._ensure_no_active_project_task('导入待配对页', exclude=_op_token)
             blank_count = len(session.project.get('blank', []))
             if blank_count<1:
                 raise ValueError('请先在第 1 步导入试题模板。')
