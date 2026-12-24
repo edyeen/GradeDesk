@@ -187,13 +187,25 @@ def write_project(path, project, *, expected_base=None, expected_sidecar=_UNSET)
         opaque = {id(project[key]) for key in _HISTORY_FIELDS if key in project}
         opaque.update(id(run[key]) for run in project.get('runs', [])
                       for key in _RUN_HISTORY_FIELDS if key in run)
-        snapshot = assets.snapshot(project, opaque)
-        snapshot['version'] = PROJECT_VERSION
-        manifest = _project_manifest(snapshot, assets)
-        _write_atomic(
-            target, manifest,
-            before_replace=lambda: check_review_save(target, expected_base, expected_sidecar=expected_sidecar),
-        )
+
+        def manifest_stamp():
+            try:
+                return _file_stamp(target.stat())
+            except FileNotFoundError:
+                return None
+
+        original_stamp = manifest_stamp()
+        try:
+            snapshot = assets.snapshot(project, opaque)
+            snapshot['version'] = PROJECT_VERSION
+            manifest = _project_manifest(snapshot, assets)
+            _write_atomic(
+                target, manifest,
+                before_replace=lambda: check_review_save(target, expected_base, expected_sidecar=expected_sidecar),
+            )
+        except Exception:
+            assets.discard_import(lambda: manifest_stamp() == original_stamp)
+            raise
         saved_stamp = _file_stamp(target.stat())
         saved_digest = _review_digest(target, saved_stamp)
         if saved_digest != hashlib.sha256(manifest).hexdigest():

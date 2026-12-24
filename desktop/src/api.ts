@@ -371,7 +371,13 @@ export const api = {
     physical?: boolean;
     answer_key?: boolean; teacher_demo?: boolean;
   }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+  pdfImportStatus: (id: string, cancel = false) =>
+    request<{ message: string; cancellable: boolean }>(
+      '/api/setup/import-stack/' + encodeURIComponent(id) + (cancel ? '/cancel' : ''),
+      cancel ? { method: 'POST' } : {},
+    ),
   importStack: (body: {
+    import_id?: string;
     source: 'scan' | 'pdf' | 'photos' | 'mobile';
     paths?: string[];
     scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex';

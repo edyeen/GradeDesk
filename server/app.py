@@ -119,6 +119,7 @@ class SetupImportBody(BaseModel):
 
 class StackImportBody(BaseModel):
     source: str = 'scan'
+    import_id: str | None = None
     paths: list[str] | None = None
     scan_mode: str | None = None
     duplex: bool = False
@@ -727,7 +728,16 @@ def create_app(
         return _run(lambda: wf.import_stack(
             session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
             duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
+            import_id=body.import_id,
         ))
+
+    @app.get('/api/setup/import-stack/{import_id}')
+    def pdf_import_status(import_id: str):
+        return wf.pdf_import_status(session, import_id)
+
+    @app.post('/api/setup/import-stack/{import_id}/cancel')
+    def cancel_pdf_import(import_id: str):
+        return wf.pdf_import_status(session, import_id, cancel=True)
 
     @app.delete('/api/setup/pages/{kind}/{index}')
     def setup_delete_page(kind: str, index: int):

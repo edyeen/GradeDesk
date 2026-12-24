@@ -1,5 +1,5 @@
 """GradeDesk v0.1.0. No API credentials are persisted."""
-import base64, copy, io, json, math, time, urllib.request, urllib.error
+import base64, copy, io, json, math, os, time, urllib.request, urllib.error
 from core.image_store import image_base64, image_mime, pdf_image_bytes
 import fitz
 from PIL import Image, ImageOps
@@ -174,9 +174,23 @@ def _open_image_bytes(data, path):
      return im
   raise ValueError('无法读取该图片格式，请导出为 JPG / PNG / PDF 后重试')
 
+_FILE_LIMIT = 100 * 1024 * 1024
+
+def _check_file_size(path, size):
+ if size <= _FILE_LIMIT:return
+ if str(path).lower().endswith('.pdf'):
+  raise ValueError('普通导入每个文件最多 100 MB。请按完整份数拆分，双面保留空白背面。'
+                   '整班普通作业可新建作业，在第 1 步选「整叠作业」→「整叠 PDF / 照片」，'
+                   '每次一个未加密 PDF，最多 200 面。仅含学生卷时选「学生已作答卷」，双面须正背交替。')
+ raise ValueError('图片超过 100 MB，请缩小后再导入。')
+
 def load_pages(path):
- with open(path,'rb') as fh:data=fh.read()
- if len(data)>100*1024*1024:raise ValueError('文件超过100MB')
+ path=os.fspath(path)
+ with open(path,'rb') as fh:
+  size=os.fstat(fh.fileno()).st_size
+  _check_file_size(path,size)
+  data=fh.read(size+1)
+  if len(data)!=size:raise ValueError('导入时文件大小发生变化，请等文件写入完成后重试。')
  if path.lower().endswith('.pdf'):return pdf_pages(data,path.split('/')[-1].split('\\')[-1])
  im=_open_image_bytes(data,path)
  if im.width*im.height>64_000_000:raise ValueError('图片过大')
