@@ -259,6 +259,41 @@ def _read(config, views, record):
     return {r['id']: r for r in rows}
 
 
+def _place_tick(row, scan, paper, frame):
+    """Keep the full check stroke off the student's sign, including in monochrome."""
+    from core.print_geometry import physical_box
+    l, t, r, b = row['read_box']
+    left, top, right, bottom = row['answer_bbox']
+    # Measure the available scan pixels in the same millimetres as the printed ring.
+    sx = (r-l) / ((right-left)*paper[0])
+    sy = (b-t) / ((bottom-top)*paper[1])
+    normal = min(6., max(4., .8*(right-left)*paper[0]))
+    h, w = scan.shape[:2]
+    cx = (l+r)/2
+    sizes = (normal, 4.) if normal > 4. else (normal,)
+    candidates = ((size, edge, direction) for size in sizes for edge, direction in ((t, -1), (b, 1)))
+    for size, edge, direction in candidates:
+        y0, y1 = sorted((edge+direction*.8*sy, edge+direction*(.8+.72*size)*sy))
+        x0, x1 = cx-size*sx/2, cx+size*sx/2
+        # Leave clearance for pen width, antialiasing and small registration errors.
+        margin = [x0-.4*sx, y0-.4*sy, x1+.4*sx, y1+.4*sy]
+        if not valid_box(margin):
+            continue
+        a, c, u, v = margin
+        patch = scan[int(c*h):int(np.ceil(v*h)), int(a*w):int(np.ceil(u*w))]
+        gray = patch.min(axis=2)
+        if not _clear_interior(gray, np.ones_like(gray, dtype=bool)):
+            continue
+        box = [x0, y0, x1, y1]
+        if frame is not None:
+            box = physical_box(box, frame)
+        if valid_box(box) and (box[3] < top or box[1] > bottom):
+            row.update(mark_box=box, check_mm=size, geometry_note='红勾紧邻本圈，避开圈内笔迹')
+            return
+    row.update(mark_box=None, position_pending=True, geometry_review=True,
+               geometry_note='圆圈上下留白不足，请指定勾的位置')
+
+
 def grade_symbols(config, questions, peers, template, scan, paper, record, frame=None):
     """Send only isolated student circles. No answer key, question or adjacent operands."""
     from core.grading_modes import group_route
@@ -325,5 +360,7 @@ def grade_symbols(config, questions, peers, template, scan, paper, record, frame
                     row['answer_bbox'] = None
             # A blank must be circled at this slot, never at the shared question number.
             place_mark(row, dict(q, write_box=box, number_bbox=None), paper)
+            if row['verdict'] == 'correct' and not row.get('position_pending'):
+                _place_tick(row, scan, paper, frame)
             results.append(row)
     return results
