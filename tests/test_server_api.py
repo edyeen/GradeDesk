@@ -3382,6 +3382,10 @@ class AuditRegressionTests(unittest.TestCase):
         from unittest.mock import patch
         from urllib.parse import urlsplit
 
+        # On a cold Windows start the local OCR models alone can take over
+        # five seconds to load. Keep the interceptor active until analysis ends.
+        analyze_timeout = 60.0
+
         blank = self._make_blank_pdf('p0_1_offline_blank.pdf', 1)
         _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
                    body={'kind': 'blank', 'paths': [str(blank)]})
@@ -3447,7 +3451,7 @@ class AuditRegressionTests(unittest.TestCase):
         with patch('urllib.request.build_opener', return_value=_InterceptOpener()):
             s_an, task = _http_json(self.base_url, '/api/setup/analyze', method='POST', token=self.token, body={})
             self.assertEqual(s_an, 200)
-            snap = self._wait_task(task['id'])
+            snap = self._wait_task(task['id'], timeout=analyze_timeout)
             self.assertEqual(snap['status'], 'done', msg=str(snap))
 
         self.assertGreaterEqual(len(requested_urls), 1)
@@ -3467,7 +3471,7 @@ class AuditRegressionTests(unittest.TestCase):
         with patch('urllib.request.build_opener', return_value=_InterceptOpener()):
             s_an2, task2 = _http_json(self.base_url, '/api/setup/analyze', method='POST', token=self.token, body={})
             self.assertEqual(s_an2, 200)
-            snap2 = self._wait_task(task2['id'])
+            snap2 = self._wait_task(task2['id'], timeout=analyze_timeout)
             self.assertEqual(snap2['status'], 'done', msg=str(snap2))
 
         self.assertGreaterEqual(len(requested_urls), 1)
