@@ -4,3 +4,12 @@
 
 .hero small{display:block}.gallery{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.gallery button{border:1px solid #dae7e4;border-radius:16px;overflow:hidden;text-align:left;background:white;padding:12px 12px 16px;cursor:zoom-in}.gallery button:hover{border-color:#008571}.gallery img{display:block;width:100%;aspect-ratio:16/10;object-fit:contain;margin-bottom:14px;background:#f6faf9}.gallery strong{margin-left:6px}.gallery span{float:right;color:#007865;font-size:14px;margin-right:6px}.gallery button:last-child{grid-column:1/-1}.gallery button:last-child img{aspect-ratio:2}dialog{border:0;padding:0;max-width:94vw;max-height:92vh;border-radius:12px;overscroll-behavior:contain}dialog::backdrop{background:#082b32cc}dialog img{display:block;width:100%;cursor:zoom-in}dialog img.actual{width:auto;max-width:none;cursor:zoom-out}dialog button{position:fixed;top:5vh;right:4vw;background:#103638;color:white;display:grid;place-items:center;width:42px;height:42px;border-radius:50%}body:has(dialog[open]){overflow:hidden}
 @media(max-width:760px){.gallery{grid-template-columns:minmax(0,1fr);gap:16px}.actions{flex-wrap:wrap}.gallery strong{font-size:15px}.gallery span{font-size:12px}.hero>div{min-width:0}}
+.start-links{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:18px;font-size:15px}
+@media(min-width:1000px){.hero .actions{gap:10px}.hero .btn{padding:0 14px;font-size:16px;gap:7px}}
+.start-links a,.starter p a{color:#076f63;text-decoration:underline;text-underline-offset:4px}
+.starter{display:flex;align-items:center;justify-content:space-between;gap:24px;background:#edf8f5;padding:26px 30px;border:1px solid #c6e5dc;border-radius:18px;margin:0 0 42px}
+.starter strong{font-size:22px;color:#104940}
+.starter p{font-size:16px;line-height:1.7;max-width:580px;margin:6px 0 0}
+.starter .actions{gap:8px;flex-shrink:0}
+.starter .btn{font-size:15px;padding:0 15px;height:44px}
+@media(max-width:980px){.starter{align-items:flex-start;flex-direction:column;padding:20px;gap:14px}.starter .btn{font-size:14px;padding:0 12px}.starter p{max-width:none}.starter strong{font-size:20px}}
