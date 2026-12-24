@@ -1,5 +1,9 @@
 """Milestone 2 workflow operations: Step 1 (setup), Step 2 (answers & layout), Step 3 (batches, pairing & grading)."""
 import copy
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import errno
+import tempfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 import time
@@ -851,9 +855,54 @@ def approve_question_layout(session):
         return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
 
+@dataclass
+class _PdfImport:
+    token: str
+    message: str = '正在打开整叠 PDF'
+    cancelled: bool = False
+    saving: bool = False
+
+    def check(self):
+        if self.cancelled:
+            raise ValueError('已取消整叠 PDF 导入，本次页面未写入作业。')
+
+
+def pdf_import_status(session, token, *, cancel=False):
+    # Only the caller that started this import may stop it. Never stop the scanner.
+    job = getattr(session, '_pdf_import', None)
+    if job is None or job.token != token:
+        return {'message': '', 'cancellable': False}
+    if cancel and not job.saving:
+        with session._lock:
+            if getattr(session, '_pdf_import', None) is job and not job.saving:
+                job.cancelled = True
+    return {'message': '正在取消导入…' if job.cancelled else job.message,
+            'cancellable': not job.saving and not job.cancelled}
+
+
+@contextmanager
+def _pdf_staging(session, token):
+    from core.image_store import AssetWriter
+    job = _PdfImport(token)
+    with session._lock:
+        if getattr(session, '_pdf_import', None):
+            raise ValueError('请等待正在导入的整叠 PDF 完成。')
+        session._pdf_import = job
+    try:
+        with tempfile.TemporaryDirectory(prefix='gradedesk-pdf-') as directory:
+            yield job, AssetWriter(Path(directory) / 'stack')
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise ValueError('空间不足，请检查临时目录和作业目录所在磁盘的可用空间。') from exc
+        raise
+    finally:
+        with session._lock:
+            session._pdf_import = None
+
+
 def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
                   duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
-                  class_id: str | None = None, progress=None):
+                  class_id: str | None = None, progress=None, import_id: str | None = None):
     """Import one full stack: first sheet as teacher copy, the rest as a student batch.
 
     Compatible with the classic '整叠作业' flow. Sources: scan / pdf / photos / mobile.
@@ -881,7 +930,7 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
         if any(target_project.get(k) for k in ('blank','questions','submissions','runs','batches','pending_scan')):
             raise ValueError('已有试题、学生卷或配对草稿。请新建作业后再整叠导入，原项目已保留。')
 
-    with session.project_operation() as (target_project, target_gen, target_pid, op_token):
+    with session.project_operation() as (target_project, target_gen, target_pid, op_token), ExitStack() as resources:
         with session._lock:
             check_target()
             paper = target_project.get('settings', {}).get('paper') or session.equipment['paper']
@@ -889,7 +938,16 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
         if source == 'scan':
             pages = capture(session, paper, duplex, scan_mode=scan_mode)
         elif source == 'pdf':
-            pages = read_stack_pdf(paths[0], duplex, progress)
+            job, staging = resources.enter_context(_pdf_staging(session, import_id or op_token))
+
+            def report(message):
+                job.check()
+                job.message = message
+                progress(message)
+                job.check()
+
+            pages = read_stack_pdf(paths[0], duplex, report, staging=staging)
+            job.check()
         else:
             if any(Path(p).suffix.lower()=='.pdf' for p in paths):
                 raise ValueError('照片与 PDF 请分开导入。')
@@ -907,9 +965,15 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 raise ProjectConflictError('项目已切换，整叠导入结果未写入当前项目。')
             check_target()
+            if source == 'pdf':
+                # The stop endpoint shares this lock. Once committing, report the real save result.
+                job.check()
+                job.saving = True
+                job.message = '正在核对纸张并保存作业…'
             # Validate and checkpoint the complete batch together. Never save an intermediate empty project.
             original = dict(target_project)
             was_dirty = session.dirty
+            before_save = session._review_file_baseline
             try:
                 target_project.update(blank=teachers, submissions=[], batches=[], pending_scan={
                     'fronts': [r['pages'][0] for r in rows],
@@ -918,13 +982,17 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
                 _set_source(target_project, answer_source == 'teacher', answer_source == 'student')
                 _invalidate(session)
                 result = commit_pending_batch(session, name=name, class_id=cid)
-            except Exception:
+                result.update(teacher_pages=len(teachers), feed_warnings=suspects, setup=get_setup_state(session))
+            except Exception as exc:
+                if session._review_file_baseline is not before_save:
+                    # The checkpoint succeeded; a later preview error must not undo it.
+                    session.project_generation += 1
+                    raise ValueError('整叠作业已保存，但刷新失败。请重开作业核对，无需重复导入。') from exc
                 target_project.clear()
                 target_project.update(original)
                 session.dirty = was_dirty
                 raise
             session.project_generation += 1
-            result.update(teacher_pages=len(teachers), feed_warnings=suspects, setup=get_setup_state(session))
             return result
 
 

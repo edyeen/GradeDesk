@@ -115,23 +115,36 @@ def scan_jpeg(page):
         if im.size==(w,h) and im.getexif().get(274,1)==1 and im.mode in ('L','RGB'):return data
 
 
-def read_stack_pdf(path, duplex, progress):
+def read_stack_pdf(path, duplex, progress, *, staging=None):
     """Read scan PDFs from disk pagewise. Only the teacher may supply printed-field hints."""
     from core.pdf_reference import extract_fields
     from core.engine import page_raster
-    with fitz.open(path) as doc:
-        if doc.needs_pass or not 1 <= len(doc) <= 200:
+    try:
+        document = fitz.open(path)
+    except fitz.FileDataError as exc:
+        raise ValueError('无法打开整叠 PDF，请检查文件是否完整，或重新导出后再试。') from exc
+    with document as doc:
+        if not doc.is_pdf or doc.needs_pass or not 1 <= len(doc) <= 200:
             raise ValueError('请使用未加密、最多 200 面的整叠 PDF。')
+        if duplex and len(doc) % 2:
+            raise ValueError('双面页数为奇数，缺少一面。请检查页序，保留空白背面后重新导入。')
         result = []
         for index, page in enumerate(doc):
             progress(f'读取整叠 PDF {index+1}/{len(doc)}')
             size = page.rect
             # Limit malformed/oversize PDF pages before allocating a raster.
             try:data=scan_jpeg(page)
+            except MemoryError:raise
             except Exception:data=None
             if not data:data=page_raster(page,scan=True).tobytes('png')
-            item = dict(name=f'整叠扫描第 {index+1} 面', image=base64.b64encode(data).decode(),
-                        pdf_mm=[size.width*25.4/72,size.height*25.4/72])
+            label = f'整叠扫描第 {index+1} 面'
+            item = dict(name=label, pdf_mm=[size.width*25.4/72,size.height*25.4/72])
+            if staging is None:
+                # Legacy callers own their in-memory images beyond this function.
+                item['image'] = base64.b64encode(data).decode()
+            else:
+                item.update(staging.stage_image(data, label))
+            del data
             if index < (2 if duplex else 1) and not page.rotation and page.get_text().strip():
                 item.update(native_fields=extract_fields(page),native_size=[size.width,size.height])
             result.append(item)
