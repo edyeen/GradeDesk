@@ -131,6 +131,19 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
         self.assertEqual(_text({'transcription': 'olour'}, q_multi), _text({'transcription': 'colour'}, q_multi))
         self.assertEqual(_text({'transcription': 'olor'}, q_multi), _text({'transcription': 'color'}, q_multi))
 
+        # Rubrics explicitly allowing suffix-only must NOT be vetoed
+        for allow_rubric in (
+            '首字母已给出，只需填写剩余字母',
+            '首字母不需要再写',
+            '首字母无需写出，只写后半词',
+            '首字母不用重复写',
+            '只判对错，不允许给半对',
+        ):
+            with self.subTest(allow_rubric=allow_rubric):
+                q_allow = self._q(rubric=allow_rubric)
+                self.assertEqual(self._grade(q_allow, 'rip')['verdict'], 'correct')
+                self.assertEqual(self._grade(q_allow, 't rip')['verdict'], 'correct')
+
         # Anti-examples: mid-word split still partial; full-word requirement blocks suffix & 't rip'
         mid_split = self._grade(q, 'tr ip')
         self.assertEqual(mid_split['verdict'], 'partial')
