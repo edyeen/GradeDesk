@@ -21,8 +21,10 @@ def _clean(text):
 
 _INITIAL_FULL_ONLY = re.compile(
     r'完整(?:的)?单词|完整拼写|必须写全|不得省略|不能省略|大小写必须|'
-    r'完整写出|写出完整|首字母(?:也|同样)?(?:需|要|必须)|'
-    r'(?:不允许|不得|不能|禁止|不可)(?:省略|只写|漏写|缺写)(?:首字母|后半|部分)?|'
+    r'完整写出|写出完整|首字母[^。；;!\n]{0,10}(?:也|同样)?(?:需|要|必须|不得|不能|不可|不允许|不许|禁止)|'
+    r'(?:不允许|不得|不能|禁止|不可|不许|切勿|勿)[^。；;!\n]{0,12}'
+    r'(?:省略|省去|只写|漏掉|漏写|漏|缺写|缺|少写|不写|删去)[^。；;!\n]{0,6}(?:首字母|后半|剩余|部分)|'
+    r'(?:不允许|不得|不能|禁止|不可|不许)(?:省略|省去|只写)|'
     r'(?:full|whole) word',
     re.I,
 )
@@ -78,14 +80,24 @@ def printed_initial_suffix(q, key):
     return key[1:]
 
 
+def _raw_answer_keys(q):
+    answer = _clean((q or {}).get('answer', ''))
+    if not re.search(r'[A-Za-z]', answer) or _NON_ENGLISH_ANSWER.search(answer):
+        return []
+    possibilities = [re.sub(r"""^(['"])(.+)\1$""", r'\2', s.strip())
+                     for s in re.split(r'\s*(?:/|；|;|、|或)\s*', answer)]
+    return possibilities if all(_WORD.fullmatch(s) for s in possibilities) else []
+
+
 def printed_initial_split_match(q, raw, keys, case_sensitive):
-    """Recognize '<printed initial> <exact suffix>' without treating it as a broken word."""
+    """Recognize '<printed initial> <exact suffix>' only from original full reference answers."""
     if not raw or raw.count(' ') != 1:
         return False
     first, second = raw.split(' ')
     if len(first) != 1 or not first.isalpha() or not second.isalpha():
         return False
-    for ref in keys:
+    base_keys = _raw_answer_keys(q)
+    for ref in base_keys:
         suffix = printed_initial_suffix(q, ref)
         if not suffix:
             continue

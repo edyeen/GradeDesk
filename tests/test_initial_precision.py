@@ -134,9 +134,30 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
         # Anti-examples: mid-word split still partial; full-word requirement blocks suffix & 't rip'
         mid_split = self._grade(q, 'tr ip')
         self.assertEqual(mid_split['verdict'], 'partial')
-        q_full = self._q(rubric='不允许省略首字母，必须写出完整单词')
-        self.assertEqual(self._grade(q_full, 'rip')['verdict'], 'incorrect')
-        self.assertEqual(self._grade(q_full, 't rip')['verdict'], 'partial')
+        for strict_rubric in (
+            '不允许省略首字母，必须写出完整单词',
+            '不允许漏掉首字母',
+            '不能少写首字母',
+            '首字母不可省略',
+            '首字母不允许漏掉',
+        ):
+            with self.subTest(rubric=strict_rubric):
+                q_full = self._q(rubric=strict_rubric)
+                self.assertEqual(self._grade(q_full, 'rip')['verdict'], 'incorrect')
+                self.assertEqual(self._grade(q_full, 't rip')['verdict'], 'partial')
+        # Repeated leading letters ('ooze', 'llama') must NOT double-strip on spaced reads
+        for prompt, answer, good_suffix, good_spaced, bad_spaced, bad_short in (
+            ('The liquid will o____ out.', 'ooze', 'oze', 'o oze', 'o ze', 'ze'),
+            ('We saw a l____ at the zoo.', 'llama', 'lama', 'l lama', 'l ama', 'ama'),
+        ):
+            with self.subTest(answer=answer):
+                q_dbl = self._q(prompt=prompt, answer=answer)
+                self.assertEqual(self._grade(q_dbl, good_suffix)['verdict'], 'correct')
+                self.assertEqual(self._grade(q_dbl, good_spaced)['verdict'], 'correct')
+                self.assertEqual(self._grade(q_dbl, bad_short)['verdict'], 'incorrect')
+                self.assertNotEqual(self._grade(q_dbl, bad_spaced)['verdict'], 'correct')
+                self.assertNotEqual(_text({'transcription': bad_spaced}, q_dbl), answer)
+                self.assertNotEqual(_text({'transcription': bad_short}, q_dbl), answer)
         # Missing literal_chars or uncertain must stay needs_review even for 't rip'
         self.assertEqual(self._grade(q, 't rip', literal_chars=[])['verdict'], 'needs_review')
         self.assertEqual(self._grade(q, 't rip', uncertain=True)['verdict'], 'needs_review')

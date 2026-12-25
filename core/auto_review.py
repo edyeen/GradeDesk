@@ -76,8 +76,8 @@ def _text(r,q=None):
     norm=' '.join(unicodedata.normalize('NFKC',raw).split())
     spec=spelling_spec(q) if q else None
     if spec and spec[0]:
-        from core.spelling import printed_initial_suffix
-        for full in spec[0]:
+        from core.spelling import _raw_answer_keys, printed_initial_suffix
+        for full in _raw_answer_keys(q):
             suffix=printed_initial_suffix(q,full)
             if not suffix:continue
             spaced=f'{full[0]} {suffix}'
