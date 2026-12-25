@@ -87,6 +87,11 @@ def _mm_text(values):
     return '未知'
 
 
+def _size_hint(scan, paper):
+    scan_size = (scan.get('scan_mm') or scan.get('pdf_mm')) if isinstance(scan, dict) else None
+    return f'实扫尺寸 {_mm_text(scan_size)} / 当前输出纸型 {_mm_text(paper)}，'
+
+
 def scan_edges(scan, reg, paper, crop_mm=None, *, require_size=False, fixed_origin=False):
     """Return signed left/top/right/bottom insets of the raw image on paper.
 
@@ -188,12 +193,14 @@ def student_projection(run, sheet, side, paper, crop_mm=None):
         if np.any(np.abs(pts - [[0,0],[1,0],[1,1],[0,1]]) > .12):
             raise ValueError
     except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError, OverflowError):
-        scan_size = (scan.get('scan_mm') or scan.get('pdf_mm')) if isinstance(scan, dict) else None
         raise ValueError(
-            f'扫描纸面与输出尺寸不符或定位异常：实扫尺寸 {_mm_text(scan_size)} / '
-            f'当前输出纸型 {_mm_text(paper)}，请核对第 5 步的输出纸型和原卷边缘。'
+            f'扫描纸面与输出尺寸不符或定位异常：{_size_hint(scan, paper)}'
+            '请核对第 5 步的输出纸型和原卷边缘。'
         ) from None
-    l,t,r,b = scan_edges(scan, reg, paper, crop_mm, require_size=True)
+    try:
+        l,t,r,b = scan_edges(scan, reg, paper, crop_mm, require_size=True)
+    except ValueError as exc:
+        raise ValueError(f'{_size_hint(scan, paper)}{exc}') from None
     w,h = paper
     # Template -> raw image -> physical sheet. Printer calibration follows in the renderer.
     to_paper = np.array([[(w-l-r)/w, 0, l/w], [0, (h-t-b)/h, t/h], [0, 0, 1]])

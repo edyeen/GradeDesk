@@ -373,7 +373,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 # position flags after the teacher confirms the verdict.
                 if not any(row.get(k) for k in ('crop_suspect', 'source_location_conflict',
                                                 'model_request_failed', 'region_stale',
-                                                'incomplete_review_hold')):
+                                                'incomplete_review_hold', 'position_pending')):
                     row['position_pending'] = False
                     row['geometry_review'] = False
             elif row.get('position_pending') or row.get('geometry_review') or not valid_box(row.get('mark_box')):

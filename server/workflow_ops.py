@@ -772,7 +772,7 @@ def update_question(session, question_id: str, payload: dict):
                         continue
                     next_row = row.copy()
                     if sync_only:
-                        next_row = synced_row(preview, run, row, updated)
+                        next_row = synced_row(preview, run, row, updated, target.get('write_box'))
                     else:
                         if answer_only:
                             next_row['answer_stale']=True

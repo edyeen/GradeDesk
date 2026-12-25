@@ -37,6 +37,8 @@ interface Step2AnswersViewProps {
 
 type ToolMode = 'select' | 'batch' | 'draw_write' | 'draw_number' | 'draw_new';
 type BatchAction = 'move' | 'delete' | 'undo';
+type BoxField = 'write_box' | 'number_bbox';
+interface MoveTarget { id: string; field: BoxField; box: NormBox }
 
 function pendingReason(q: QuestionItem): string {
   if (q.needs_context) return q.context_note?.trim() || '缺少必要资料';
@@ -68,6 +70,7 @@ export function Step2AnswersView({
   const [undo, setUndo] = useState<{ id: string; token: string; label: string } | null>(null);
   const [confirmAction, setConfirmAction] = useState<'move' | 'delete' | null>(null);
   const gesture = useRef<{ pointer: number; start: Point; offset: Point; id?: string; dragged: boolean } | null>(null);
+  const suppressClickRef = useRef(false);
   const moved = offset.x !== 0 || offset.y !== 0;
   const graded = state.project.counts.runs > 0;
   const [paperWidth, paperHeight] = state.project.paper;
@@ -115,6 +118,10 @@ export function Step2AnswersView({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
   const [drawCur, setDrawCur] = useState<{ x: number; y: number } | null>(null);
+  const [pendingPress, setPendingPress] = useState<{ start: { x: number; y: number }; targets: MoveTarget[]; q: QuestionItem } | null>(null);
+  const [moveDrag, setMoveDrag] = useState<{ start: { x: number; y: number }; targets: MoveTarget[] } | null>(null);
+  const [moveCur, setMoveCur] = useState<{ x: number; y: number } | null>(null);
+  const [hoverMove, setHoverMove] = useState<BoxField | null>(null);
 
   useEffect(() => {
     setPicked([]); setOffset(origin); setArea(null); setUndo(null);
@@ -178,14 +185,90 @@ export function Step2AnswersView({
   const targets = batchMode ? chosen : selected ? [selected] : [];
   const canUndo = undo && undo.token === data?.layout_token && !moved && !dirtyDraft && !saving;
 
+  const activeIds = picked.length ? picked : selectedId ? [selectedId] : [];
+
+  function inBox(pt: { x: number; y: number }, b?: NormBox | null): boolean {
+    return Boolean(b && b.length === 4 && pt.x >= b[0] && pt.x <= b[2] && pt.y >= b[1] && pt.y <= b[3]);
+  }
+
+  function sameBox(a?: NormBox | null, b?: NormBox | null, tol = 0.008): boolean {
+    return Boolean(a && b && a.length === 4 && b.length === 4 && a.every((v, i) => Math.abs(v - b[i]) < tol));
+  }
+
+  function numberPrefix(label?: string): string {
+    return (label || '').trim().replace(/第\s*\d+\s*[空格题部分个小问]+\s*$/, '').trim();
+  }
+
+  function numberGroupIds(q: QuestionItem): string[] {
+    const num = q.number_bbox;
+    if (!num || num.length !== 4) return [q.id];
+    const prefix = numberPrefix(q.label);
+    const qPage = q.page || 1;
+    return (data?.items ?? [])
+      .filter((other) => (other.page || 1) === qPage
+        && (sameBox(other.number_bbox, num)
+          || (!other.number_bbox && Boolean(prefix) && numberPrefix(other.label) === prefix)))
+      .map((other) => other.id);
+  }
+
+  function hitBox(pt: { x: number; y: number }): { q: QuestionItem; field: BoxField } | null {
+    for (const q of pageQuestions) {
+      if (inBox(pt, q.number_bbox)) return { q, field: 'number_bbox' };
+    }
+    for (const q of pageQuestions) {
+      if (inBox(pt, q.write_box)) return { q, field: 'write_box' };
+    }
+    return null;
+  }
+
+  function collectTargets(ids: string[], field: BoxField): MoveTarget[] {
+    const list: MoveTarget[] = [];
+    for (const q of pageQuestions) {
+      if (!ids.includes(q.id)) continue;
+      const box = q[field];
+      if (box && box.length === 4) list.push({ id: q.id, field, box });
+    }
+    return list;
+  }
+
+  function hoverFieldAt(pt: { x: number; y: number }): BoxField | null {
+    if (tool !== 'select') return null;
+    return hitBox(pt)?.field ?? null;
+  }
+
+  function clampMoveDelta(targets: MoveTarget[], dx: number, dy: number) {
+    const minDx = Math.max(...targets.map((t) => -t.box[0]));
+    const maxDx = Math.min(...targets.map((t) => 1 - t.box[2]));
+    const minDy = Math.max(...targets.map((t) => -t.box[1]));
+    const maxDy = Math.min(...targets.map((t) => 1 - t.box[3]));
+    return { dx: Math.max(minDx, Math.min(maxDx, dx)), dy: Math.max(minDy, Math.min(maxDy, dy)) };
+  }
+
   function choose(q: QuestionItem) {
-    if (saving || moved) return;
+    if (saving || moved || dirtyDraft) return;
     if (batchMode) {
       if (q.page === page) setPicked(ids => toggleId(ids, q.id));
-    } else if (!dirtyDraft) {
-      setSelectedId(q.id);
-      setPage(q.page);
+      return;
     }
+    setPicked([]);
+    setSelectedId(q.id);
+    setPage(q.page);
+  }
+
+  // A click without dragging enters alpha10's batch adjustment and selects
+  // every question sharing this printed number; a direct drag edits positions.
+  function openBatchForNumberGroup(q: QuestionItem) {
+    if (saving || dirtyDraft || moved) return;
+    const group = numberGroupIds(q);
+    setTool('batch');
+    setPicked(group);
+    setSelectedId(q.id);
+    setPage(q.page || 1);
+    setOffset(origin);
+    setArea(null);
+    setUndo(null);
+    gesture.current = null;
+    onNotify(`已进入批量调整，已选中同题号的 ${group.length} 道题`);
   }
 
   function switchTool(next: ToolMode) {
@@ -198,6 +281,7 @@ export function Step2AnswersView({
   }
 
   function beginSelection(e: PointerEvent<HTMLDivElement>) {
+    suppressClickRef.current = false;
     if (!batchMode || saving || e.button !== 0 || !e.isPrimary) return;
     const start = normPoint(e);
     if (!start) return;
@@ -548,22 +632,99 @@ export function Step2AnswersView({
   }
 
   function onStageMouseDown(e: MouseEvent<HTMLDivElement>) {
-    if (saving || dirtyDraft || batchMode || e.button !== 0 || tool === 'select' ||
-        (tool !== 'draw_new' && (!selected || selected.page !== page))) return;
-    e.preventDefault();
+    if (saving || dirtyDraft || batchMode || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('[data-question-tag]')) return;
     const pt = normPoint(e);
     if (!pt) return;
+    if (tool === 'select') {
+      const hit = hitBox(pt);
+      if (!hit) return;
+      // Every box sharing this printed number moves together on a direct drag.
+      const targets = collectTargets(numberGroupIds(hit.q), hit.field);
+      if (!targets.length) return;
+      e.preventDefault();
+      setPendingPress({ start: pt, targets, q: hit.q });
+      setMoveCur(pt);
+      return;
+    }
+    if (tool !== 'draw_new' && (!selected || selected.page !== page)) return;
+    e.preventDefault();
     setDrawStart(pt);
     setDrawCur(pt);
   }
 
   function onStageMouseMove(e: MouseEvent<HTMLDivElement>) {
-    if (!drawStart) return;
     const pt = normPoint(e);
-    if (pt) setDrawCur(pt);
+    if (!pt) return;
+    if (pendingPress) {
+      setMoveCur(pt);
+      const rect = stageRef.current?.getBoundingClientRect();
+      const distance = rect
+        ? Math.hypot((pt.x - pendingPress.start.x) * rect.width, (pt.y - pendingPress.start.y) * rect.height)
+        : Math.hypot(pt.x - pendingPress.start.x, pt.y - pendingPress.start.y) * 680;
+      if (distance >= 3) {
+        setMoveDrag({ start: pendingPress.start, targets: pendingPress.targets });
+        setPendingPress(null);
+      }
+      return;
+    }
+    if (moveDrag) {
+      setMoveCur(pt);
+      return;
+    }
+    if (drawStart) {
+      setDrawCur(pt);
+      return;
+    }
+    if (tool === 'select') setHoverMove(hoverFieldAt(pt));
   }
 
   async function onStageMouseUp() {
+    if (pendingPress) {
+      const { q } = pendingPress;
+      setPendingPress(null);
+      setMoveCur(null);
+      suppressClickRef.current = true;
+      openBatchForNumberGroup(q);
+      return;
+    }
+    if (moveDrag) {
+      const cur = moveCur;
+      const { start, targets } = moveDrag;
+      setMoveDrag(null);
+      setMoveCur(null);
+      if (!cur) return;
+      const { dx, dy } = clampMoveDelta(targets, cur.x - start.x, cur.y - start.y);
+      if (Math.abs(dx) < 0.002 && Math.abs(dy) < 0.002) return;
+      const sync = syncOnly && graded;
+      setSaving(true);
+      setError(null);
+      try {
+        let last = null;
+        for (const t of targets) {
+          const movedBox: NormBox = [t.box[0] + dx, t.box[1] + dy, t.box[2] + dx, t.box[3] + dy];
+          last = await api.updateQuestion(t.id, {
+            page,
+            [t.field]: movedBox,
+            sync_marks_only: t.field === 'write_box' && sync,
+          });
+        }
+        if (last) {
+          setData(last.questions);
+          onStateChange(last.state);
+        }
+        const didSync = sync && targets.some((t) => t.field === 'write_box');
+        onNotify(didSync
+          ? `已同步 ${targets.length} 道题的批注位置，原判分保留，请重新导出 PDF`
+          : `已一起移动 ${targets.length} 道题的${targets[0].field === 'write_box' ? '书写框' : '题号框'}`);
+      } catch (e) {
+        setError((e as Error).message);
+        await load();
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     if (!drawStart || !drawCur || (!selected && tool !== 'draw_new')) {
       setDrawStart(null);
       setDrawCur(null);
@@ -627,14 +788,24 @@ export function Step2AnswersView({
     }
   }
 
-  const previewBox: NormBox | null =
-    drawStart && drawCur
-      ? [
-          Math.min(drawStart.x, drawCur.x),
-          Math.min(drawStart.y, drawCur.y),
-          Math.max(drawStart.x, drawCur.x),
-          Math.max(drawStart.y, drawCur.y),
-        ]
+  const previewBoxes: { box: NormBox; field: BoxField }[] | null = moveDrag && moveCur
+    ? (() => {
+        const { dx, dy } = clampMoveDelta(moveDrag.targets, moveCur.x - moveDrag.start.x, moveCur.y - moveDrag.start.y);
+        return moveDrag.targets.map((t) => ({
+          field: t.field,
+          box: [t.box[0] + dx, t.box[1] + dy, t.box[2] + dx, t.box[3] + dy] as NormBox,
+        }));
+      })()
+    : drawStart && drawCur
+      ? [{
+          field: (tool === 'draw_number' ? 'number_bbox' : 'write_box') as BoxField,
+          box: [
+            Math.min(drawStart.x, drawCur.x),
+            Math.min(drawStart.y, drawCur.y),
+            Math.max(drawStart.x, drawCur.x),
+            Math.max(drawStart.y, drawCur.y),
+          ] as NormBox,
+        }]
       : null;
 
   const totalCount = data?.items.length ?? 0;
@@ -921,6 +1092,7 @@ export function Step2AnswersView({
                     key={id as string}
                     type="button"
                     disabled={saving || dirtyDraft || moved}
+                    title={id === 'select' ? '直接按住拖动可移动同题号框；单击题号进入批量调整，再点选拖动可多选' : undefined}
                     onClick={() => switchTool(id as ToolMode)}
                     className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition disabled:opacity-60 ${
                       tool === id
@@ -1017,11 +1189,15 @@ export function Step2AnswersView({
                   onMouseMove={onStageMouseMove}
                   onMouseUp={() => void onStageMouseUp()}
                   onMouseLeave={() => {
-                    if (drawStart) void onStageMouseUp();
+                    setHoverMove(null);
+                    if (pendingPress) { setPendingPress(null); setMoveCur(null); }
+                    if (drawStart || moveDrag) void onStageMouseUp();
                   }}
                   style={{ width: `${Math.round(680 * zoom)}px`, touchAction: batchMode ? 'none' : 'auto' }}
                   className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
-                    tool !== 'select' ? 'cursor-crosshair' : 'cursor-default'
+                    tool !== 'select' ? 'cursor-crosshair'
+                      : moveDrag ? 'cursor-grabbing'
+                      : hoverMove ? 'cursor-grab' : 'cursor-default'
                   }`}
                 >
                   <img
@@ -1039,10 +1215,10 @@ export function Step2AnswersView({
                     className="pointer-events-none absolute inset-0 h-full w-full"
                   >
                     {shown.map((q) => {
-                      const isSel = batchMode ? picked.includes(q.id) : q.id === selectedId;
+                      const isSel = batchMode ? picked.includes(q.id) : activeIds.includes(q.id);
                       return (
                         <g key={q.id} data-question={q.id}
-                           onClick={() => { if (tool === 'select') choose(q); }}
+                           onClick={() => { if (batchMode && !suppressClickRef.current) choose(q); }}
                            className={batchMode ? (isSel ? 'pointer-events-auto cursor-move' : 'pointer-events-auto cursor-pointer') : ''}>
                           {q.write_box && (
                             <rect
@@ -1083,32 +1259,38 @@ export function Step2AnswersView({
                     {area && <rect x={area[0] * 1000} y={area[1] * 1000} width={(area[2] - area[0]) * 1000}
                       height={(area[3] - area[1]) * 1000} fill="#0D948820" stroke="#0F766E" strokeWidth={2}
                       strokeDasharray="6 4" vectorEffect="non-scaling-stroke" />}
-                    {previewBox && (
+                    {previewBoxes?.map((p, i) => (
                       <rect
-                        x={previewBox[0] * 1000}
-                        y={previewBox[1] * 1000}
-                        width={(previewBox[2] - previewBox[0]) * 1000}
-                        height={(previewBox[3] - previewBox[1]) * 1000}
-                        fill={tool === 'draw_number' ? 'rgba(217, 119, 6, 0.25)' : 'rgba(13, 148, 136, 0.25)'}
-                        stroke={tool === 'draw_number' ? '#D97706' : '#0D9488'}
+                        key={`preview-${i}`}
+                        x={p.box[0] * 1000}
+                        y={p.box[1] * 1000}
+                        width={(p.box[2] - p.box[0]) * 1000}
+                        height={(p.box[3] - p.box[1]) * 1000}
+                        fill={p.field === 'number_bbox' ? 'rgba(217, 119, 6, 0.25)' : 'rgba(13, 148, 136, 0.25)'}
+                        stroke={p.field === 'number_bbox' ? '#D97706' : '#0D9488'}
                         strokeDasharray="6 4"
                         strokeWidth={2.5}
                         vectorEffect="non-scaling-stroke"
                       />
-                    )}
+                    ))}
                   </svg>
 
                   {/* Floating Labels for Selected Box */}
                   {shown.map((q) => {
                     const box = q.write_box || q.number_bbox;
                     if (!box) return null;
-                    const isSel = batchMode ? picked.includes(q.id) : q.id === selectedId;
+                    const isSel = batchMode ? picked.includes(q.id) : activeIds.includes(q.id);
                     return (
                       <button
                         key={`tag-${q.id}`}
                         type="button"
                         data-question={q.id}
-                        onClick={e => { if (!batchMode || e.detail === 0) choose(q); }}
+                        data-question-tag="1"
+                        onClick={() => {
+                          if (suppressClickRef.current) return;
+                          if (batchMode) choose(q);
+                          else if (tool === 'select') openBatchForNumberGroup(q);
+                        }}
                         style={{
                           left: `${box[0] * 100}%`,
                           top: `${Math.max(0, box[1] * 100 - 2.4)}%`,
@@ -1139,7 +1321,7 @@ export function Step2AnswersView({
                   <button type="button" disabled={saving || moved} onClick={() => setPicked([])}
                     className="text-teal-700 disabled:opacity-40">清空选区</button>
                 </div>
-                <p className="leading-5">从空白处拖框，覆盖书写框或题号框中心即可选中。点题框或左侧列表可增减选择。拖动已选题框可整体移动。</p>
+                <p className="leading-5">从空白处拖框，覆盖书写框或题号框中心即可选中。点题框或左侧列表可增减选择；单击题号会自动进入本模式并选中同题号题目。拖动已选题框可整体移动。</p>
                 <div className="flex flex-wrap gap-1">
                   {chosen.map(q => <button key={q.id} disabled={saving || moved} onClick={() => choose(q)}
                     className="rounded bg-teal-50 px-2 py-1 text-teal-800">{q.label || q.id}{!moved && ' ×'}</button>)}

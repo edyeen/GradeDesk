@@ -16,7 +16,7 @@ class DuplexPDFTest(unittest.TestCase):
         self.assertEqual([x['pages'] for x in pair_pages(**pending)],[pages[:2],pages[2:]])
         self.assertFalse(pending['reverse'])
 
-    def test_text_pdf_keeps_png_and_scan_pdf_uses_jpeg(self):
+    def test_text_pdf_keeps_png_and_pixel_identical_scan_pdf_uses_jpeg(self):
         with fitz.open() as doc:
             page=doc.new_page(width=595,height=842)
             page.insert_text((40,60),'1. 2 + 3 = 5')
@@ -24,15 +24,30 @@ class DuplexPDFTest(unittest.TestCase):
         [text_page]=pdf_pages(text,'文字卷.pdf')
         self.assertTrue(base64.b64decode(text_page['image']).startswith(b'\x89PNG'))
 
-        buf=io.BytesIO(); Image.new('RGB',(600,900),'white').save(buf,format='PNG')
+        rng=np.random.default_rng(20261224)
+        grain=np.repeat(rng.integers(205,255,(900,600,1),dtype=np.uint8),3,axis=2)
+        buf=io.BytesIO(); Image.fromarray(grain).save(buf,format='JPEG',quality=92)
         with fitz.open() as doc:
-            page=doc.new_page(width=595,height=842)
+            page=doc.new_page(width=600*72/300,height=900*72/300)
             page.insert_image(page.rect,stream=buf.getvalue())
-            page.insert_text((10,20),'1. word',render_mode=3)
             scan=doc.tobytes()
         [scan_page]=pdf_pages(scan,'扫描卷.pdf')
         self.assertTrue(base64.b64decode(scan_page['image']).startswith(b'\xff\xd8'))
-        self.assertEqual(scan_page['pdf_mm'],[595*25.4/72,842*25.4/72])
+        self.assertEqual(scan_page['pdf_mm'],[600*72/300*25.4/72,900*72/300*25.4/72])
+
+        # alpha10 parity gate: PNG-embedded or text-mixed scans stay lossless PNG.
+        png=io.BytesIO(); Image.new('RGB',(600,900),'white').save(png,format='PNG')
+        with fitz.open() as doc:
+            page=doc.new_page(width=600*72/300,height=900*72/300)
+            page.insert_image(page.rect,stream=png.getvalue())
+            [fallback]=pdf_pages(doc.tobytes(),'无损扫描卷.pdf')
+        self.assertTrue(base64.b64decode(fallback['image']).startswith(b'\x89PNG'))
+        with fitz.open() as doc:
+            page=doc.new_page(width=600*72/300,height=900*72/300)
+            page.insert_image(page.rect,stream=buf.getvalue())
+            page.insert_text((10,20),'1. word',render_mode=3)
+            [mixed]=pdf_pages(doc.tobytes(),'隐形文字层扫描卷.pdf')
+        self.assertTrue(base64.b64decode(mixed['image']).startswith(b'\x89PNG'))
 
     def test_high_entropy_large_page_encodes_as_jpeg(self):
         rng = np.random.default_rng(20261224)

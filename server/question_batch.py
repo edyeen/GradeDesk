@@ -18,13 +18,16 @@ def layout_token(session):
     return sha256(json.dumps(state, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def synced_row(preview, run, row, question):
+def synced_row(preview, run, row, question, old_box=None):
     """Compute one new mark against a staged layout. Never override a manual mark."""
     version = question['region_version'] - 1
     if (row.get('region_stale') or row.get('answer_stale') or row.get('region_version', version) != version
             or run.get('coordinate_space') != 'template' or row.get('page') != question['page']):
         raise ValueError(f"题目 {question['id']} 存在已失效或跨页的旧结果，请先重批此题。")
     updated = row.copy()
+    # A pure move of the answer box also shifts the reading slot anchored to it.
+    if question.get('answer_slot') and old_box and row.get('slot_box') == old_box:
+        updated['slot_box'] = question['write_box'][:]
     if not row.get('position_pending'):
         if row.get('manual_mark') and not valid_box(row.get('mark_box')):
             raise ValueError(f"题目 {question['id']} 的手动批注位置无效，请先核对。")
@@ -98,6 +101,7 @@ def _prepare(project, payload):
         raise ValueError('请设置有效的移动距离。')
     if project.get('runs') and payload.get('sync_marks_only') is not True:
         raise ValueError('已有批改记录，请确认同步各批次批注并保留判分。')
+    old_write = {q['id']: q.get('write_box') for q in selected}
     moved = {q['id']: _translate(q, dx, dy) for q in selected}
     new_qs = [moved.get(q['id'], q) for q in qs]
     latest = {run['submission']: i for i, run in enumerate(project.get('runs', ()))
@@ -110,7 +114,7 @@ def _prepare(project, payload):
             if row['id'] in moved:
                 q = moved[row['id']]
                 preview['questions'] = [q]
-                changes.append((i, j, row, synced_row(preview, run, row, q)))
+                changes.append((i, j, row, synced_row(preview, run, row, q, old_write.get(row['id']))))
     return new_qs, changes
 
 

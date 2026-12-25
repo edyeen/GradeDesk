@@ -226,11 +226,22 @@ def place_safe_mark(r,q,paper):
     if r.get('is_blank') and (r.get('ink_state')=='ink' or valid_box(r.get('ink_bbox'))):
         return False
 
-    box=default_mark_box(q,r['verdict'],paper,r=r)
+    core=q['write_box']
+    slot=q.get('choice_slot_box')
+    if not valid_box(slot):slot=core
+    # On a wide answer line, leave room beside the handwriting for the mark.
+    x,y,u,v=slot
+    cx=(x+u)/2 if choice_key(q) or (u-x)*paper[0]<30 else x+.78*(u-x)
+    cy=(y+v)/2
+    if r['verdict'] in CHECK_VERDICTS:
+        size=.94*min(6,(u-x)*paper[0],(v-y)*paper[1]/.72,2*(u-cx)*paper[0])
+        box=check_box((cx,cy),paper,size)
+        r['check_mm']=size
+    else:
+        box=choice_mark_box((cx,cy),paper)
+    box=[max(x,box[0]),max(y,box[1]),min(u,box[2]),min(v,box[3])]
     if not valid_box(box):return False
-    if r['verdict'] in CHECK_VERDICTS and paper and paper[0]>10:
-        r['check_mm']=round((box[2]-box[0])*paper[0]/.94,2)
-    note='判分已确定，批注采用本题答题框右下角的默认位置，可在套打预览微调'
+    note='判分已确定，批注采用本题答题框内的默认位置，可在套打预览微调'
     r.update(mark_box=box,position_pending=False,geometry_review=False,template_mark_fallback=True,
              geometry_note=note,mapping_note=note)
     return True
@@ -282,16 +293,14 @@ def place_mark(r,q,paper):
             r['mark_box']=[x-dx,y-dy,x+dx,y+dy]
         r['geometry_note']='此格未作答，只圈本格'
     elif r.get('is_blank') and (valid_box(printed_number) or answer_mark_area(q, r)) and not r.get('answer_slot'):
-        area=answer_mark_area(q,r)
         corner=(default_mark_box(q,r['verdict'],paper,r=r)
-                if area and 'ink_state' in r and not answer_needs_review(r) else None)
+                if r.get('ink_state')=='no_ink' and not answer_needs_review(r) else None)
         if valid_box(corner):
-            b=corner
             r['mark_box']=corner
             r['position_pending']=False
             r['geometry_note']='空白作答位，批注默认在答题框右下角'
         else:
-            b=area or printed_number
+            b=printed_number
             r['geometry_note']='空白作答位' if 'ink_state' in r else 'AI题号位置（未答）'
             r['position_pending']=not valid_box(b)
             if valid_box(b):
@@ -334,11 +343,10 @@ def place_mark(r,q,paper):
         box=r['mark_box']
         r['mark_box']=[max(box[0],slot[0]),max(box[1],slot[1]),min(box[2],slot[2]),min(box[3],slot[3])]
     if r.get('position_pending') or not valid_box(r.get('mark_box')):
-        has_anchor = bool(answer_mark_area(q, r))
         r.update(mark_box=None,position_pending=True,geometry_review=True,
                  geometry_note=('缺少笔迹坐标，确认判分后将在答题框右下角自动放置批注，也可手动点选'
-                                if has_anchor else '此题没有可用的印刷锚点，请在卷面点作答位置'))
-    if (not valid_box(r.get('ink_bbox')) and not valid_box(r.get('answer_bbox'))
+                                if answer_mark_area(q, r) else '此题没有可用的印刷锚点，请在卷面点作答位置'))
+    if (not r.get('is_blank') and not valid_box(r.get('ink_bbox')) and not valid_box(r.get('answer_bbox'))
             and not r.get('manual_mark') and not r.get('teacher_position')
             and place_default_mark(r,q,paper)):
         return r
