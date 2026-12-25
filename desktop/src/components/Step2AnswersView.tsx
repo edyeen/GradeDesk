@@ -276,6 +276,12 @@ export function Step2AnswersView({
     if (batchMode && next !== 'batch' && selected?.page !== page) {
       setSelectedId(chosen[0]?.id ?? pageQuestions[0]?.id ?? '');
     }
+    // Keep the multi-selection when redrawing the orange number box so all
+    // selected sub-questions can share one printed number location.
+    if (next === 'draw_number' && batchMode && picked.length) {
+      setTool(next); setError(null);
+      return;
+    }
     setPicked([]); setArea(null); gesture.current = null;
     setTool(next); setError(null);
   }
@@ -650,7 +656,12 @@ export function Step2AnswersView({
       setMoveCur(pt);
       return;
     }
-    if (tool !== 'draw_new' && (!selected || selected.page !== page)) return;
+    if (tool !== 'draw_new') {
+      const hasTarget = tool === 'draw_number' && picked.length
+        ? pageQuestions.some(q => picked.includes(q.id))
+        : Boolean(selected && selected.page === page);
+      if (!hasTarget) return;
+    }
     e.preventDefault();
     setDrawStart(pt);
     setDrawCur(pt);
@@ -738,7 +749,10 @@ export function Step2AnswersView({
       }
       return;
     }
-    if (!drawStart || !drawCur || (!selected && tool !== 'draw_new')) {
+    const drawIds = tool === 'draw_number' && picked.length
+      ? pageQuestions.filter(q => picked.includes(q.id)).map(q => q.id)
+      : selected ? [selected.id] : [];
+    if (!drawStart || !drawCur || (!drawIds.length && tool !== 'draw_new')) {
       setDrawStart(null);
       setDrawCur(null);
       return;
@@ -782,7 +796,7 @@ export function Step2AnswersView({
       }
       return;
     }
-    if (!selected) return;
+    if (!drawIds.length) return;
     const field = tool === 'draw_number' ? 'number_bbox' : 'write_box';
     const sync = field === 'write_box' && syncOnly && graded;
     if (field === 'write_box' && graded && !sync &&
@@ -790,10 +804,19 @@ export function Step2AnswersView({
     setSaving(true);
     setError(null);
     try {
-      const res = await api.updateQuestion(selected.id, { page, [field]: box, sync_marks_only: sync });
-      setData(res.questions);
-      onStateChange(res.state);
-      onNotify(sync ? `已同步「${selected.label || selected.id}」的批注位置，原判分保留，请重新导出 PDF` : `已更新「${selected.label || selected.id}」的${field === 'write_box' ? '书写框' : '题号框'}`);
+      let last = null;
+      for (const id of drawIds) {
+        last = await api.updateQuestion(id, { page, [field]: box, sync_marks_only: sync });
+      }
+      if (last) {
+        setData(last.questions);
+        onStateChange(last.state);
+      }
+      const label = data?.items.find((q) => q.id === drawIds[0])?.label || drawIds[0];
+      onNotify(drawIds.length > 1
+        ? `已将 ${drawIds.length} 道题的题号框统一画到同一位置`
+        : sync ? `已同步「${label}」的批注位置，原判分保留，请重新导出 PDF`
+          : `已更新「${label}」的${field === 'write_box' ? '书写框' : '题号框'}`);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -1351,7 +1374,7 @@ export function Step2AnswersView({
                   </div>
                   <p className="mt-2 tabular-nums">向右 {(offset.x * paperWidth).toFixed(2)} · 向下 {(offset.y * paperHeight).toFixed(2)} mm</p>
                 </div>
-                <p className="leading-5">书写框、题号框和涂卡选项一起移动。{moved ? '当前为预览，保存后生效。' : '保存后可在本页撤销上一次操作。'}</p>
+                <p className="leading-5">书写框、题号框和涂卡选项一起移动。{moved ? '当前为预览，保存后生效。' : '保存后可在本页撤销上一次操作。'}点「重画题号框（橙）」可将所选多道题的题号框统一画到同一位置。</p>
                 {graded && <p className="rounded-lg bg-amber-50 p-3 leading-5 text-amber-900">已有批改，禁止删除。保存将同步各批次的自动批注，保留教师改判和手动批注位置。</p>}
               </div>
               <div className="sticky bottom-0 mt-auto space-y-2 border-t border-slate-100 bg-white p-3">
