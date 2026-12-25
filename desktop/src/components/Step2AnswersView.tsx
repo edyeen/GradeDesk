@@ -639,8 +639,11 @@ export function Step2AnswersView({
     if (tool === 'select') {
       const hit = hitBox(pt);
       if (!hit) return;
-      // Every box sharing this printed number moves together on a direct drag.
-      const targets = collectTargets(numberGroupIds(hit.q), hit.field);
+      // Yellow number boxes move with every question sharing that printed number;
+      // a green answer box moves on its own unless batch adjustment is active.
+      const targets = hit.field === 'number_bbox'
+        ? collectTargets(numberGroupIds(hit.q), 'number_bbox')
+        : collectTargets([hit.q.id], 'write_box');
       if (!targets.length) return;
       e.preventDefault();
       setPendingPress({ start: pt, targets, q: hit.q, field: hit.field });
@@ -720,9 +723,13 @@ export function Step2AnswersView({
           onStateChange(last.state);
         }
         const didSync = sync && targets.some((t) => t.field === 'write_box');
+        const kind = targets[0].field === 'write_box' ? '书写框' : '题号框';
+        const label = data?.items.find((q) => q.id === targets[0].id)?.label || targets[0].id;
         onNotify(didSync
           ? `已同步 ${targets.length} 道题的批注位置，原判分保留，请重新导出 PDF`
-          : `已一起移动 ${targets.length} 道题的${targets[0].field === 'write_box' ? '书写框' : '题号框'}`);
+          : targets.length === 1
+            ? `已移动「${label}」的${kind}`
+            : `已一起移动 ${targets.length} 道题的${kind}`);
       } catch (e) {
         setError((e as Error).message);
         await load();
@@ -1098,7 +1105,7 @@ export function Step2AnswersView({
                     key={id as string}
                     type="button"
                     disabled={saving || dirtyDraft || moved}
-                    title={id === 'select' ? '直接按住拖动可移动同题号框；单击题号进入批量调整，再点选拖动可多选' : undefined}
+                    title={id === 'select' ? '直接拖动绿框只移动本题，拖动橙框联动同题号；单击题号进入批量调整，再点选拖动可多选' : undefined}
                     onClick={() => switchTool(id as ToolMode)}
                     className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition disabled:opacity-60 ${
                       tool === id
