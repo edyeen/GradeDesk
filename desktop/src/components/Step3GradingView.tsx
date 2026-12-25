@@ -823,7 +823,7 @@ export function Step3GradingView({
               {target.page_count===2 && !rescan.side ?
                 <button disabled={locked} className="rounded border px-2.5 py-1.5" onClick={()=>void stageRescan('feeder_duplex')}>双面扫描</button> :
                 scanSources.filter(s=>s.mode).map(s=><button key={s.mode} disabled={locked} className="rounded border px-2.5 py-1.5" onClick={()=>void stageRescan(s.mode)}>{s.label}扫描</button>)}
-              {scanning && <button className="text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+              {scanning && <button className="rounded border border-red-200 px-2.5 py-1.5 text-red-700 hover:bg-red-50" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
             </div>
             {error && <p role="alert" className="break-words rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p>}
             {busy && <p className="text-xs text-slate-600">{scanMessage || '正在处理，请稍候…'}</p>}
