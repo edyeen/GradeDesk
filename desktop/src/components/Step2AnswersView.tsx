@@ -118,7 +118,7 @@ export function Step2AnswersView({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
   const [drawCur, setDrawCur] = useState<{ x: number; y: number } | null>(null);
-  const [pendingPress, setPendingPress] = useState<{ start: { x: number; y: number }; targets: MoveTarget[]; q: QuestionItem } | null>(null);
+  const [pendingPress, setPendingPress] = useState<{ start: { x: number; y: number }; targets: MoveTarget[]; q: QuestionItem; field: BoxField } | null>(null);
   const [moveDrag, setMoveDrag] = useState<{ start: { x: number; y: number }; targets: MoveTarget[] } | null>(null);
   const [moveCur, setMoveCur] = useState<{ x: number; y: number } | null>(null);
   const [hoverMove, setHoverMove] = useState<BoxField | null>(null);
@@ -643,7 +643,7 @@ export function Step2AnswersView({
       const targets = collectTargets(numberGroupIds(hit.q), hit.field);
       if (!targets.length) return;
       e.preventDefault();
-      setPendingPress({ start: pt, targets, q: hit.q });
+      setPendingPress({ start: pt, targets, q: hit.q, field: hit.field });
       setMoveCur(pt);
       return;
     }
@@ -681,11 +681,17 @@ export function Step2AnswersView({
 
   async function onStageMouseUp() {
     if (pendingPress) {
-      const { q } = pendingPress;
+      const { q, field } = pendingPress;
       setPendingPress(null);
       setMoveCur(null);
       suppressClickRef.current = true;
-      openBatchForNumberGroup(q);
+      if (field === 'number_bbox') {
+        openBatchForNumberGroup(q);
+      } else {
+        setPicked([]);
+        setSelectedId(q.id);
+        setPage(q.page || 1);
+      }
       return;
     }
     if (moveDrag) {
