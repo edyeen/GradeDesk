@@ -131,6 +131,19 @@ def scan_jpeg(page, *, raster=None):
         return data
 
 
+def _scan_or_png(page, raster, png=None):
+    """Prefer high-quality JPEG for scanned pages; keep lossless PNG for text/vector pages."""
+    from core.engine import _page_is_scan
+    from core.image_store import encode_jpeg
+    if png is None:
+        png = raster.tobytes('png')
+    if _page_is_scan(page):
+        jpeg = encode_jpeg(Image.frombytes('RGB', (raster.width, raster.height), raster.samples))
+        if len(jpeg) < len(png):
+            return jpeg
+    return png
+
+
 def pdf_page_bytes(page, *, raster=None):
     from core.engine import page_raster
     try:
@@ -141,10 +154,14 @@ def pdf_page_bytes(page, *, raster=None):
         data=None
     if raster is None:
         # Stack import must stay pagewise and never render an eligible JPEG.
-        return data or page_raster(page,scan=True).tobytes('png')
+        if data:
+            return data
+        return _scan_or_png(page, page_raster(page, scan=True))
     # Sparse worksheets can be smaller in PNG even when the input was JPEG.
     png=raster.tobytes('png')
-    return data if data and len(data)<len(png) else png
+    if data and len(data)<len(png):
+        return data
+    return _scan_or_png(page, raster, png)
 
 
 def read_stack_pdf(path, duplex, progress, *, staging=None):

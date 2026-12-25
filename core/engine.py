@@ -147,14 +147,17 @@ def validate_items(obj,ids,grading=False):
    x.update(transcription=str(x.get('transcription','')),uncertain=True,note='模型转录格式异常，请人工检查')
  return its
 
-def page_raster(pg, *, scan=False):
+def _page_is_scan(pg):
  # Scanned worksheets may also contain an invisible searchable text layer.
- # Keep existing vector-only layout behaviour and bound oversized rasters.
  rect=pg.rect
+ return any(fitz.Rect(im['bbox']).get_area()>=rect.get_area()*.50
+            for im in pg.get_image_info())
+
+def page_raster(pg, *, scan=False):
+ # Keep existing vector-only layout behaviour and bound oversized rasters.
  if not scan:
-  scan=any(fitz.Rect(im['bbox']).get_area()>=rect.get_area()*.50
-           for im in pg.get_image_info())
- scale=min(300/72 if scan else 2,3600/max(rect.width,rect.height))
+  scan=_page_is_scan(pg)
+ scale=min(300/72 if scan else 2,3600/max(pg.rect.width,pg.rect.height))
  return pg.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csRGB,alpha=False)
 
 def pdf_pages(data,name):

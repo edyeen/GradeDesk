@@ -60,7 +60,7 @@ class ScanStorage(unittest.TestCase):
             self.assertEqual(image_bytes(item), self.jpeg)
             self.assertEqual(image_mime(item), 'image/jpeg')
 
-    def test_text_mixed_overlay_and_transform_keep_png(self):
+    def test_text_page_keeps_png_and_scan_pages_use_jpeg(self):
         path = self.root/'multi.pdf'
         with fitz.open() as doc:
             doc.new_page(width=144,height=192).insert_text((15,20),'1. printed')
@@ -78,8 +78,13 @@ class ScanStorage(unittest.TestCase):
                 self.assertEqual(len(rows), len(doc))
                 for i, row in enumerate(rows):
                     with self.subTest(stack=stack, page=i):
-                        self.assertEqual(image_mime(row), 'image/png')
-                        self.assertEqual(decode(row).tobytes(),page_raster(doc[i],scan=stack).samples)
+                        expected = page_raster(doc[i],scan=stack)
+                        if i == 0:
+                            self.assertEqual(image_mime(row), 'image/png')
+                            self.assertEqual(decode(row).tobytes(),expected.samples)
+                        else:
+                            self.assertEqual(image_mime(row), 'image/jpeg')
+                            self.assertEqual(decode(row).shape[:2], (expected.height, expected.width))
         self.assertIn('native_fields', rows[0])
         self.assertNotIn('native_fields', rows[2])
 
@@ -108,10 +113,14 @@ class ScanStorage(unittest.TestCase):
             path = self.root/'clip.pdf'
             doc.save(path)
             for item, in (load_pages(path), read_stack_pdf(path,False,lambda msg: None)):
-                self.assertEqual(image_mime(item), 'image/png')
-                self.assertEqual(decode(item).tobytes(),page_raster(page).samples)
+                self.assertEqual(image_mime(item), 'image/jpeg')
+                decoded = decode(item)
+                expected = page_raster(page)
+                self.assertEqual(decoded.shape[:2], (expected.height, expected.width))
+                # Clipped-away right side stays blank; hidden pixels never leak.
+                self.assertTrue(np.all(decoded[:, expected.width*85//144:] >= 240))
 
-    def test_ordinary_pdf_requires_exact_rgb_even_for_single_image(self):
+    def test_ordinary_pdf_reuses_exact_jpeg_and_reencodes_on_mismatch(self):
         from core.hanvon_stack import pdf_page_bytes
         with fitz.open() as doc:
             page = add_page(doc, self.jpeg)
@@ -120,7 +129,9 @@ class ScanStorage(unittest.TestCase):
             # Simulate a decoder differing on a single channel of the last pixel.
             r,g,b = pix.pixel(599,799)
             pix.set_pixel(599,799,(r^1,g,b))
-            self.assertEqual(pdf_page_bytes(page,raster=pix), pix.tobytes('png'))
+            data = pdf_page_bytes(page,raster=pix)
+            self.assertTrue(data.startswith(b'\xff\xd8'))
+            self.assertNotEqual(data, self.jpeg)
 
     def test_no_passthrough_of_orientation_comment_trailer_or_resized_image(self):
         exif = Image.Exif()
