@@ -151,6 +151,33 @@ class BatchQuestions(unittest.TestCase):
             self.edit(action='undo', undo_id=undo_id)
         self.assertEqual(self.p['runs'][1]['results'][1]['verdict'], 'partial')
 
+    def test_number_box_actions_save_once_and_undo(self):
+        original = deepcopy(self.p['questions'])
+        box = [.05, .05, .10, .10]
+        with patch.object(self.session, 'checkpoint', wraps=self.session.checkpoint) as save:
+            undo_id = self.edit(action='set_number_box', ids=['a', 'b', 'c'], box=box)
+            save.assert_called_once()
+        for q in self.p['questions'][:3]:
+            self.assertEqual(q['number_bbox'], box)
+        self.assertTrue(all(q.get('layout_confirmed') for q in self.p['questions'][:3]))
+        with patch.object(self.session, 'checkpoint', wraps=self.session.checkpoint) as save:
+            undo_id2 = self.edit(action='move_number_boxes', ids=['a', 'b'], dx=.01, dy=.02)
+            save.assert_called_once()
+        self.assertEqual(self.p['questions'][0]['number_bbox'], [.06, .07, .11, .12])
+        self.assertEqual(self.p['questions'][1]['number_bbox'], [.06, .07, .11, .12])
+        self.assertEqual(self.p['questions'][2]['number_bbox'], box)
+        self.edit(action='undo', undo_id=undo_id2)
+        self.assertEqual([q.get('number_bbox') for q in self.p['questions'][:3]], [box] * 3)
+        with self.assertRaises(ValueError):
+            self.edit(action='undo', undo_id=undo_id)
+        with self.assertRaises(ValueError):
+            self.edit(action='set_number_box', ids=['a'], box=[.9, .9, .05, .05])
+        other = [.02, .02, .06, .06]
+        undo_id3 = self.edit(action='set_number_box', ids=['a', 'b', 'c'], box=other)
+        self.assertEqual([q.get('number_bbox') for q in self.p['questions'][:3]], [other] * 3)
+        self.edit(action='undo', undo_id=undo_id3)
+        self.assertEqual([q.get('number_bbox') for q in self.p['questions'][:3]], [box] * 3)
+
     def test_stale_last_row_or_save_failure_rolls_back_every_change(self):
         self.grade()
         row = self.p['runs'][1]['results'][1]

@@ -25,8 +25,7 @@ def make_papers(project,batch,pages,manual):
                  name=f"{batch['name']} / {count+j:03} · 补交"+('（已批）' if manual else ''))
     return papers
 
-def append(app,batch,papers,runs):
-    project=app.project
+def append_papers(project,batch,papers,runs,checkpoint=None):
     before=len(project['submissions']);nr=len(project['runs'])
     count=batch.get('count')
     project['submissions'].extend(papers)
@@ -36,7 +35,7 @@ def append(app,batch,papers,runs):
             r.update(submission=i,revision=project['revision'])
             corner_marks(project,r)
             project['runs'].append(r)
-        app.checkpoint()
+        if checkpoint:checkpoint()
     except Exception:
         del project['submissions'][before:]
         del project['runs'][nr:]
@@ -44,6 +43,10 @@ def append(app,batch,papers,runs):
         else:batch['count']=count
         raise
     return list(range(before,before+len(papers)))
+
+
+def append(app,batch,papers,runs):
+    return append_papers(app.project,batch,papers,runs,app.checkpoint)
 
 def teacher_run(qs,prepared,values):
     from core.pipeline import PIPELINE_VERSION

@@ -78,6 +78,20 @@ def print_frames(project,bid,side):
     return project.get('batch_print_frames',{}).get(bid,{}).get(str(side),{})
 
 
+def _mm_text(values):
+    try:
+        if values and len(values) == 2:
+            return f'{float(values[0]):.1f} × {float(values[1]):.1f} mm'
+    except (TypeError, ValueError):
+        pass
+    return '未知'
+
+
+def _size_hint(scan, paper):
+    scan_size = (scan.get('scan_mm') or scan.get('pdf_mm')) if isinstance(scan, dict) else None
+    return f'实扫尺寸 {_mm_text(scan_size)} / 当前输出纸型 {_mm_text(paper)}，'
+
+
 def scan_edges(scan, reg, paper, crop_mm=None, *, require_size=False, fixed_origin=False):
     """Return signed left/top/right/bottom insets of the raw image on paper.
 
@@ -161,6 +175,7 @@ def student_projection(run, sheet, side, paper, crop_mm=None):
             or not reg.get('accepted') or reg.get('mode') == 'ai_local'
             or reg.get('print_frame') or not run.get('review_pages', {}).get(key)):
         raise ValueError('缺少已核验的学生原卷定位。请在第 3 步检查这张原卷的页序和对齐状态。')
+    scan = None
     try:
         scan = sheet['pages'][sheet['mapping'].index(side)]
         sw, sh = reg.get('target_size') or reg['scan_size']
@@ -178,8 +193,14 @@ def student_projection(run, sheet, side, paper, crop_mm=None):
         if np.any(np.abs(pts - [[0,0],[1,0],[1,1],[0,1]]) > .12):
             raise ValueError
     except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError, OverflowError):
-        raise ValueError('扫描纸面与输出尺寸不符或定位异常，请核对第 5 步的输出纸型和原卷边缘。') from None
-    l,t,r,b = scan_edges(scan, reg, paper, crop_mm, require_size=True)
+        raise ValueError(
+            f'扫描纸面与输出尺寸不符或定位异常：{_size_hint(scan, paper)}'
+            '请核对第 5 步的输出纸型和原卷边缘。'
+        ) from None
+    try:
+        l,t,r,b = scan_edges(scan, reg, paper, crop_mm, require_size=True)
+    except ValueError as exc:
+        raise ValueError(f'{_size_hint(scan, paper)}{exc}') from None
     w,h = paper
     # Template -> raw image -> physical sheet. Printer calibration follows in the renderer.
     to_paper = np.array([[(w-l-r)/w, 0, l/w], [0, (h-t-b)/h, t/h], [0, 0, 1]])

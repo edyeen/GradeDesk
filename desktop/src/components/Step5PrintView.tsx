@@ -12,7 +12,7 @@ import {
   Printer,
   SlidersHorizontal,
 } from 'lucide-react';
-import { api, pickFolder, pickOpenFile, pickSaveFile } from '../api';
+import { api, pickFolder, pickOpenFile, pickSaveFile, type ScanMode } from '../api';
 import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
 import { ReportPreviewModal } from './ReportPreviewModal';
@@ -93,6 +93,18 @@ export function Step5PrintView({
   const [edges, setEdges] = useState(['', '', '', '']);
   const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {label: string}) | null>(null);
   const [zoom, setZoom] = useState(false);
+  const [reframeNumbers, setReframeNumbers] = useState('');
+  const [reframeSampleNo, setReframeSampleNo] = useState('');
+  const [reframeInfo, setReframeInfo] = useState<{
+    available: number;
+    trained: string[];
+    paper: [number, number];
+    batch_name: string;
+  } | null>(null);
+  const [reframePreview, setReframePreview] = useState<string | null>(null);
+  const [reframeError, setReframeError] = useState<string | null>(null);
+  const [reframeScanning, setReframeScanning] = useState(false);
+  const [reframeScanMessage, setReframeScanMessage] = useState('');
 
 
   // Archive modal
@@ -335,15 +347,97 @@ export function Step5PrintView({
       setProof({...result, label: data?.faces.find(f => f.side === side)?.label || '第 ' + side + ' 面'});
     });
   }
-  async function setupPaper(action:string, side=calSide, crop?: number[]) {
-    await runAction(async()=>{
-      const res=await api.paperSetup(action,side,batchId || '',null,crop,action === 'student' ? printNumbers.trim() : '',!!crop && fixedOrigin);
-      if(res.print) setData(res.print);
-      if(res.state) onStateChange(res.state);
+
+  useEffect(() => {
+    if (!calOpen || !batchId) return;
+    let alive = true;
+    setReframeError(null);
+    void api.paperSetup('reframe_info', calSide, batchId).then((res) => {
+      if (alive) setReframeInfo({
+        available: res.available ?? 0,
+        trained: res.trained ?? [],
+        paper: res.paper ?? [210, 297],
+        batch_name: res.batch_name ?? '',
+      });
+    }).catch((e: unknown) => {
+      if (alive) setReframeError((e as Error).message);
+    });
+    return () => { alive = false; };
+  }, [calOpen, calSide, batchId]);
+
+  async function setupPaper(action: string, side = calSide, crop?: number[]) {
+    await runAction(async () => {
+      const res = await api.paperSetup(action, side, batchId || '', null, crop,
+        action === 'student' ? printNumbers.trim() : '', !!crop && fixedOrigin);
+      if (res.print) setData(res.print);
+      if (res.state) onStateChange(res.state);
       setCalOpen(false);
       setCropSide(null);
-      onNotify(res.message);
+      setReframeError(null);
+      onNotify(res.message || '已更新套印校准');
     });
+  }
+
+  useEffect(() => {
+    if (!reframeScanning) { setReframeScanMessage(''); return; }
+    let active = true;
+    const poll = () => void api.scanStatus().then((r) => {
+      if (active) setReframeScanMessage(r.message || '');
+    }).catch(() => {});
+    poll();
+    const timer = setInterval(poll, 800);
+    return () => { active = false; clearInterval(timer); };
+  }, [reframeScanning]);
+
+  async function runReframe(
+    mode: 'preview' | 'apply' | 'reset',
+    opts?: { path?: string; sample_no?: string; scan?: boolean; scan_mode?: ScanMode },
+  ) {
+    if (!batchId || busy) return;
+    if (!reframeNumbers.trim()) {
+      setReframeError('请先填写要校准的原纸编号，例如 004-020 或 004,006-020。');
+      return;
+    }
+    setBusy(true);
+    setReframeScanning(Boolean(opts?.scan));
+    setReframeError(null);
+    try {
+      const res = await api.paperSetup(
+        mode === 'reset' ? 'reframe_reset' : mode === 'apply' ? 'reframe_apply' : 'reframe_preview',
+        calSide,
+        batchId,
+        opts?.path ?? null,
+        undefined,
+        reframeNumbers,
+        false,
+        {
+          sample_no: opts?.sample_no ?? reframeSampleNo,
+          scan: opts?.scan,
+          scan_mode: opts?.scan_mode,
+        },
+      );
+      if (mode === 'preview') {
+        setReframePreview(res.preview ?? null);
+        onNotify(`已生成样张预览，请核对蓝色轮廓后点「应用校准（${res.numbers?.length ?? 0} 张）」`);
+      } else {
+        setReframePreview(null);
+        if (res.print) setData(res.print);
+        if (res.state) onStateChange(res.state);
+        onNotify(res.message || '已更新套印位置');
+        const info = await api.paperSetup('reframe_info', calSide, batchId);
+        setReframeInfo({
+          available: info.available ?? 0,
+          trained: info.trained ?? [],
+          paper: info.paper ?? [210, 297],
+          batch_name: info.batch_name ?? '',
+        });
+      }
+    } catch (e) {
+      setReframeError((e as Error).message);
+    } finally {
+      setBusy(false);
+      setReframeScanning(false);
+    }
   }
   async function handleScorecard(action: 'preview' | 'export' | 'print') {
     if (!batchId) return;
@@ -1012,15 +1106,154 @@ export function Step5PrintView({
       {/* Calibration Modal */}
       <Modal
         open={calOpen}
-        title="本批原卷缩放与纸张校准" onClose={()=>setCalOpen(false)}>
+        title="本批原卷缩放与纸张校准"
+        widthClass="max-w-3xl"
+        onClose={() => { setCalOpen(false); setReframeError(null); setReframePreview(null); }}
+        footer={
+          <button
+            type="button"
+            onClick={() => { setCalOpen(false); setReframeError(null); setReframePreview(null); }}
+            className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            关闭
+          </button>
+        }
+      >
         <div className="space-y-4 text-sm">
-          <button className="rounded bg-teal-700 px-4 py-2 text-white" onClick={()=>{setCalOpen(false);onOpenEquipment();}}>打开设备与纸张 · 一次校准正反面</button>
-          <p>缩印请在「原纸套印」下按学生原卷重新定位。扫描裁边请先实测并填写「裁边补偿」。下方的整批匹配会让本面共用一个比例和偏移。恢复默认会清除本面的补偿。</p>
           {error && <p role="alert" className="text-red-700">{error}</p>}
-          {activeBatch?.duplex && <select value={calSide} onChange={e=>setCalSide(Number(e.target.value))}>
-            <option value={1}>匹配正面版式</option><option value={2}>匹配背面版式</option></select>}
-          <button disabled={busy||!batchId} className="mx-4 font-bold text-teal-800" onClick={()=>void setupPaper('match')}>匹配本批实扫纸面</button>
-          <button disabled={busy||!batchId} onClick={()=>void setupPaper('reset')}>恢复默认定位</button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button className="rounded bg-teal-700 px-4 py-2 text-white" onClick={()=>{setCalOpen(false);onOpenEquipment();}}>打开设备与纸张 · 一次校准正反面</button>
+            {activeBatch?.duplex && (
+              <label className="flex items-center gap-1.5 text-xs text-slate-600">
+                纸面
+                <select value={calSide} onChange={e=>{setCalSide(Number(e.target.value));setReframePreview(null);}}
+                  className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs">
+                  <option value={1}>正面</option><option value={2}>背面</option>
+                </select>
+              </label>
+            )}
+          </div>
+
+          <section className="space-y-2 rounded-xl border border-slate-200 p-3">
+            <h3 className="font-semibold text-slate-900">整批校准（本面共用）</h3>
+            <p className="text-xs leading-5 text-slate-600">缩印或轻微裁边时，优先使用「原纸套印」下的「按学生原卷重新定位」。扫描裁边请先实测并填写「裁边补偿」。下方的整批匹配会让本面共用一个比例和偏移。恢复默认后，尺寸不同的答题卡仍按已核验的学生原卷逐张定位。</p>
+            <div className="flex flex-wrap gap-2">
+              <button disabled={busy||!batchId} className="rounded-lg border border-teal-300 bg-white px-3 py-1.5 text-xs font-medium text-teal-800 disabled:opacity-40" onClick={()=>void setupPaper('match')}>匹配本批实扫纸面</button>
+              <button disabled={busy||!batchId} className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40" onClick={()=>void setupPaper('reset')}>恢复默认定位</button>
+            </div>
+          </section>
+
+          <section className="space-y-2.5 rounded-xl border border-slate-200 p-3">
+            <h3 className="font-semibold text-slate-900">用学生原卷重新对齐套印（按原纸编号）</h3>
+            <p className="text-xs leading-5 text-slate-600">
+              批次：{reframeInfo?.batch_name || activeBatch?.name || '—'}｜纸张：{reframeInfo?.paper?.join(' × ') || '—'} mm
+              <br />
+              只调整选中原纸的打印位置，已审核的对错和批注保留。请用同一次印刷的原卷作样张，保留四边；同一面请只扫一页。不同印次分开设置。
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs font-medium text-slate-700" htmlFor="reframe-numbers">要校准的原纸编号</label>
+              <input
+                id="reframe-numbers"
+                type="text"
+                value={reframeNumbers}
+                onChange={(e) => { setReframeNumbers(e.target.value); setReframePreview(null); }}
+                placeholder="例如 004-020 或 004,006-020"
+                className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs outline-none focus:border-teal-500"
+              />
+            </div>
+            <p className="text-xs leading-5 text-slate-500">
+              这里填第 3 步的原纸编号（例如 004-020 或 004,006-020）。本面有 {reframeInfo?.available ?? 0} 张可选。已校准：{reframeInfo?.trained?.length ? reframeInfo.trained.join('、') : '暂无'}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy || !batchId}
+                onClick={() => void runReframe('preview', { scan: true, scan_mode: 'flatbed' })}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                扫描一张该班原卷（稿台）
+              </button>
+              <button
+                type="button"
+                disabled={busy || !batchId}
+                onClick={() => void runReframe('preview', { scan: true, scan_mode: 'feeder' })}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                扫描一张该班原卷（输稿器）
+              </button>
+              <button
+                type="button"
+                disabled={busy || !batchId}
+                onClick={async () => {
+                  const path = await pickOpenFile('导入一页扫描件', ['pdf', 'png', 'jpg', 'jpeg']);
+                  if (path) await runReframe('preview', { path });
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                导入一页扫描件
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+              <span>也可沿用已扫描的原卷，样张编号：</span>
+              <input
+                type="text"
+                value={reframeSampleNo}
+                onChange={(e) => setReframeSampleNo(e.target.value)}
+                placeholder="例如 004"
+                className="w-24 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-teal-500"
+              />
+              <button
+                type="button"
+                disabled={busy || !batchId || !reframeSampleNo.trim()}
+                onClick={() => void runReframe('preview', { sample_no: reframeSampleNo })}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                用这张已扫原卷
+              </button>
+            </div>
+            {reframeScanning && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg bg-teal-50 px-3 py-2 text-xs text-teal-800">
+                <span>正在扫描样张… {reframeScanMessage}</span>
+                <button
+                  type="button"
+                  onClick={() => void api.stopScan().catch(() => {})}
+                  className="font-medium underline"
+                >
+                  停止扫描
+                </button>
+              </div>
+            )}
+            {!reframeScanning && busy && (
+              <p className="text-xs text-teal-800">正在处理样张并计算套印位置…</p>
+            )}
+            {reframeError && (
+              <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{reframeError}</p>
+            )}
+            {reframePreview && (
+              <div className="space-y-2 rounded-lg border border-teal-200 bg-teal-50/40 p-3">
+                <p className="text-xs text-teal-900">样卷套印预览｜蓝色印刷轮廓应沿原卷文字和线条。核对标题、题干和页底后，应用到选中的纸。</p>
+                <img src={reframePreview} alt="样卷套印预览" className="mx-auto max-h-[38vh] rounded border border-slate-200 bg-white" />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runReframe('apply')}
+                  className="rounded-lg bg-[#0D9488] px-4 py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                >
+                  应用校准（{selectPrintNumbers(Array.from({ length: reframeInfo?.available ?? 0 }, (_, i) => i + 1), reframeNumbers).length} 张）
+                </button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy || !batchId}
+                onClick={() => void runReframe('reset')}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                将选中编号恢复为默认套印
+              </button>
+            </div>
+          </section>
         </div>
       </Modal>
 

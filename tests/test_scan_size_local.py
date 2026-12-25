@@ -44,11 +44,16 @@ class FeederTests(unittest.TestCase):
             exe=root/'console.exe';exe.touch()
             for i in range(1,7):
                 size=(2302,3250) if i!=4 else (800,1000)
-                Image.new('RGB',size,'white').save(root/f'page-{i:04d}.png')
+                Image.new('RGB',size,'white').save(root/f'page-{i:04d}.jpg')
             with patch('core.hanvon_stack.subprocess.run',return_value=Mock(returncode=0)):
                 pages=scan_stack(exe,root,PAPER,True,Mock())
-            self.assertEqual(pages[0]['image'],base64.b64encode((root/'page-0001.png').read_bytes()).decode())
-            self.assertEqual(_page((root/'page-0001.png').read_bytes(),PAPER,1)['scan_policy'],'fit')
+            self.assertEqual(pages[0]['image'],base64.b64encode((root/'page-0001.jpg').read_bytes()).decode())
+            import io
+            buf=io.BytesIO()
+            Image.new('RGB',(2302,3250),'white').save(buf,format='PNG',dpi=(300,300))
+            webscan=_page(buf.getvalue(),PAPER,1)
+            self.assertEqual(webscan['scan_policy'],'fit')
+            self.assertTrue(base64.b64decode(webscan['image']).startswith(b'\xff\xd8'))
             template,subs=split_stack(pages,True)
             for sub in subs:sub['batch_id']='b'
             self.assertEqual(subs[1]['pages'],pages[4:])

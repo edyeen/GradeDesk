@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
-import { api, pickOpenFile } from '../api';
+import { api, isStandaloneWebRuntime, pickOpenFile, TOOL_DOWNLOAD_URLS, type ToolDownloadTarget } from '../api';
 import type { DeviceDetection, MarkOptions, MarkPreviewGeometry, SystemInfo } from '../types';
 import { driverReference, twainProfile, webScanProfile } from '../hanvon';
 import { windowsScannerEdit } from '../windowsEquipment';
@@ -25,6 +25,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [scannerProfile, setScannerProfile] = useState('');
   const [quality, setQuality] = useState('driver');
   const [scannerExe, setScannerExe] = useState('');
+  const [printExe, setPrintExe] = useState('');
   const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
   const [detecting, setDetecting] = useState(false);
@@ -51,6 +52,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     setScannerProfile(devices.scanner_profile ?? '');
     setScannerExe(devices.scanner_exe ?? '');
     setQuality(devices.hanvon_quality === 'software' ? 'software' : 'driver');
+    setPrintExe(devices.print_exe ?? '');
     setScanDpi(devices.scan_dpi ?? '300');
     setError(null);
   }
@@ -92,6 +94,12 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     setItems((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
   }
 
+  function openDownloadLink(e: MouseEvent<HTMLAnchorElement>, target: ToolDownloadTarget) {
+    if (isStandaloneWebRuntime()) return;
+    e.preventDefault();
+    void api.openDownloadPage(target).catch((err: unknown) => setError((err as Error).message));
+  }
+
   async function handleDetect() {
     setDetecting(true);
     setError(null);
@@ -129,6 +137,9 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
         if (info.platform === 'macos') {
           deviceUpdates.print_exe = '/usr/bin/lp';
         }
+      }
+      if (windows && printExe.trim()) {
+        deviceUpdates.print_exe = printExe.trim();
       }
       if (windows) {
         Object.assign(deviceUpdates, scan.updates);
@@ -355,7 +366,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                       key={p.name}
                       type="button"
                       onClick={() => setPrinterName(p.name)}
-                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-left transition ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left transition ${
                         printerName === p.name
                           ? 'border-teal-400 bg-teal-50 text-teal-900'
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -368,6 +379,29 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                 )}
               </div>
             )}
+            <div className="mt-4">
+              <label className="mb-1.5 block text-xs font-medium text-slate-600">默认扫描设备配置名称</label>
+              <input
+                type="text"
+                value={scannerProfile}
+                onChange={(e) => setScannerProfile(e.target.value)}
+                placeholder={info.platform === 'macos' ? 'mac-ic:扫描仪名，或从下方检测结果选择' : 'wia:扫描仪名 / twain:扫描仪名 / NAPS2 配置名 / 汉王通道'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
+              />
+              {info.platform === 'macos' && (
+                <label className="mt-2 flex items-center gap-2 text-xs text-slate-500">
+                  分辨率 DPI
+                  <input
+                    type="number"
+                    min={50}
+                    max={600}
+                    value={scanDpi}
+                    onChange={(e) => setScanDpi(e.target.value)}
+                    className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1 text-sm outline-none focus:border-teal-500"
+                  />
+                </label>
+              )}
+            </div>
             {detected && (
               <div className="mt-3 space-y-1.5 text-xs">
                 <div className="font-medium text-slate-600">扫描仪</div>
@@ -379,7 +413,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                       key={s.name}
                       type="button"
                       onClick={() => setScannerProfile(s.name)}
-                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-left transition ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left transition ${
                         scannerProfile === s.name
                           ? 'border-teal-400 bg-teal-50 text-teal-900'
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -410,7 +444,19 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             )}
             {windows && (
               <div className="mt-4 space-y-2 border-t border-slate-200 pt-3 text-xs leading-5 text-slate-600">
-                <label htmlFor="equipment-console" className="block font-medium text-slate-800">扫描程序 · NAPS2.Console.exe</label>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                  <label htmlFor="equipment-console" className="font-medium text-slate-800">扫描程序 · NAPS2.Console.exe</label>
+                  <a
+                    href={TOOL_DOWNLOAD_URLS.naps2}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => openDownloadLink(e, 'naps2')}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 hover:underline"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    下载并打开网页（NAPS2）
+                  </a>
+                </div>
                 <div className="flex gap-2">
                   <input
                     ref={exeInput} id="equipment-console" type="text" value={scannerExe}
@@ -452,6 +498,38 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                 ) : (scan.exeError || scan.profileError) && (
                   <p className="text-amber-900">原扫描设置已保留。可以先保存纸型、打印机和批注，再修正扫描设置。</p>
                 )}
+              </div>
+            )}
+            {windows && (
+              <div className="mt-4 space-y-2 border-t border-slate-200 pt-3 text-xs leading-5 text-slate-600">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                  <label htmlFor="equipment-sumatra" className="font-medium text-slate-800">打印程序 · SumatraPDF.exe</label>
+                  <a
+                    href={TOOL_DOWNLOAD_URLS.sumatra}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => openDownloadLink(e, 'sumatra')}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 hover:underline"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    下载并打开网页（SumatraPDF）
+                  </a>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    id="equipment-sumatra" type="text" value={printExe}
+                    onChange={e => setPrintExe(e.target.value)}
+                    placeholder="C:\Program Files\SumatraPDF\SumatraPDF.exe"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm outline-none focus:border-teal-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickOpenFile('选择 SumatraPDF.exe', ['exe'])
+                      .then(path => { if (path) setPrintExe(path); })
+                      .catch((e: unknown) => setError((e as Error).message))}
+                    className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 hover:bg-slate-50"
+                  >选择程序</button>
+                </div>
               </div>
             )}
           </div>
@@ -546,7 +624,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           <div className="grid grid-cols-2 gap-3">
             <label className="block text-sm text-slate-700">
               批注位置
-              <select className="block w-full rounded-lg border p-2" value={marks.placement ?? ''} onChange={e=>setMarks({...marks,placement:e.target.value})}>
+              <select className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500" value={marks.placement ?? ''} onChange={e=>setMarks({...marks,placement:e.target.value})}>
                 <option value="">原批注位置</option>
                 <option value="write_br">书写区右下角</option><option value="write_center">书写区中心</option>
                 <option value="question_br">题框右下角</option><option value="question_center">题框中心</option>
@@ -554,12 +632,12 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             </label>
             <label className="block text-sm text-slate-700">
               基准大小
-              <select className="block w-full rounded-lg border p-2" value={marks.sizing ?? ''} onChange={e=>setMarks({...marks,sizing:e.target.value})}>
+              <select className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500" value={marks.sizing ?? ''} onChange={e=>setMarks({...marks,sizing:e.target.value})}>
                 <option value="">原批注大小</option><option value="fixed">固定 6 × 4.5 mm</option>
                 <option value="write">匹配书写区</option><option value="question">匹配题框</option>
               </select>
             </label>
-            <p className="col-span-2 text-xs text-teal-800">保存后同步到本次已批作业和以后打开的作业，保留手动定位。已导出的 PDF 需重新导出。</p>
+            <p className="col-span-2 text-xs text-slate-500">保存后同步到本次已批作业和以后打开的作业，保留手动定位。已导出的 PDF 需重新导出。</p>
             <label className="block text-sm text-slate-700">
               勾和半对大小（%）
               <select

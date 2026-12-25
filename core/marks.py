@@ -52,32 +52,52 @@ def symbol_box(box,verdict,options):
 def display_mark_box(box,verdict,options,paper=None,*,manual_size=False):
     return symbol_box(base_mark_box(box,verdict,options,paper,manual_size=manual_size),verdict,options)
 
+def centered_symbol_box(box,verdict,options):
+    """Keep the saved mark centre when a teacher flips the verdict."""
+    opts=mark_options(options)
+    factor=opts.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
+    if factor==1:return box
+    x,y,u,v=box
+    cx,cy=(x+u)/2,(y+v)/2
+    w,h=min(.994,(u-x)*factor),min(.994,(v-y)*factor)
+    return [max(.003,min(.997-w,cx-w/2)),max(.003,min(.997-h,cy-h/2)),
+            max(.003,min(.997-w,cx-w/2))+w,max(.003,min(.997-h,cy-h/2))+h]
+
 def styled_box(row,question,options,paper):
     """Calculate the final box once, always starting from the saved original."""
     opts=mark_options(options)
     original=row.get('mark_box')
     verdict=row.get('verdict')
     if not valid_box(original) or verdict not in DECIDED:return original
+    manual=row.get('manual_mark') or row.get('teacher_position')
     box=display_mark_box(original,verdict,opts,paper,manual_size=row.get('manual_cross_size'))
-    position=opts.get('placement','') if not (row.get('manual_mark') or row.get('teacher_position')) else ''
+    position=opts.get('placement','') if not manual else ''
     sizing=opts.get('sizing')
-    if not sizing and not position:return box
-    q=question or {}
-    writing=q.get('write_box')
-    if not valid_box(writing):writing=row.get('ink_bbox')
-    areas={'write':writing,'question':q.get('bbox')}
-    target=areas.get(position.split('_')[0])
-    size=areas.get(sizing)
-    w,h=box[2]-box[0],box[3]-box[1]
-    factor=opts.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
-    if sizing=='fixed':w,h=6*factor/paper[0],4.5*factor/paper[1]
-    elif valid_box(size):w,h=(size[2]-size[0])*factor,(size[3]-size[1])*factor
-    w,h=min(.994,w),min(.994,h)
-    if not valid_box(target):target=original
-    if position.endswith('_br'):x,y=target[2]-w,target[3]-h
-    else:x,y=(target[0]+target[2]-w)/2,(target[1]+target[3]-h)/2
-    x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
-    return [x,y,x+w,y+h]
+    if sizing or position:
+        q=question or {}
+        writing=q.get('write_box')
+        if not valid_box(writing):writing=row.get('ink_bbox')
+        areas={'write':writing,'question':q.get('bbox')}
+        target=areas.get(position.split('_')[0])
+        size=areas.get(sizing)
+        w,h=box[2]-box[0],box[3]-box[1]
+        factor=opts.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
+        if sizing=='fixed':w,h=6*factor/paper[0],4.5*factor/paper[1]
+        elif valid_box(size):w,h=(size[2]-size[0])*factor,(size[3]-size[1])*factor
+        w,h=min(.994,w),min(.994,h)
+        if not valid_box(target):target=original
+        if position.endswith('_br'):x,y=target[2]-w,target[3]-h
+        else:x,y=(target[0]+target[2]-w)/2,(target[1]+target[3]-h)/2
+        x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
+        box=[x,y,x+w,y+h]
+    if row.get('teacher_verdict') and not manual:
+        # Keep the teacher-confirmed mark centre (never re-anchor to a corner),
+        # while still applying Step 5 sizing and symbol scale.
+        cx,cy=(original[0]+original[2])/2,(original[1]+original[3])/2
+        w,h=box[2]-box[0],box[3]-box[1]
+        x,y=max(.003,min(.997-w,cx-w/2)),max(.003,min(.997-h,cy-h/2))
+        return [x,y,x+w,y+h]
+    return box
 
 def output_rows(rows,project,options,paper):
     qs={q['id']:q for q in project.get('questions',[])}

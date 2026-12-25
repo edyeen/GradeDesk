@@ -6,9 +6,39 @@ from PIL import Image, ImageTk
 from core import theme
 from core.geometry import decode
 from core.grading_ui import maintenance_menu
+from core.layout import _is_translation, translate_box_dependents
 from core.marks import valid_box
 from core.view_zoom import bind_navigation, bounded_zoom, page_raster_size, resize_centered, viewport
 from core.regions import read_box, section, table_proposal
+
+_DEPENDENT_FIELDS = ('read_region', 'choice_slot_box', 'slot_box', 'ink_row_y')
+
+
+def drag_dependents(q):
+    return {k: copy.deepcopy(q[k]) for k in _DEPENDENT_FIELDS if k in q}
+
+
+def restore_dependents(q, saved):
+    for k in _DEPENDENT_FIELDS:
+        q.pop(k, None)
+    if saved:
+        q.update(copy.deepcopy(saved))
+
+
+def set_manual_box(q, key, b, old_box=None):
+    if (key == 'write_box' and valid_box(old_box) and valid_box(b)
+            and _is_translation(old_box, b)):
+        translate_box_dependents(q, old_box, b)
+    else:
+        q.pop('read_region', None)
+        if key == 'write_box':
+            for k in ('choice_slot_box', 'ink_row_y', 'slot_box'):
+                q.pop(k, None)
+            if valid_box(b):
+                q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+    q[key] = b
+    q['layout_source'] = 'manual'
+    q.pop('auto_layout_note', None)
 
 
 class TemplateEditor(tk.Toplevel):
@@ -359,7 +389,7 @@ class TemplateEditor(tk.Toplevel):
         # 1) Check corner resize handle on selected question
         if valid_box(cur_box):
             if abs(p[0] - cur_box[2]) * self.w < 12 and abs(p[1] - cur_box[3]) * self.h < 12:
-                self.drag_state = ('resize', p, cur_box[:], copy.deepcopy(self.q.get('omr_boxes')))
+                self.drag_state = ('resize', p, cur_box[:], copy.deepcopy(self.q.get('omr_boxes')), drag_dependents(self.q))
                 return
         # 2) Check if user clicked inside any question's box on this page
         hits = []
@@ -378,7 +408,7 @@ class TemplateEditor(tk.Toplevel):
                 self.q = q
                 self.pick.current(idx)
                 self.draw()
-            self.drag_state = ('move', p, b[:], copy.deepcopy(self.q.get('omr_boxes')))
+            self.drag_state = ('move', p, b[:], copy.deepcopy(self.q.get('omr_boxes')), drag_dependents(self.q))
             return
         # 3) Otherwise start drawing a new box for the currently selected question
         self.drag_state = ('draw', p, None, None)
@@ -388,6 +418,8 @@ class TemplateEditor(tk.Toplevel):
             return
         kind, start_p, orig_b, *rest = self.drag_state
         orig_omr = rest[0] if rest else None
+        if kind in ('move', 'resize'):
+            restore_dependents(self.q, rest[1] if len(rest) > 1 else None)
         p = self.point(e)
         key = 'write_box' if self.mode.get() == '书写区' else 'number_bbox'
         if kind in ('draw', 'omr_grid'):
@@ -403,14 +435,7 @@ class TemplateEditor(tk.Toplevel):
                 self.q['omr_boxes'] = cells
                 from core.omr import rect as omr_rect
                 b = omr_rect(cells)
-            self.q[key] = b
-            self.q.pop('read_region', None)
-            self.q['layout_source'] = 'manual'
-            self.q.pop('auto_layout_note', None)
-            if key == 'write_box':
-                self.q.pop('choice_slot_box',None)
-                self.q.pop('ink_row_y',None)
-                self.q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+            set_manual_box(self.q, key, b, orig_b)
             self.draw()
         elif kind == 'resize':
             b = [orig_b[0], orig_b[1], min(1, max(orig_b[0] + .01, p[0])), min(1, max(orig_b[1] + .008, p[1]))]
@@ -419,14 +444,7 @@ class TemplateEditor(tk.Toplevel):
                 self.q['omr_boxes'] = cells
                 from core.omr import rect as omr_rect
                 b = omr_rect(cells)
-            self.q[key] = b
-            self.q.pop('read_region', None)
-            self.q['layout_source'] = 'manual'
-            self.q.pop('auto_layout_note', None)
-            if key == 'write_box':
-                self.q.pop('choice_slot_box',None)
-                self.q.pop('ink_row_y',None)
-                self.q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+            set_manual_box(self.q, key, b, orig_b)
             self.draw()
 
     def release(self, e):
@@ -457,14 +475,7 @@ class TemplateEditor(tk.Toplevel):
                 self.q['omr_boxes'] = cells
                 from core.omr import rect as omr_rect
                 b = omr_rect(cells)
-            self.q[key] = b
-            self.q.pop('read_region', None)
-            self.q['layout_source'] = 'manual'
-            self.q.pop('auto_layout_note', None)
-            if key == 'write_box':
-                self.q.pop('choice_slot_box',None)
-                self.q.pop('ink_row_y',None)
-                self.q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+            set_manual_box(self.q, key, b, self.q.get(key))
         if self.q:
             self.q['layout_confirmed'] = False
         self.draw()

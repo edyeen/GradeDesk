@@ -77,6 +77,14 @@ class PrintReframeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'按学生原卷重新定位'):
             print_plan(p,'b',1,require_calibration=False)
 
+    def test_student_projection_reports_scanned_and_output_sizes(self):
+        from core.print_reframe import match_student_sheets
+        p=self.card_project()
+        p['submissions'][0]['pages'][0].update(scan_mm=[256.0,341.0],pdf_mm=[210,297])
+        with self.assertRaises(ValueError) as raised:
+            match_student_sheets(p,'b',1,PAPER)
+        self.assertIn('实扫尺寸 256.0 × 341.0 mm / 当前输出纸型 195.0 × 270.0 mm',str(raised.exception))
+
     def test_card_corner_homography_and_manual_frame_precedence(self):
         p=self.card_project()
         reg=p['runs'][0]['registrations']['1']

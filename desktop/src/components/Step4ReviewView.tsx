@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -49,13 +49,12 @@ function issueKey(issue: ReviewIssueItem) {
   return `${issue.run_index}:${issue.id}`;
 }
 
-function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
+function renderMarkPaths(item: ReviewItem, box: NormBox) {
   const symbol = item.symbol;
   if (!symbol || !item.mark_box) return null;
   const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
   return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
     <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`} stroke="red" fill="none">
-      {selected && <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6"/>}
       {symbol.circle && <ellipse cx={(x+u)*w/2} cy={(y+v)*h/2} rx={(u-x)*w/2} ry={(v-y)*h/2} strokeWidth={.4}/>}
       {symbol.paths.map((path,k)=>path.slice(1).map(([a,b],i)=>
         <line key={k+'-'+i} x1={path[i][0]} y1={path[i][1]} x2={a} y2={b}
@@ -63,6 +62,31 @@ function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
     </g>
   </svg>;
 }
+
+function renderSelectedOutline(item: ReviewItem, box: NormBox) {
+  const symbol = item.symbol;
+  if (!symbol || !item.mark_box) return null;
+  const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
+  return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+    <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`}>
+      <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6" fill="none"/>
+    </g>
+  </svg>;
+}
+
+const MarkPathsLayer = memo(function MarkPathsLayer({
+  items,
+  dragState,
+}: {
+  items: ReviewItem[];
+  dragState: { qid: string; liveBox: NormBox } | null;
+}) {
+  return <>{items.map((it) => {
+    const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
+    if (!box) return null;
+    return <g key={it.id}>{renderMarkPaths(it, box)}</g>;
+  })}</>;
+});
 
 export function Step4ReviewView({
   activeBatchId, setActiveBatchId,
@@ -81,13 +105,14 @@ export function Step4ReviewView({
   const [selectedQid, setSelectedQid] = useState('');
   const [batch, setBatch] = useState<string | null>(null);
   const [fastFocus, setFastFocus] = useState('');
-  const [imageReady, setImageReady] = useState(false);
   const editing = useRef(false);
   const requestId = useRef(0);
   const [refresh, setRefresh] = useState(0);
   const working = grading || review?.working;
   const [zoom, setZoom] = useState(1);
   const [placeMode, setPlaceMode] = useState(false);
+  const [imageFailed, setImageFailed] = useState(false);
+  const [loadedImageKey, setLoadedImageKey] = useState('');
   const [imgVersion] = useState(() => Date.now());
   const runVersion = review?.runs.find(r => r.run_index === runIndex)?.run_version;
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}:${refresh}`;
@@ -108,6 +133,7 @@ export function Step4ReviewView({
     origBox: NormBox;
     liveBox: NormBox;
   } | null>(null);
+  const [hoverMark, setHoverMark] = useState(false);
 
   const loadState = useCallback(async () => {
     if (editing.current) return;
@@ -178,8 +204,10 @@ export function Step4ReviewView({
   }, [runIndex, runVersion, selectedItem?.id, selectedItem?.transcription]);
 
   useLayoutEffect(() => {
-    if (selectedItem && runDetail?.sides.includes(selectedItem.page)) setSide(selectedItem.page);
-  }, [selectedItem, runDetail]);
+    if (selectedItem && side !== selectedItem.page && runDetail?.sides.includes(selectedItem.page)) {
+      setSide(selectedItem.page);
+    }
+  }, [selectedItem, runDetail, side]);
 
   const runs = review?.runs ?? [];
   const byRun = new Map(runs.map(r => [r.run_index, r]));
@@ -194,8 +222,16 @@ export function Step4ReviewView({
   const shownFastKey = currentFastIssue ? issueKey(currentFastIssue) : '';
   useEffect(() => { setFastFocus(shownFastKey); }, [shownFastKey]);
   const imageKey = mode === 'fast' ? `${currentFastIssue?.review_token}:${refresh}` : `${runIndex}:${side}:${runVersion}:${refresh}`;
-  useLayoutEffect(() => { setImageReady(false); }, [imageKey, mode]);
-  const imageLoaded = useCallback(() => setImageReady(true), []);
+  // Never confirm a verdict or annotation before the current original scan has loaded.
+  const reviewBlocked = saving || imageFailed || loadedImageKey !== imageKey;
+  const markImageLoaded = () => {
+    setImageFailed(false);
+    setLoadedImageKey(imageKey);
+  };
+  const markImageError = () => {
+    setImageFailed(true);
+    setError('原卷加载失败，请重新选择这份试卷。');
+  };
 
   const applyEdit = useCallback(
     async (
@@ -203,8 +239,9 @@ export function Step4ReviewView({
       qid: string,
       patch: Parameters<typeof api.updateReviewItem>[2],
       advanceAfter = false,
+      onFailure?: () => void,
     ) => {
-      if (editing.current || !imageReady) return;
+      if (editing.current || reviewBlocked) return;
       const item = mode === 'fast' ? currentFastIssue : selectedItem;
       if (!item || item.id !== qid || (mode === 'whole' && item.page !== side)) return;
       if (mode === 'whole' && patch.verdict && !patch.is_blank && transDraft !== item.transcription) {
@@ -232,13 +269,14 @@ export function Step4ReviewView({
           }
         }
       } catch (e) {
+        onFailure?.();
         setError((e as Error).message);
       } finally {
         editing.current = false;
         setSaving(false);
       }
     },
-    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastKey],
+    [mode, onStateChange, runIndex, currentFastIssue, selectedItem, side, transDraft, nextFastKey, reviewBlocked],
   );
 
   const handleUndo = useCallback(async () => {
@@ -274,7 +312,7 @@ export function Step4ReviewView({
   // Global keyboard shortcuts: 1=correct, 2=incorrect, 3=blank, 4=partial, Space=next, Cmd/Ctrl+Z=undo
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (saving || e.repeat || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
+      if (reviewBlocked || e.repeat || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -317,7 +355,7 @@ export function Step4ReviewView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [saving, applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid, nextFastKey]);
+  }, [reviewBlocked, applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid, nextFastKey]);
 
   function stageNorm(e: MouseEvent<HTMLDivElement>): { x: number; y: number } | null {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -328,9 +366,30 @@ export function Step4ReviewView({
     };
   }
 
-  function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
-    if (saving || !imageReady || e.button !== 0 || !runDetail || runIndex === null) return;
+  function stageMarkNorm(e: MouseEvent<HTMLDivElement>) {
     const pt = stageNorm(e);
+    return pt ? { x: pt.x - offsetShiftX / 1000, y: pt.y - offsetShiftY / 1000 } : null;
+  }
+
+  function hitTestMark(pt: { x: number; y: number }) {
+    return sideItems.find((it) => {
+      const b = it.symbol?.box ?? it.mark_box;
+      if (!b) return false;
+      const pad = 0.012;
+      return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
+    });
+  }
+
+  function previewMarkBox(qid: string, box: NormBox | null) {
+    setRunDetail((prev) => prev ? {
+      ...prev,
+      items: prev.items.map((it) => it.id === qid ? { ...it, mark_box: box } : it),
+    } : prev);
+  }
+
+  function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
+    if (reviewBlocked || e.button !== 0 || !runDetail || runIndex === null) return;
+    const pt = stageMarkNorm(e);
     if (!pt) return;
 
     // Click-to-place mode for selected item
@@ -341,17 +400,16 @@ export function Step4ReviewView({
       const x0 = Math.max(0.005, Math.min(0.995 - bw, pt.x - bw / 2));
       const y0 = Math.max(0.005, Math.min(0.995 - bh, pt.y - bh / 2));
       setPlaceMode(false);
-      void applyEdit(runIndex, selectedItem.id, { mark_box: [x0, y0, x0 + bw, y0 + bh], confirm_position: true, action: 'move' });
+      const origBox = selectedItem.mark_box;
+      const nextBox: NormBox = [x0, y0, x0 + bw, y0 + bh];
+      previewMarkBox(selectedItem.id, nextBox);
+      void applyEdit(runIndex, selectedItem.id, { mark_box: nextBox, confirm_position: true, action: 'move' },
+        false, () => previewMarkBox(selectedItem.id, origBox));
       return;
     }
 
     // Hit-test mark_box to start dragging
-    const hit = sideItems.find((it) => {
-      const b = it.symbol?.box ?? it.mark_box;
-      if (!b) return false;
-      const pad = 0.012;
-      return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
-    });
+    const hit = hitTestMark(pt);
     if (hit && hit.mark_box) {
       e.preventDefault();
       setSelectedQid(hit.id);
@@ -367,7 +425,7 @@ export function Step4ReviewView({
 
   function handleCanvasMouseMove(e: MouseEvent<HTMLDivElement>) {
     if (!dragState) return;
-    const pt = stageNorm(e);
+    const pt = stageMarkNorm(e);
     if (!pt) return;
     const dx = pt.x - dragState.startX;
     const dy = pt.y - dragState.startY;
@@ -382,11 +440,12 @@ export function Step4ReviewView({
   async function handleCanvasMouseUp() {
     if (!dragState || runIndex === null) return;
     const { qid, origBox, liveBox } = dragState;
-    setDragState(null);
     const moved = Math.abs(liveBox[0] - origBox[0]) > 0.002 || Math.abs(liveBox[1] - origBox[1]) > 0.002;
     if (moved) {
-      await applyEdit(runIndex, qid, { mark_box: liveBox, confirm_position: true, action: 'drag' });
+      await applyEdit(runIndex, qid, { mark_box: liveBox, confirm_position: true, action: 'drag' },
+        false, () => previewMarkBox(qid, origBox));
     }
+    setDragState(null);
   }
 
   async function handleShiftOffset(dx: number, dy: number) {
@@ -397,11 +456,17 @@ export function Step4ReviewView({
         prev ? { ...prev, offsets: { ...prev.offsets, [String(side)]: res.offset } } : prev,
       );
       onStateChange(res.state);
-      onNotify(`本面套印偏移已调至 X ${res.offset[0]} mm, Y ${res.offset[1]} mm`);
+      onNotify(`本面套印偏移已调至 X ${res.offset[0]} mm, Y ${res.offset[1]} mm，画布已同步预览`);
     } catch (e) {
       setError((e as Error).message);
     }
   }
+
+  const faceOffset = runDetail?.offsets[String(side)] ?? [0, 0];
+  const hasOffset = faceOffset[0] !== 0 || faceOffset[1] !== 0;
+  const paperSize = state.project.paper?.[0] > 10 ? state.project.paper : state.equipment.paper;
+  const offsetShiftX = (faceOffset[0] / paperSize[0]) * 1000;
+  const offsetShiftY = (faceOffset[1] / paperSize[1]) * 1000;
 
   const currentRunIdxInList = runs.findIndex((r) => r.run_index === runIndex);
 
@@ -518,7 +583,7 @@ export function Step4ReviewView({
           {error}
           <button type="button" disabled={saving} className="ml-3 underline"
             onClick={() => { setError(null); setRefresh(n => n + 1); }}>
-            重新加载复核结果
+            {imageFailed ? '重新加载原卷' : '重新加载复核结果'}
           </button>
         </div>
       )}
@@ -589,11 +654,12 @@ export function Step4ReviewView({
                 <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#DCE3E8]/60 p-4">
                   <FastCropPreview
                     key={imageKey}
-                    onReady={imageLoaded}
                     src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer + ':' + byRun.get(currentFastIssue.run_index)?.run_version)}
                     crop={currentFastIssue.crop_rect}
                     symbol={currentFastIssue.symbol}
-                    onPlace={saving ? undefined : (x,y)=>{
+                    onError={markImageError}
+                    onLoad={markImageLoaded}
+                    onPlace={reviewBlocked ? undefined : (x,y)=>{
                       const b=currentFastIssue.mark_box;
                       const w=b&&!currentFastIssue.position_pending?b[2]-b[0]:.03, h=b&&!currentFastIssue.position_pending?b[3]-b[1]:.02;
                       const left=Math.max(.003,Math.min(.997-w,x-w/2)),top=Math.max(.003,Math.min(.997-h,y-h/2));
@@ -640,10 +706,10 @@ export function Step4ReviewView({
                   )}
                 </div>
 
-                <fieldset disabled={saving || !imageReady} className="mt-3 grid shrink-0 grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 disabled:opacity-50">
+                <fieldset disabled={reviewBlocked} className="mt-3 grid shrink-0 grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 disabled:opacity-50">
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(
                         currentFastIssue.run_index,
@@ -659,7 +725,7 @@ export function Step4ReviewView({
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(
                         currentFastIssue.run_index,
@@ -675,7 +741,7 @@ export function Step4ReviewView({
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(
                         currentFastIssue.run_index,
@@ -690,7 +756,7 @@ export function Step4ReviewView({
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(
                         currentFastIssue.run_index,
@@ -846,21 +912,29 @@ export function Step4ReviewView({
                   <div
                     ref={stageRef}
                     onMouseDown={handleCanvasMouseDown}
-                    onMouseMove={handleCanvasMouseMove}
+                    onMouseMove={(e) => {
+                      if (dragState) {
+                        handleCanvasMouseMove(e);
+                        return;
+                      }
+                      const pt = stageMarkNorm(e);
+                      setHoverMark(Boolean(pt && hitTestMark(pt)));
+                    }}
                     onMouseUp={() => void handleCanvasMouseUp()}
                     onMouseLeave={() => {
                       if (dragState) void handleCanvasMouseUp();
+                      setHoverMark(false);
                     }}
                     style={{ width: `${Math.round(690 * zoom)}px` }}
                     className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
-                      placeMode ? 'cursor-crosshair' : dragState ? 'cursor-grabbing' : 'cursor-grab'
+                      placeMode ? 'cursor-crosshair' : dragState ? 'cursor-grabbing' : hoverMark ? 'cursor-grab' : 'cursor-default'
                     }`}
                   >
                     <img
                       key={imageKey}
                       src={reviewMediaUrl(backend, runIndex, side, mediaVer + ':' + runVersion)}
-                      onLoad={imageLoaded}
-                      onError={() => { setImageReady(false); setError('原卷加载失败，请重新选择这份试卷。'); }}
+                      onLoad={markImageLoaded}
+                      onError={markImageError}
                       alt={`第 ${side} 面`}
                       draggable={false}
                       className="block h-auto w-full"
@@ -870,11 +944,13 @@ export function Step4ReviewView({
                       preserveAspectRatio="none"
                       className="pointer-events-none absolute inset-0 h-full w-full"
                     >
-                      {sideItems.map((it) => {
-                        const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
-                        if (!box) return null;
-                        return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid)}</g>;
-                      })}
+                      <g transform={`translate(${offsetShiftX} ${offsetShiftY})`}>
+                        <MarkPathsLayer items={sideItems} dragState={dragState} />
+                        {selectedItem && selectedItem.page === side && (() => {
+                          const box = dragState?.qid === selectedItem.id ? dragState.liveBox : selectedItem.mark_box;
+                          return box ? <g key={selectedItem.id}>{renderSelectedOutline(selectedItem, box)}</g> : null;
+                        })()}
+                      </g>
                     </svg>
                   </div>
                 </div>
@@ -884,9 +960,9 @@ export function Step4ReviewView({
 
           {/* Right: Selected Item Inspector & Quick Verdict */}
           <div className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white p-4">
-            {!selectedItem || selectedItem.page !== side || runIndex === null || !imageReady ? (
+            {!selectedItem || selectedItem.page !== side || runIndex === null ? (
               <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
-                {imageReady ? '点击左侧或画布中的题目查看详情与判分' : '等待原卷加载'}
+                点击左侧或画布中的题目查看详情与判分
               </div>
             ) : (
               <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto">
@@ -912,8 +988,9 @@ export function Step4ReviewView({
                     {transDraft !== selectedItem.transcription && (
                       <button
                         type="button"
+                        disabled={reviewBlocked}
                         onClick={() => void applyEdit(runIndex, selectedItem.id, { transcription: transDraft, action: 'transcribe' })}
-                        className="rounded-lg bg-slate-800 px-2.5 text-xs text-white"
+                        className="rounded-lg bg-slate-800 px-2.5 text-xs text-white disabled:opacity-50"
                       >
                         存
                       </button>
@@ -922,14 +999,14 @@ export function Step4ReviewView({
                 </div>
 
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] whitespace-pre-wrap break-words max-h-56 overflow-auto text-slate-700">
-                  {(selectedItem.position_pending||selectedItem.geometry_review||!selectedItem.mark_box)&&<button className="mb-2 block font-bold text-red-700" onClick={()=>setPlaceMode(true)}>位置待确认，点此后在原卷选择落点。{selectedItem.geometry_note}</button>}
+                  {(selectedItem.position_pending||selectedItem.geometry_review||!selectedItem.mark_box)&&<button disabled={reviewBlocked} className="mb-2 block font-bold text-red-700 disabled:opacity-50" onClick={()=>setPlaceMode(true)}>位置待确认，点此后在原卷选择落点。{selectedItem.geometry_note}</button>}
                   {selectedItem.reading_summary}
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(runIndex, selectedItem.id, { verdict: 'correct', is_blank: false, reviewed: true, action: 'correct' }, true)
                     }
@@ -939,7 +1016,7 @@ export function Step4ReviewView({
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(runIndex, selectedItem.id, { verdict: 'incorrect', is_blank: false, reviewed: true, action: 'incorrect' }, true)
                     }
@@ -949,7 +1026,7 @@ export function Step4ReviewView({
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(runIndex, selectedItem.id, { verdict: 'incorrect', is_blank: true, reviewed: true, action: 'blank' }, true)
                     }
@@ -959,7 +1036,7 @@ export function Step4ReviewView({
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() =>
                       void applyEdit(runIndex, selectedItem.id, { verdict: 'partial', is_blank: false, reviewed: true, action: 'partial' }, true)
                     }
@@ -972,9 +1049,9 @@ export function Step4ReviewView({
                 {!selectedItem.position_pending && selectedItem.mark_box && selectedItem.geometry_review && (
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={reviewBlocked}
                     onClick={() => void applyEdit(runIndex, selectedItem.id, { confirm_position: true, action: 'position' })}
-                    className="w-full rounded-lg border border-teal-400 bg-teal-50 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100"
+                    className="w-full rounded-lg border border-teal-400 bg-teal-50 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100 disabled:opacity-50"
                   >
                     确认当前批注位置
                   </button>
@@ -983,9 +1060,22 @@ export function Step4ReviewView({
                 {/* Batch Offset Micro-adjustment */}
                 <div className="mt-auto rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
                   <div className="flex items-center justify-between font-medium text-slate-700">
-                    <span>微调整批当前面偏移</span>
-                    <span className="font-mono text-[11px] text-slate-500">
-                      X {runDetail?.offsets[String(side)]?.[0] ?? 0} / Y {runDetail?.offsets[String(side)]?.[1] ?? 0} mm
+                    <span className="flex items-center gap-1.5">
+                      <svg width="20" height="20" viewBox="-10 -10 20 20" className="shrink-0">
+                        <line x1="-9" y1="0" x2="9" y2="0" stroke="#cbd5e1" strokeWidth="1" />
+                        <line x1="0" y1="-9" x2="0" y2="9" stroke="#cbd5e1" strokeWidth="1" />
+                        <circle cx="0" cy="0" r="1.4" fill="#fff" stroke="#94a3b8" strokeWidth="1" />
+                        <circle
+                          cx={Math.max(-8, Math.min(8, faceOffset[0] * 2))}
+                          cy={Math.max(-8, Math.min(8, faceOffset[1] * 2))}
+                          r="2.2"
+                          fill="#0D9488"
+                        />
+                      </svg>
+                      微调整批当前面偏移
+                    </span>
+                    <span className={`font-mono text-[11px] ${hasOffset ? 'font-semibold text-teal-700' : 'text-slate-500'}`}>
+                      X {faceOffset[0]} / Y {faceOffset[1]} mm
                     </span>
                   </div>
                   <div className="mt-2 grid grid-cols-4 gap-1.5">
@@ -1055,28 +1145,30 @@ export function Step4ReviewView({
 }
 
 function FastCropPreview({
-  onReady,
   src,
   crop,
-  symbol, onPlace,
+  symbol, onPlace, onError, onLoad,
   targetBox,
 }: {
-  onReady: () => void;
   src: string;
   crop: NormBox | null;
   symbol: ReviewItem['symbol'];
   onPlace?: (x:number,y:number)=>void;
+  onError?: () => void;
+  onLoad?: () => void;
   targetBox: NormBox | null;
 }) {
   const [status, setStatus] = useState<'loading' | 'error' | 'ready'>('loading');
   const [placing,setPlacing]=useState(false);
   const extent=useRef([0,0,1,1]);
+  const onErrorRef=useRef(onError), onLoadRef=useRef(onLoad);
+  onErrorRef.current=onError; onLoadRef.current=onLoad;
   useEffect(()=>setPlacing(false),[src,crop]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     const img = new Image();
-    img.onerror = () => setStatus('error');
+    img.onerror = () => { setStatus('error'); onErrorRef.current?.(); };
     img.onload = () => {
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -1118,11 +1210,11 @@ function FastCropPreview({
         ctx.restore();
       }
       setStatus('ready');
-      onReady();
+      onLoadRef.current?.();
     };
     img.src = src;
     return () => { img.onload = null; img.onerror = null; };
-  }, [src, crop, symbol, targetBox, onReady]);
+  }, [src, crop, symbol, targetBox]);
 
   return (
     <>

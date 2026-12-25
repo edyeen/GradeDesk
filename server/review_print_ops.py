@@ -14,7 +14,7 @@ from core.batching import latest_runs, offset_for, print_plan
 from core.devices import print_pdf
 from core.digital import export as export_digital_pdf
 from core.image_store import image_bytes
-from core.layout import output_issue, review_issue
+from core.layout import default_mark_box, output_issue, place_default_mark, review_issue
 from core.learning import assignment_snapshot, trends, write_learning_csv
 from core.marks import DECIDED, init_mark, mark_options, score, valid_box
 from core.platform_utils import open_path
@@ -37,9 +37,9 @@ from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
 from core.scorecard import render as render_scorecard
 from core.stat_sheet import ReportOptions, blank_overrides, report_pdf, write_report
-from core.report_background import aligned_candidates, requires_review, report_templates
+from core.report_background import aligned_candidates, needs_background, requires_review, report_templates
 from server.report_preview import ReportPreview, report_signature
-from server.workflow_ops import _checkpoint
+from server.workflow_ops import _checkpoint, capture
 
 
 def _device_settings(session):
@@ -327,6 +327,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row.pop('corner_target', None)
             row['position_pending'] = False
             row['geometry_review'] = False
+            row.pop('source_location_conflict', None)
             position_confirmed = True
         if payload.get('confirm_position'):
             if not valid_box(row.get('mark_box')):
@@ -336,17 +337,26 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row.pop('corner_target', None)
             row['position_pending'] = False
             row['geometry_review'] = False
+            row.pop('source_location_conflict', None)
             row['teacher_position'] = True
             position_confirmed = True
 
-        # Blank items can anchor to the printed question number or write box when missing mark_box.
+        # Blank items default to the answer box bottom-right, never the question number.
         if row.get('is_blank') and not valid_box(row.get('mark_box')):
-            anchor = next((b for b in (row.get('print_number_bbox'), q.get('number_bbox'), q.get('write_box')) if valid_box(b)), None)
-            if anchor is not None:
-                cx, cy = (anchor[0] + anchor[2]) / 2, (anchor[1] + anchor[3]) / 2
-                dx = min(0.015, (anchor[2] - anchor[0]) * 0.52)
-                dy = min(0.008, (anchor[3] - anchor[1]) * 0.52)
-                row['mark_box'] = [max(0.003, cx - dx), max(0.003, cy - dy), min(0.997, cx + dx), min(0.997, cy + dy)]
+            anchor = default_mark_box(q, row.get('verdict'), paper, session.mark_options, row)
+            if anchor is None:
+                fallback = next((b for b in (row.get('print_number_bbox'), q.get('number_bbox'), q.get('write_box')) if valid_box(b)), None)
+                if fallback is not None:
+                    cx, cy = (fallback[0] + fallback[2]) / 2, (fallback[1] + fallback[3]) / 2
+                    dx = min(0.015, (fallback[2] - fallback[0]) * 0.52)
+                    dy = min(0.008, (fallback[3] - fallback[1]) * 0.52)
+                    row['mark_box'] = [max(0.003, cx - dx), max(0.003, cy - dy), min(0.997, cx + dx), min(0.997, cy + dy)]
+                    row['position_pending'] = False
+                    row['geometry_review'] = False
+                    init_mark(row)
+                    position_confirmed = True
+            else:
+                row['mark_box'] = anchor
                 row['position_pending'] = False
                 row['geometry_review'] = False
                 init_mark(row)
@@ -354,6 +364,22 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
 
         if teacher_decided and 'mark_box' not in payload:
             reshape_mark_for_verdict(row, old_verdict, q, paper)
+
+        if (teacher_decided and 'mark_box' not in payload
+                and not row.get('manual_mark') and not row.get('teacher_position')):
+            has_ink = any(valid_box(row.get(k)) for k in ('ink_bbox', 'answer_bbox',
+                                                          'final_answer_bbox'))
+            has_mark = valid_box(row.get('mark_box')) and not row.get('position_pending')
+            if has_ink or has_mark:
+                # Keep the existing ink-based position; only clear ordinary
+                # position flags after the teacher confirms the verdict.
+                if not any(row.get(k) for k in ('crop_suspect', 'source_location_conflict',
+                                                'model_request_failed', 'region_stale',
+                                                'incomplete_review_hold', 'position_pending')):
+                    row['position_pending'] = False
+                    row['geometry_review'] = False
+            elif row.get('position_pending') or row.get('geometry_review') or not valid_box(row.get('mark_box')):
+                place_default_mark(row, q, paper, session.mark_options)
 
         if transcription_only_edit:
             reconcile_teacher_transcription(row, q, paper)
@@ -1147,12 +1173,156 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     return {'path': str(target)}
 
 
-def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers='', fixed_origin=False):
+def _reframe_cache_key(session, side, batch_id):
+    """Bind a pending reframe preview to the exact project, paper and template."""
+    from core.project_store import project_id
+    project = session.project
+    paper = (project.get('settings') or {}).get('paper') or session.equipment['paper']
+    blanks = project.get('blank', [])
+    template = blanks[side - 1] if 1 <= side <= len(blanks) else {}
+    digest = hashlib.sha256()
+    for key in ('name', 'pdf_mm', 'image'):
+        digest.update(repr(template.get(key) if isinstance(template, dict) else None).encode('utf-8', 'replace'))
+    return (session.project_generation, project_id(project), batch_id, side,
+            tuple(paper), digest.hexdigest(), project.get('revision'))
+
+
+def _reframe_sample(session, side, path, batch_id, sample_no, numbers, scan, scan_mode):
+    """Resolve selected sheet numbers and fit one sample of the same print run."""
+    from core.app_state import invalidate_print_jobs
+    from core.engine import load_pages
+    from core.print_reframe import batch_sheets, fit_print_sheet, print_frames, sample_overlay, selected_sheets, update_print_frames
+    with session._lock:
+        project = session.project
+        paper = project['settings'].get('paper') or session.equipment['paper']
+        if not batch_id or not 1 <= side <= len(project['blank']):
+            raise ValueError('请选择作业批次和纸面。')
+        available = batch_sheets(project, batch_id, side)
+        chosen = selected_sheets(numbers, available)
+        template = project['blank'][side - 1]
+        questions = [q for q in project.get('questions', []) if q['page'] == side]
+        if scan:
+            read = lambda: capture(session, paper, False, scan_mode)
+        elif path:
+            target = Path(path).expanduser()
+            if not target.is_file():
+                raise FileNotFoundError(f'找不到文件：{target}')
+            read = lambda: load_pages(path)
+        elif sample_no:
+            choice = selected_sheets(sample_no, available)
+            if len(choice) != 1 or choice[0] not in chosen:
+                raise ValueError('样张只选一个编号，且应属于这次校准的原纸。')
+            sheet = available[choice[0]]
+            read = lambda: [sheet['pages'][sheet['mapping'].index(side)]]
+        else:
+            raise ValueError('请选择样张来源：扫描一张、导入一页或沿用已扫描原卷。')
+    pages = read()
+    if len(pages) != 1:
+        raise ValueError('只需要一张样卷的这一面；请只扫描或导入一页。')
+    frame = fit_print_sheet(template, pages[0], paper, questions)
+    overlay = sample_overlay(template, pages[0], frame)
+    return frame, overlay, chosen, paper
+
+
+def paper_setup(session, action, side, path, batch_id, *, crop_mm=None, numbers='', fixed_origin=False,
+                sample_no='', scan=False, scan_mode=None):
+    # Hold the project mutex from reading/scanning the sample through writing
+    # the frames back so a concurrent grading task cannot race with the write.
+    with session.project_operation() as target:
+        return _paper_setup_locked(
+            session, action, side, path, batch_id, crop_mm=crop_mm, numbers=numbers,
+            fixed_origin=fixed_origin, sample_no=sample_no, scan=scan, scan_mode=scan_mode,
+            target=target,
+        )
+
+
+def _paper_setup_locked(session, action, side, path, batch_id, *, crop_mm=None, numbers='', fixed_origin=False,
+                        sample_no='', scan=False, scan_mode=None, target):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
-    from core.print_reframe import batch_frame,batch_sheets,update_print_frames,match_student_sheets
+    from core.print_reframe import batch_frame,batch_sheets,print_frames,selected_sheets,update_print_frames,match_student_sheets
+    target_project, target_gen, target_pid, op_token = target
     if action != 'student' and side not in (1,2):
         raise ValueError('请选择正面或背面。')
+    with session._lock:
+        session._ensure_no_active_project_task('调整套印或扫描样张', exclude=op_token)
+    if action == 'reframe_info':
+        with session._lock:
+            project = session.project
+            paper = project['settings'].get('paper') or session.equipment['paper']
+            if not batch_id or not 1 <= side <= len(project['blank']):
+                raise ValueError('请选择作业批次和纸面。')
+            available = batch_sheets(project, batch_id, side)
+            frames = print_frames(project, batch_id, side)
+            trained = [f'{n:03d}' for n, s in available.items() if s.get('id') in frames]
+            batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
+            return {
+                'available': len(available),
+                'trained': trained,
+                'paper': list(paper),
+                'batch_name': (batch or {}).get('name', batch_id),
+            }
+    if action == 'reframe_preview':
+        frame, overlay, chosen, _ = _reframe_sample(
+            session, side, path, batch_id, sample_no, numbers, scan, scan_mode,
+        )
+        if not session.same_project_target(target_project, target_gen, target_pid):
+            raise ValueError('项目已切换，请重新生成样张预览。')
+        with session._lock:
+            session._reframe_frame = {
+                'key': _reframe_cache_key(session, side, batch_id),
+                'batch_id': batch_id, 'side': side, 'numbers': chosen, 'frame': frame,
+            }
+        return {
+            'frame': frame,
+            'preview': 'data:image/png;base64,' + overlay['image'],
+            'numbers': chosen,
+        }
+    if action == 'reframe_apply':
+        frame = None
+        chosen = None
+        with session._lock:
+            cached = getattr(session, '_reframe_frame', None)
+            if cached and cached.get('key') == _reframe_cache_key(session, side, batch_id):
+                frame = cached['frame']
+                chosen = cached['numbers']
+                session._reframe_frame = None
+            elif cached:
+                session._reframe_frame = None
+                raise ValueError('套印预览已过期（项目、纸型或模板已变化），请重新生成样张预览后再应用。')
+        if frame is None:
+            frame, _, chosen, _ = _reframe_sample(
+                session, side, path, batch_id, sample_no, numbers, scan, scan_mode,
+            )
+        if not session.same_project_target(target_project, target_gen, target_pid):
+            raise ValueError('项目已切换，请重新生成样张预览。')
+        with session._lock:
+            update_print_frames(session.project, batch_id, side, chosen, frame)
+            from core.app_state import invalidate_print_jobs
+            invalidate_print_jobs(session.project, batch_ids={batch_id}, faces={side},
+                                  reason='已按本次印刷样张重新对齐套印')
+            _checkpoint(session)
+            return {
+                'message': f'已更新 {len(chosen)} 张原卷的套印位置，原批改与审核不变。',
+                'print': get_print_state(session, batch_id),
+                'state': session.state_summary(),
+            }
+    if action == 'reframe_reset':
+        from core.app_state import invalidate_print_jobs
+        with session._lock:
+            project = session.project
+            available = batch_sheets(project, batch_id, side)
+            chosen = selected_sheets(numbers, available)
+            session._reframe_frame = None
+            update_print_frames(project, batch_id, side, chosen, None)
+            invalidate_print_jobs(project, batch_ids={batch_id}, faces={side},
+                                  reason='已恢复选中原纸的默认套印位置')
+            _checkpoint(session)
+            return {
+                'message': f'已将 {len(chosen)} 张原纸恢复为默认套印，批改与审核不变。',
+                'print': get_print_state(session, batch_id),
+                'state': session.state_summary(),
+            }
     with session._lock:
         project=session.project
         paper=project['settings'].get('paper') or session.equipment['paper']

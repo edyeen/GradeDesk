@@ -191,7 +191,9 @@ def merge_auto_review(rows,replies,questions,plan):
         else:
             r['auto_review']='unresolved'
             if final_locations_disagree(r,new):
-                r.update(geometry_review=True,reviewed=False,
+                # Distinguish the dual-reading location conflict from ordinary
+                # position_pending so a verdict-only teacher submit cannot clear it.
+                r.update(geometry_review=True,source_location_conflict=True,reviewed=False,
                          mapping_note='两遍对保留答案的定位范围不一致，请确认最终作答的落点')
             if r.get('revision_state')=='cancelled':
                 r.update(verdict='needs_review',reason='划改后是否另有新答案仍不明确，请核对原卷')

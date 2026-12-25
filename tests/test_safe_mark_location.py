@@ -54,6 +54,32 @@ class SafeMarkTests(unittest.TestCase):
                 self.assertTrue(review_issue(row))
                 self.assertFalse(row.get('template_mark_fallback'))
 
+    def test_missing_ink_coordinate_defaults_to_answer_box_corner(self):
+        q = {'id': 'q', 'write_box': [.20, .30, .60, .34], 'number_bbox': [.12, .30, .17, .34]}
+        for verdict in ('correct', 'incorrect'):
+            row = dict(id='q', verdict=verdict, uncertain=False, ink_state='no_ink',
+                       ink_bbox=None, is_blank=False, position_pending=True, geometry_review=True)
+            place_mark(row, q, self.paper)
+            self.assertFalse(row['position_pending'])
+            self.assertFalse(row['geometry_review'])
+            self.assertTrue(row['template_mark_fallback'])
+            self.assertAlmostEqual(row['mark_box'][2], .60, places=4)
+            self.assertAlmostEqual(row['mark_box'][3], .34, places=4)
+            self.assertGreater(row['mark_box'][0], .50)
+        blank = dict(id='q', verdict='incorrect', uncertain=False, ink_state='no_ink',
+                     ink_bbox=None, is_blank=True)
+        place_mark(blank, q, self.paper)
+        self.assertFalse(blank['position_pending'])
+        self.assertAlmostEqual(blank['mark_box'][2], .60, places=4)
+        self.assertGreater(blank['mark_box'][0], .50)
+        # Review holds still require the teacher to decide; note is accurate.
+        held = dict(id='q', verdict='needs_review', uncertain=False, ink_state='uncertain',
+                    ink_bbox=None, is_blank=False)
+        place_mark(held, q, self.paper)
+        self.assertTrue(held['position_pending'])
+        self.assertTrue(review_issue(held))
+        self.assertIn('答题框右下角', held['geometry_note'])
+
 
 @unittest.skipUnless(os.environ.get('GRADEDESK_U4_SAMPLE'), '需要本地 U4 Extend 原项目')
 class U4SavedMarkTests(unittest.TestCase):

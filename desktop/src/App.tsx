@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -36,7 +36,7 @@ import { Step2AnswersView } from './components/Step2AnswersView';
 import { Step3GradingView } from './components/Step3GradingView';
 import { Step4ReviewView } from './components/Step4ReviewView';
 import { Step5PrintView } from './components/Step5PrintView';
-import type { BackendConfig, Classroom, DraftInfo, RecentProject, SystemInfo, WorkspaceState } from './types';
+import type { BackendConfig, Classroom, DraftInfo, RecentProject, SystemInfo, TaskSnapshot, WorkspaceState } from './types';
 
 type ActiveView = 'home' | number;
 
@@ -49,12 +49,17 @@ export default function App() {
   const [draft, setDraft] = useState<DraftInfo | null>(null);
 
   const [view, setView] = useState<ActiveView>('home');
+  const viewRef = useRef<ActiveView>(view);
+  viewRef.current = view;
   const [grading, setGrading] = useState(false);
+  const [step1Task, setStep1Task] = useState<TaskSnapshot | null>(null);
   const [activeBatchId, setActiveBatchId] = useState('');
   const [openSequence, setOpenSequence] = useState(0);
+  const [trialSignal, setTrialSignal] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [taskMessage, setTaskMessage] = useState<string | null>(null);
 
   const [classesOpen, setClassesOpen] = useState(false);
   const [learningOpen, setLearningOpen] = useState(false);
@@ -70,6 +75,7 @@ export default function App() {
   } | null>(null);
 
   const notify = useCallback((msg: string) => {
+    setTaskMessage(null);
     setToast(msg);
   }, []);
 
@@ -355,7 +361,7 @@ export default function App() {
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
-                  {idx === 2 && grading ? (
+                  {(idx === 0 && step1Task) || (idx === 2 && grading) ? (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-teal-400" />
                   ) : stepStatus === '已完成' ? (
                     <Check className="h-3.5 w-3.5 shrink-0 text-teal-400" />
@@ -523,6 +529,7 @@ export default function App() {
               activeBatchId={activeBatchId} setActiveBatchId={setActiveBatchId}
             key={`grade:${state.project.id}:${openSequence}`}
             visible={view === 2}
+            trialSignal={trialSignal}
             onGrading={setGrading}
             backend={backend}
             info={info}
@@ -557,7 +564,9 @@ export default function App() {
               onStateChange={setState}
               onNotify={notify}
               onOpenModels={() => setModelsOpen(true)}
-              onGoStep={(idx) => setView(idx)}
+              onGoStep={(idx) => { if (viewRef.current === 0) setView(idx); }}
+              task={step1Task}
+              onTaskChange={setStep1Task}
             />
           ) : view === 1 ? (
             <Step2AnswersView
@@ -566,6 +575,8 @@ export default function App() {
               onStateChange={setState}
               onNotify={notify}
               onGoStep={(idx) => setView(idx)}
+              onTrialFirst={() => setTrialSignal((n) => n + 1)}
+              onTaskProgress={setTaskMessage}
             />
           ) : view === 2 ? null : view === 3 ? (
             <Step4ReviewView
@@ -592,7 +603,7 @@ export default function App() {
 
         {/* Status Footer */}
         <footer className="flex h-8 shrink-0 items-center justify-between border-t border-slate-200 bg-white px-5 text-xs text-slate-400">
-          <span>{toast ?? '就绪'}</span>
+          <span>{toast ?? taskMessage ?? '就绪'}</span>
           <span className="font-mono">
             {backend.url.replace('http://', '')} · {state.project.paper[0]}×{state.project.paper[1]}mm
           </span>
