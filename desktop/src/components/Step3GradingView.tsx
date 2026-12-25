@@ -593,7 +593,7 @@ export function Step3GradingView({
 
   async function handleClearGrade(subIndex: number, name: string) {
     if (!activeBatch || locked || pairingDirty) return;
-    if (!window.confirm(`清除「${name}」这一份的批改状态？\n仅清除该份的当前批改结果，原卷扫描、纸张编号与名单配对保持不变。\n清除后可点「补扫这张」替换原纸，再点「试批选中 1 份」重新批改。`)) return;
+    if (!window.confirm(`清除「${name}」这一份的批改状态？\n仅清除该份的当前批改结果，原卷扫描、纸张编号与名单配对保持不变。\n清除后可重新批改，或直接点右侧补扫图标替换原纸（已批改也能补扫）。`)) return;
     setBusy(true);
     setError(null);
     try {
@@ -1153,24 +1153,17 @@ export function Step3GradingView({
                             )}
                             <button
                               type="button"
-                              disabled={locked || pairingDirty || sub.excluded || sub.graded || sub.page_count > 1}
-                              onClick={() => setRescan({ batch: activeBatch.id, index: sub.index, id: sub.sheet_id || '', side: 0 })}
+                              disabled={locked || pairingDirty || sub.excluded || booklet}
+                              onClick={() => { setError(null); setRescan({ batch: activeBatch.id, index: sub.index, id: sub.sheet_id || '', side: 0 }); }}
                               className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30"
-                              title={sub.page_count > 1 ? '多页作业不支持单张补扫，请重新导入整份作业'
-                                : sub.graded ? '请先点左侧橡皮擦清除此份批改状态，再补扫这张'
+                              title={booklet ? '多页作业不支持单张补扫，请重新导入整份作业'
                                 : sub.excluded ? '已暂时移除的纸张不可补扫'
-                                : pairingDirty ? '请先保存名单配对再补扫' : '只补扫选中这一张'}
+                                : pairingDirty ? '请先保存名单配对再补扫'
+                                : '只补扫选中这一张（已批改也可补扫，会自动备份并清空本份旧批改）'}
                               aria-label={`补扫 ${sub.name}`}
                             >
                               <ScanLine className="h-3.5 w-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              hidden={booklet || sub.excluded || !sub.sheet_id}
-                              className="rounded border px-2 py-1 text-xs text-teal-700 disabled:opacity-40"
-                              disabled={locked || pairingDirty}
-                              onClick={()=>{setError(null);setRescan({batch:activeBatch.id,index:sub.index,id:sub.sheet_id!,side:0});}}
-                            >补扫</button>
                             <button type="button"
                               disabled={locked || pairingDirty}
                               onClick={() => void handleExclude(sub.index, !sub.excluded)}
