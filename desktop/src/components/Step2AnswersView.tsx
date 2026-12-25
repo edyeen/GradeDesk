@@ -63,6 +63,7 @@ export function Step2AnswersView({
   const [filter, setFilter] = useState<'all' | 'pending' | 'context'>('all');
   const [search, setSearch] = useState('');
   const [tool, setTool] = useState<ToolMode>('select');
+  const [toolBeforeDraw, setToolBeforeDraw] = useState<'select' | 'batch'>('select');
   const batchMode = tool === 'batch';
   const [picked, setPicked] = useState<string[]>([]);
   const [offset, setOffset] = useState(origin);
@@ -99,11 +100,17 @@ export function Step2AnswersView({
   const [draftsBusy, setDraftsBusy] = useState(false);
 
   useEffect(() => {
-    if (tool !== 'draw_new') return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setTool('select'); };
+    if (tool !== 'draw_new' && tool !== 'draw_write' && tool !== 'draw_number') return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDrawStart(null);
+        setDrawCur(null);
+        setTool(toolBeforeDraw);
+      }
+    };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [tool]);
+  }, [tool, toolBeforeDraw]);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -273,6 +280,9 @@ export function Step2AnswersView({
 
   function switchTool(next: ToolMode) {
     if (saving || dirtyDraft || moved) return;
+    if (next === 'draw_write' || next === 'draw_number' || next === 'draw_new') {
+      setToolBeforeDraw(batchMode ? 'batch' : 'select');
+    }
     if (batchMode && next !== 'batch' && selected?.page !== page) {
       setSelectedId(chosen[0]?.id ?? pageQuestions[0]?.id ?? '');
     }
@@ -693,6 +703,14 @@ export function Step2AnswersView({
     if (tool === 'select') setHoverMove(hoverFieldAt(pt));
   }
 
+  function finishDraw() {
+    setDrawStart(null);
+    setDrawCur(null);
+    if (tool === 'draw_write' || tool === 'draw_number' || tool === 'draw_new') {
+      setTool(toolBeforeDraw);
+    }
+  }
+
   async function onStageMouseUp() {
     if (pendingPress) {
       const { q, field } = pendingPress;
@@ -753,16 +771,14 @@ export function Step2AnswersView({
       ? pageQuestions.filter(q => picked.includes(q.id)).map(q => q.id)
       : selected ? [selected.id] : [];
     if (!drawStart || !drawCur || (!drawIds.length && tool !== 'draw_new')) {
-      setDrawStart(null);
-      setDrawCur(null);
+      finishDraw();
       return;
     }
     const x0 = Math.min(drawStart.x, drawCur.x);
     const y0 = Math.min(drawStart.y, drawCur.y);
     const x1 = Math.max(drawStart.x, drawCur.x);
     const y1 = Math.max(drawStart.y, drawCur.y);
-    setDrawStart(null);
-    setDrawCur(null);
+    finishDraw();
     if (x1 - x0 < 0.012 || y1 - y0 < 0.008) return;
 
     const box: NormBox = [x0, y0, x1, y1];
@@ -789,7 +805,6 @@ export function Step2AnswersView({
         setData(res.questions);
         onStateChange(res.state);
         if (newest) setSelectedId(newest.id);
-        setTool('select');
         onNotify('已按画框新增题目，请在右侧填写参考答案与评分规则');
       } catch (e) {
         setError((e as Error).message);
@@ -821,6 +836,7 @@ export function Step2AnswersView({
       setError((e as Error).message);
     } finally {
       setSaving(false);
+      if (tool === 'draw_write' || tool === 'draw_number') setTool(toolBeforeDraw);
     }
   }
 
