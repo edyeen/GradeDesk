@@ -223,3 +223,41 @@ class LiveReviewTests(unittest.TestCase):
                 symbol = review_symbol(row, q, opts, paper)
                 self.assertAlmostEqual((symbol['box'][2] - symbol['box'][0]) * paper[0],
                                        mm * 1.5, delta=.1)
+
+    def test_disjoint_final_location_gate_survives_verdict_only_submit(self):
+        from core.auto_review import merge_auto_review
+        from core.layout import output_issue
+        q = dict(self.s.project['questions'][0], answer='A', rubric='A得1分')
+        initial = dict(id='Q2', page=1, verdict='correct', reviewed=False, mark_box=[.12, .12, .16, .16],
+                       ink_bbox=[.1, .1, .3, .3], transcription='A', is_blank=False,
+                       final_answer_bbox=[.1, .1, .2, .2])
+        second = dict(initial, final_answer_bbox=[.5, .5, .6, .6])
+        merged = merge_auto_review([initial], [second], [q], {'Q2': 'review'})[0][0]
+        self.assertTrue(merged['geometry_review'])
+        self.assertTrue(merged.get('source_location_conflict'))
+        self.assertEqual(output_issue(merged), '位置待确认')
+        row = self.runs[0]['results'][0]
+        row.clear()
+        row.update(merged)
+        res = update_review_item(self.s, 0, 'Q2', dict(verdict='correct'))
+        self.assertTrue(row['geometry_review'])
+        self.assertTrue(row['source_location_conflict'])
+        self.assertFalse(row['reviewed'])
+        self.assertTrue(res['run']['items'][0]['output_issue'])
+        # Explicitly confirming the position clears the gate.
+        res = update_review_item(self.s, 0, 'Q2', dict(confirm_position=True))
+        self.assertFalse(row['geometry_review'])
+        self.assertFalse(row.get('source_location_conflict'))
+        self.assertTrue(row['reviewed'])
+        self.assertFalse(res['run']['items'][0]['output_issue'])
+
+    def test_teacher_verdict_normalizes_wide_mark_size_without_moving_center(self):
+        from core.marks import styled_box
+        q = dict(self.s.project['questions'][0], write_box=[.10, .10, .30, .30])
+        row = dict(id='Q2', verdict='correct', teacher_verdict=True, mark_box=[.10, .10, .35, .30])
+        opts = {'check_pct': 150, 'wrong_pct': 150, 'placement': 'write_br', 'sizing': 'fixed'}
+        box = styled_box(row, q, opts, [195., 270.])
+        self.assertAlmostEqual((box[0] + box[2]) / 2, .225, places=5)
+        self.assertAlmostEqual((box[1] + box[3]) / 2, .20, places=5)
+        self.assertAlmostEqual((box[2] - box[0]) * 195., 9.0, delta=.05)
+        self.assertAlmostEqual((box[3] - box[1]) * 270., 6.75, delta=.05)

@@ -327,6 +327,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row.pop('corner_target', None)
             row['position_pending'] = False
             row['geometry_review'] = False
+            row.pop('source_location_conflict', None)
             position_confirmed = True
         if payload.get('confirm_position'):
             if not valid_box(row.get('mark_box')):
@@ -336,6 +337,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row.pop('corner_target', None)
             row['position_pending'] = False
             row['geometry_review'] = False
+            row.pop('source_location_conflict', None)
             row['teacher_position'] = True
             position_confirmed = True
 
@@ -1224,13 +1226,26 @@ def _reframe_sample(session, side, path, batch_id, sample_no, numbers, scan, sca
 
 def paper_setup(session, action, side, path, batch_id, *, crop_mm=None, numbers='', fixed_origin=False,
                 sample_no='', scan=False, scan_mode=None):
+    # Hold the project mutex from reading/scanning the sample through writing
+    # the frames back so a concurrent grading task cannot race with the write.
+    with session.project_operation() as target:
+        return _paper_setup_locked(
+            session, action, side, path, batch_id, crop_mm=crop_mm, numbers=numbers,
+            fixed_origin=fixed_origin, sample_no=sample_no, scan=scan, scan_mode=scan_mode,
+            target=target,
+        )
+
+
+def _paper_setup_locked(session, action, side, path, batch_id, *, crop_mm=None, numbers='', fixed_origin=False,
+                        sample_no='', scan=False, scan_mode=None, target):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
     from core.print_reframe import batch_frame,batch_sheets,print_frames,selected_sheets,update_print_frames,match_student_sheets
+    target_project, target_gen, target_pid, op_token = target
     if action != 'student' and side not in (1,2):
         raise ValueError('请选择正面或背面。')
     with session._lock:
-        session._ensure_no_active_project_task('调整套印或扫描样张')
+        session._ensure_no_active_project_task('调整套印或扫描样张', exclude=op_token)
     if action == 'reframe_info':
         with session._lock:
             project = session.project
@@ -1251,6 +1266,8 @@ def paper_setup(session, action, side, path, batch_id, *, crop_mm=None, numbers=
         frame, overlay, chosen, _ = _reframe_sample(
             session, side, path, batch_id, sample_no, numbers, scan, scan_mode,
         )
+        if not session.same_project_target(target_project, target_gen, target_pid):
+            raise ValueError('项目已切换，请重新生成样张预览。')
         with session._lock:
             session._reframe_frame = {
                 'key': _reframe_cache_key(session, side, batch_id),
@@ -1277,6 +1294,8 @@ def paper_setup(session, action, side, path, batch_id, *, crop_mm=None, numbers=
             frame, _, chosen, _ = _reframe_sample(
                 session, side, path, batch_id, sample_no, numbers, scan, scan_mode,
             )
+        if not session.same_project_target(target_project, target_gen, target_pid):
+            raise ValueError('项目已切换，请重新生成样张预览。')
         with session._lock:
             update_print_frames(session.project, batch_id, side, chosen, frame)
             from core.app_state import invalidate_print_jobs

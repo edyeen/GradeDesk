@@ -90,6 +90,36 @@ def _invalidate(session):
     session.dirty = True
 
 
+def _mark_answers_stale(session, changed_ids):
+    """Mark only affected questions' current results stale without bumping the revision."""
+    from core.app_state import invalidate_print_jobs
+    changed = {str(x) for x in changed_ids}
+    if not changed:
+        return
+    project = session.project
+    runs = [r for r in project.get('runs', ())
+            if not r.get('comparison_only') and r.get('revision') == project.get('revision', 0)]
+    if not runs:
+        _invalidate(session)
+        return
+    subs = project.get('submissions', ())
+    affected_batches = set()
+    for run in runs:
+        for row in run.get('results', ()):
+            if row.get('id') not in changed:
+                continue
+            row['answer_stale'] = True
+            sub_idx = run.get('submission')
+            if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs):
+                bid = subs[sub_idx].get('batch_id')
+                if bid:
+                    affected_batches.add(bid)
+    if affected_batches:
+        invalidate_print_jobs(project, batch_ids=affected_batches,
+                              reason='参考答案已改，请重批后再打印')
+    session.dirty = True
+
+
 def _effective_region(q: dict):
     return (
         q.get('read_region'),
@@ -755,6 +785,10 @@ def update_question(session, question_id: str, payload: dict):
         answer_only=(payload.get('regrade_one') is True and content_changed and not geometry_changed
                      and any(updated.get(k)!=target.get(k) for k in ('answer','rubric'))
                      and all(updated.get(k)==target.get(k) for k in ('prompt','type','page','needs_context')))
+        # AI single-question recognition may also revise prompt/type; still only
+        # invalidate that question's results instead of the whole project revision.
+        if payload.get('single_question_regrade') is True and content_changed and not geometry_changed:
+            answer_only = True
         if answer_only or (region_changed and not content_changed):
             old_version = int(target.get('region_version', 0))
             updated['region_version'] = old_version + 1
@@ -1086,15 +1120,17 @@ def start_supplement_task(session, tasks, *, question_ids: list[str]):
                 raise ValueError('题目已变化，请重新选择缺答题目后再补答。')
             session.project.setdefault('records', []).extend(records)
             resolved = 0
+            changed_ids = set()
             for q in session.project.get('questions', []):
                 change = updates.get(q['id'])
                 if not change:
                     continue
                 q.update(change)
+                changed_ids.add(q['id'])
                 if not q.get('needs_context'):
                     resolved += 1
             if resolved:
-                _invalidate(session)
+                _mark_answers_stale(session, changed_ids)
             _checkpoint(session)
             return {'resolved': resolved, 'total': len(targets)}
 
@@ -1116,10 +1152,11 @@ def start_recognize_question_task(session, tasks, *, question_ids: list[str]):
         config = _answer_config(session)
         validate_connection(config, '单题识别模型')
         all_pages = _answer_pages(project)
-        sides = {int(q.get('page', 1)) for q in targets}
-        primary = [p for side in sorted(sides) for p in all_pages if p.get('tag') == f'空白卷第{side}页']
-        context = [p for p in all_pages if p.get('tag', '').startswith(('电子参考答案', '补充资料'))]
-        pages = (primary or all_pages[:1]) + context[:max(0, 8 - len(primary or all_pages[:1]))]
+        from core.long_work import context_pages
+        # Keep cross-page reading material / stem context for selected questions
+        # while staying within the 8-image model limit.
+        pages = context_pages(all_pages, len(project.get('blank', [])),
+                              max(int(q.get('page', 1)) for q in targets))
         instructions = str(project.get('teacher_instructions', '')).strip() + subject_hint(project)
         targets = copy.deepcopy(targets)
         target_project = project
@@ -1180,7 +1217,7 @@ def apply_recognized_questions(session, items: list[dict]):
     final_ids = []
     for qid, final_id, content in prepared:
         if content:
-            update_question(session, qid, content)
+            update_question(session, qid, {**content, 'single_question_regrade': True})
         with session._lock:
             target = next((q for q in session.project.get('questions', []) if q['id'] == qid), None)
             if target is None:
@@ -1498,11 +1535,19 @@ def clear_submission_grade(session, batch_id: str, sub_index: int):
 def rescan_submission(session, batch_id: str, sub_index: int, *, scan_mode: str | None = None,
                       paths: list[str] | None = None, is_photos: bool = False):
     """Replace one ungraded sheet with a fresh scan, keeping paper number and roster binding."""
+    with session.project_operation() as target:
+        return _rescan_submission_locked(session, batch_id, sub_index, scan_mode=scan_mode,
+                                         paths=paths, is_photos=is_photos, target=target)
+
+
+def _rescan_submission_locked(session, batch_id: str, sub_index: int, *, scan_mode: str | None = None,
+                              paths: list[str] | None = None, is_photos: bool = False, target):
     from core.duplex_order import check_stack_order
     from core.scan_alignment import prepare_submission
     from core.scan_size import replace_scan, scan_problem
+    target_project, target_gen, target_pid, op_token = target
     with session._lock:
-        session._ensure_no_active_project_task('补扫原卷')
+        session._ensure_no_active_project_task('补扫原卷', exclude=op_token)
         project = session.project
         batch = next((b for b in project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1543,7 +1588,7 @@ def rescan_submission(session, batch_id: str, sub_index: int, *, scan_mode: str 
         except ValueError as exc:
             raise ValueError(f'补扫卷未通过题面检查，原扫描未变。{exc}') from exc
     with session._lock:
-        if session.project is not project or _paper(session) != paper:
+        if not session.same_project_target(target_project, target_gen, target_pid) or _paper(session) != paper:
             raise ValueError('项目或纸型已变化，请重新补扫。')
         replace_scan(project, sub_index, pages)
         _checkpoint(session)

@@ -112,6 +112,7 @@ export function Step4ReviewView({
   const [zoom, setZoom] = useState(1);
   const [placeMode, setPlaceMode] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
+  const [loadedImageKey, setLoadedImageKey] = useState('');
   const [imgVersion] = useState(() => Date.now());
   const runVersion = review?.runs.find(r => r.run_index === runIndex)?.run_version;
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}:${refresh}`;
@@ -221,8 +222,12 @@ export function Step4ReviewView({
   const shownFastKey = currentFastIssue ? issueKey(currentFastIssue) : '';
   useEffect(() => { setFastFocus(shownFastKey); }, [shownFastKey]);
   const imageKey = mode === 'fast' ? `${currentFastIssue?.review_token}:${refresh}` : `${runIndex}:${side}:${runVersion}:${refresh}`;
-  // Never confirm a verdict or annotation without a loaded original scan.
-  const reviewBlocked = saving || imageFailed;
+  // Never confirm a verdict or annotation before the current original scan has loaded.
+  const reviewBlocked = saving || imageFailed || loadedImageKey !== imageKey;
+  const markImageLoaded = () => {
+    setImageFailed(false);
+    setLoadedImageKey(imageKey);
+  };
   const markImageError = () => {
     setImageFailed(true);
     setError('原卷加载失败，请重新选择这份试卷。');
@@ -236,7 +241,7 @@ export function Step4ReviewView({
       advanceAfter = false,
       onFailure?: () => void,
     ) => {
-      if (editing.current || imageFailed) return;
+      if (editing.current || reviewBlocked) return;
       const item = mode === 'fast' ? currentFastIssue : selectedItem;
       if (!item || item.id !== qid || (mode === 'whole' && item.page !== side)) return;
       if (mode === 'whole' && patch.verdict && !patch.is_blank && transDraft !== item.transcription) {
@@ -271,7 +276,7 @@ export function Step4ReviewView({
         setSaving(false);
       }
     },
-    [mode, onStateChange, runIndex, currentFastIssue, selectedItem, side, transDraft, nextFastKey, imageFailed],
+    [mode, onStateChange, runIndex, currentFastIssue, selectedItem, side, transDraft, nextFastKey, reviewBlocked],
   );
 
   const handleUndo = useCallback(async () => {
@@ -307,7 +312,7 @@ export function Step4ReviewView({
   // Global keyboard shortcuts: 1=correct, 2=incorrect, 3=blank, 4=partial, Space=next, Cmd/Ctrl+Z=undo
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (saving || imageFailed || e.repeat || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
+      if (reviewBlocked || e.repeat || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -350,7 +355,7 @@ export function Step4ReviewView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [saving, imageFailed, applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid, nextFastKey]);
+  }, [reviewBlocked, applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid, nextFastKey]);
 
   function stageNorm(e: MouseEvent<HTMLDivElement>): { x: number; y: number } | null {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -653,7 +658,7 @@ export function Step4ReviewView({
                     crop={currentFastIssue.crop_rect}
                     symbol={currentFastIssue.symbol}
                     onError={markImageError}
-                    onLoad={() => setImageFailed(false)}
+                    onLoad={markImageLoaded}
                     onPlace={reviewBlocked ? undefined : (x,y)=>{
                       const b=currentFastIssue.mark_box;
                       const w=b&&!currentFastIssue.position_pending?b[2]-b[0]:.03, h=b&&!currentFastIssue.position_pending?b[3]-b[1]:.02;
@@ -928,7 +933,7 @@ export function Step4ReviewView({
                     <img
                       key={imageKey}
                       src={reviewMediaUrl(backend, runIndex, side, mediaVer + ':' + runVersion)}
-                      onLoad={() => setImageFailed(false)}
+                      onLoad={markImageLoaded}
                       onError={markImageError}
                       alt={`第 ${side} 面`}
                       draggable={false}

@@ -309,3 +309,62 @@ class TaskMutexTests(unittest.TestCase):
   self.s.unregister_project_task('task-1')
   with self.assertRaisesRegex(ValueError,'请选择作业批次和纸面'):
    paper_setup(self.s,'reframe_info',1,None,'b1')
+
+ def test_reframe_sample_holds_mutex_until_writeback(self):
+  import threading
+  from unittest.mock import patch
+  from server.session import ProjectConflictError
+  from server import review_print_ops as rpo
+  import core.print_reframe as prf
+  p=self.s.project
+  p.update(revision=1,blank=[dict(name='b1',image='')],batches=[dict(id='b1',name='甲')],
+           submissions=[dict(id='s1',batch_id='b1',mapping=[1])],
+           questions=[dict(id='Q1',page=1,write_box=[.1,.1,.3,.3])])
+  started,release=threading.Event(),threading.Event()
+  def sample(*a,**kw):
+   started.set();release.wait(3)
+   return {'matrix':[[1,0,0],[0,1,0],[0,0,1]]},{'image':'x'},['s1'],[195.,270.]
+  written=[]
+  def run():
+   with patch.object(rpo,'_reframe_sample',side_effect=sample), \
+        patch.object(prf,'update_print_frames',side_effect=lambda *a,**kw:written.append('frames')), \
+        patch.object(rpo,'_checkpoint'):
+    try:rpo.paper_setup(self.s,'reframe_apply',1,'','b1',sample_no='001')
+    except Exception as exc:written.append(repr(exc))
+  t=threading.Thread(target=run);t.start()
+  self.assertTrue(started.wait(2))
+  with self.assertRaises(ProjectConflictError) as raised:
+   self.s.register_project_task('grading',exclusive=True)
+  self.assertEqual(raised.exception.code,'task_busy')
+  release.set();t.join(3)
+  self.assertIn('frames',written)
+
+ def test_legacy_rescan_holds_mutex_until_writeback(self):
+  import threading
+  from unittest.mock import patch
+  from server.session import ProjectConflictError
+  from server import workflow_ops as wf
+  import core.scan_size as ss
+  import core.scan_alignment as sa
+  p=self.s.project
+  p.update(revision=1,blank=[dict(name='b1',image='')],batches=[dict(id='b1',name='甲')],
+           submissions=[dict(id='s1',batch_id='b1',mapping=[1],pages=[dict(name='old',image='')])])
+  started,release=threading.Event(),threading.Event()
+  def capture(*a,**kw):
+   started.set();release.wait(3)
+   return [dict(name='new',image='')]
+  written=[]
+  def run():
+   with patch.object(wf,'capture',side_effect=capture), \
+        patch.object(sa,'prepare_submission'), \
+        patch.object(ss,'replace_scan',side_effect=lambda *a,**kw:written.append('replace_scan')), \
+        patch.object(wf,'_checkpoint'):
+    try:wf.rescan_submission(self.s,'b1',0)
+    except Exception as exc:written.append(repr(exc))
+  t=threading.Thread(target=run);t.start()
+  self.assertTrue(started.wait(2))
+  with self.assertRaises(ProjectConflictError) as raised:
+   self.s.register_project_task('grading',exclusive=True)
+  self.assertEqual(raised.exception.code,'task_busy')
+  release.set();t.join(3)
+  self.assertIn('replace_scan',written)
