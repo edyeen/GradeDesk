@@ -93,6 +93,29 @@ def _prepare(project, payload):
         if payload.get('confirm_delete') is not True:
             raise ValueError('请先确认删除所选题目。')
         return [q for q in qs if q['id'] not in chosen], []
+    if payload.get('action') == 'set_number_box':
+        box = payload.get('box')
+        if not isinstance(box, (list, tuple)) or len(box) != 4 or not valid_box(box):
+            raise ValueError('题号框坐标无效。')
+        rounded = [round(float(x), 5) for x in box]
+        return [dict(q, number_bbox=rounded, layout_source='manual', layout_confirmed=True)
+                if q['id'] in chosen else q for q in qs], []
+    if payload.get('action') == 'move_number_boxes':
+        dx, dy = payload.get('dx'), payload.get('dy')
+        if (not all(type(v) in (int, float) and isfinite(v) and abs(v) <= 1 for v in (dx, dy))
+                or not (round(dx, 8) or round(dy, 8))):
+            raise ValueError('请设置有效的移动距离。')
+        moved = {}
+        for q in selected:
+            b = q.get('number_bbox')
+            if not valid_box(b):
+                continue
+            nb = [round(x + off, 5) for x, off in zip(b, (dx, dy, dx, dy))]
+            if not valid_box(nb):
+                raise ValueError('题号框移出纸面，请减小移动距离。')
+            moved[q['id']] = nb
+        return [dict(q, number_bbox=moved[q['id']], layout_source='manual', layout_confirmed=True)
+                if q['id'] in moved else q for q in qs], []
     if payload.get('action') != 'move':
         raise ValueError('不支持的批量操作。')
     dx, dy = payload.get('dx'), payload.get('dy')

@@ -704,6 +704,16 @@ export function Step2AnswersView({
     if (tool === 'select') setHoverMove(hoverFieldAt(pt));
   }
 
+  function applyLocalBoxes(updates: Map<string, { field: BoxField; box: NormBox }>) {
+    setData(prev => prev ? {
+      ...prev,
+      items: prev.items.map(q => {
+        const u = updates.get(q.id);
+        return u ? { ...q, [u.field]: u.box } : q;
+      }),
+    } : prev);
+  }
+
   function finishDraw() {
     setDrawStart(null);
     setDrawCur(null);
@@ -742,19 +752,35 @@ export function Step2AnswersView({
       const sync = syncOnly && graded;
       setSaving(true);
       setError(null);
+      applyLocalBoxes(new Map(targets.map(t => [t.id, {
+        field: t.field,
+        box: [t.box[0] + dx, t.box[1] + dy, t.box[2] + dx, t.box[3] + dy] as NormBox,
+      }])));
       try {
-        let last = null;
-        for (const t of targets) {
-          const movedBox: NormBox = [t.box[0] + dx, t.box[1] + dy, t.box[2] + dx, t.box[3] + dy];
-          last = await api.updateQuestion(t.id, {
+        if (targets.length > 1 && targets[0].field === 'number_bbox' && data) {
+          const res = await api.editQuestionBatch({
+            layout_token: data.layout_token,
+            action: 'move_number_boxes',
             page,
-            [t.field]: movedBox,
-            sync_marks_only: t.field === 'write_box' && sync,
+            ids: targets.map(t => t.id),
+            dx, dy,
           });
-        }
-        if (last) {
-          setData(last.questions);
-          onStateChange(last.state);
+          setData(res.questions);
+          onStateChange(res.state);
+        } else {
+          let last = null;
+          for (const t of targets) {
+            const movedBox: NormBox = [t.box[0] + dx, t.box[1] + dy, t.box[2] + dx, t.box[3] + dy];
+            last = await api.updateQuestion(t.id, {
+              page,
+              [t.field]: movedBox,
+              sync_marks_only: t.field === 'write_box' && sync,
+            });
+          }
+          if (last) {
+            setData(last.questions);
+            onStateChange(last.state);
+          }
         }
         const didSync = sync && targets.some((t) => t.field === 'write_box');
         const kind = targets[0].field === 'write_box' ? '书写框' : '题号框';
@@ -823,14 +849,27 @@ export function Step2AnswersView({
         !window.confirm('所有批次中此题的旧判分将失效，需重批后再打印。若只想移动批注，请取消并勾选「只同步各批批注」。确定重画？')) return;
     setSaving(true);
     setError(null);
+    applyLocalBoxes(new Map(drawIds.map(id => [id, { field, box }])));
     try {
-      let last = null;
-      for (const id of drawIds) {
-        last = await api.updateQuestion(id, { page, [field]: box, sync_marks_only: sync });
-      }
-      if (last) {
-        setData(last.questions);
-        onStateChange(last.state);
+      if (drawIds.length > 1 && field === 'number_bbox' && data) {
+        const res = await api.editQuestionBatch({
+          layout_token: data.layout_token,
+          action: 'set_number_box',
+          page,
+          ids: drawIds,
+          box,
+        });
+        setData(res.questions);
+        onStateChange(res.state);
+      } else {
+        let last = null;
+        for (const id of drawIds) {
+          last = await api.updateQuestion(id, { page, [field]: box, sync_marks_only: sync });
+        }
+        if (last) {
+          setData(last.questions);
+          onStateChange(last.state);
+        }
       }
       const label = data?.items.find((q) => q.id === drawIds[0])?.label || drawIds[0];
       onNotify(drawIds.length > 1
@@ -839,11 +878,20 @@ export function Step2AnswersView({
           : `已更新「${label}」的${field === 'write_box' ? '书写框' : '题号框'}`);
     } catch (e) {
       setError((e as Error).message);
+      await load();
     } finally {
       setSaving(false);
       if (tool === 'draw_write' || tool === 'draw_number') setTool(toolBeforeDraw);
     }
   }
+
+  // Finish a drag even when the pointer is released outside the stage.
+  useEffect(() => {
+    if (!moveDrag && !pendingPress && !drawStart) return;
+    const onUp = () => void onStageMouseUp();
+    window.addEventListener('mouseup', onUp);
+    return () => window.removeEventListener('mouseup', onUp);
+  });
 
   const previewBoxes: { box: NormBox; field: BoxField }[] | null = moveDrag && moveCur
     ? (() => {
@@ -1248,7 +1296,6 @@ export function Step2AnswersView({
                   onMouseLeave={() => {
                     setHoverMove(null);
                     if (pendingPress) { setPendingPress(null); setMoveCur(null); }
-                    if (drawStart || moveDrag) void onStageMouseUp();
                   }}
                   style={{ width: `${Math.round(680 * zoom)}px`, touchAction: batchMode ? 'none' : 'auto' }}
                   className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${

@@ -429,6 +429,8 @@ export const api = {
   getQuestions: () => request<QuestionsState>('/api/questions'),
   editQuestionBatch: (body: { layout_token: string } & (
     | { action: 'move'; page: number; ids: string[]; dx: number; dy: number; sync_marks_only: boolean }
+    | { action: 'set_number_box'; page: number; ids: string[]; box: [number, number, number, number] }
+    | { action: 'move_number_boxes'; page: number; ids: string[]; dx: number; dy: number }
     | { action: 'delete'; page: number; ids: string[]; confirm_delete: true }
     | { action: 'undo'; undo_id: string }
   )) => request<{ questions: QuestionsState; state: WorkspaceState; undo_id: string | null }>(
