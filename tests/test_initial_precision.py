@@ -153,6 +153,8 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
             '不能少写首字母',
             '首字母不可省略',
             '首字母不允许漏掉',
+            '首字母也需要再写一次',
+            '首字母也要重新填写',
         ):
             with self.subTest(rubric=strict_rubric):
                 q_full = self._q(rubric=strict_rubric)
