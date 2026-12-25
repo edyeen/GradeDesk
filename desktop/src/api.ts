@@ -291,10 +291,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path }),
     }),
-  batchImportClasses: (path: string, sheet_names?: string[], allow_conflicts = false) =>
+  batchImportClasses: (path: string, sheet_names?: string[], allow_conflicts = false, preview_id?: string) =>
     request<BatchImportClassesResponse>('/api/classes/batch-import', {
       method: 'POST',
-      body: JSON.stringify({ path, sheet_names: sheet_names ?? null, allow_conflicts }),
+      body: JSON.stringify({ path, sheet_names: sheet_names ?? null, allow_conflicts, preview_id }),
     }),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),

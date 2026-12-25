@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import csv
+import hashlib
 import io
 import json
 import os
@@ -148,6 +149,10 @@ class ClassRegister:
                                 raise ValueError(f'工作表「{sheet_name or class_name}」存在重复学号：{number}')
                             seen_numbers.add(number_key)
                     existing = existing_by_key.get(key)
+                    # Check planned imports against the locked rows before reconciling any IDs.
+                    # Legacy callers can still submit raw rows without a preview.
+                    if 'action' in entry or 'existing_class_id' in entry:
+                        _check_batch_target(entry, existing)
                     if existing and existing['archived']:
                         raise ValueError(
                             f'已有同名的已归档班级「{existing["name"]}」，请先恢复该班级或修改工作表名称。'
@@ -608,6 +613,24 @@ def _sheet_has_content(rows):
     return any(cell_text(value) for row in rows for value in row)
 
 
+def _roster_digest(students):
+    # Preserve student IDs, row order and namesakes without duplicating the previous roster in the plan.
+    raw = json.dumps(students, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _check_batch_target(entry, current):
+    if entry.get('action') == 'create' and current is None and entry.get('existing_class_id') is None:
+        return
+    if (entry.get('action') == 'update' and current and not current['archived']
+            and current['id'] == entry.get('existing_class_id')
+            and current['name'] == entry.get('existing_class_name')
+            and _roster_digest(current['students']) == entry.get('_roster_digest')):
+        return
+    name = entry.get('class_name') or entry.get('sheet_name')
+    raise ValueError(f'班级「{name}」或名单在预览后发生变化，请重新预览。整批未导入。')
+
+
 def plan_batch_class_import(sheets, existing_classes):
     """Inspect all visible sheets and plan batch class creation / roster updates."""
     existing_by_key = {
@@ -766,6 +789,7 @@ def plan_batch_class_import(sheets, existing_classes):
                 'existing_class_id': existing['id'],
                 'existing_class_name': existing['name'],
                 'existing_student_count': len(previous),
+                '_roster_digest': _roster_digest(previous),
                 'count': len(students),
                 'students': students,
                 'samples': samples,

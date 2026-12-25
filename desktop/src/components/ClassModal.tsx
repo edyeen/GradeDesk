@@ -194,6 +194,7 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
         pendingBatchImport.path,
         pendingBatchImport.selectedSheets,
         pendingBatchImport.allowConflicts,
+        pendingBatchImport.preview.preview_id,
       );
       const firstId = res.imported[0]?.id;
       setPendingBatchImport(null);

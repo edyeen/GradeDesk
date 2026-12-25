@@ -330,7 +330,7 @@ class ClassroomTests(unittest.TestCase):
             self.assertEqual(preview['summary']['update_count'], 1)
             self.assertEqual(preview['summary']['conflict_sheets'], 0)
 
-            res = session.batch_import_classes(str(xlsx))
+            res = session.batch_import_classes(str(xlsx), preview_id=preview['preview_id'])
             self.assertEqual(res['created_count'], 1)
             self.assertEqual(res['updated_count'], 1)
             classes = {c['name']: c for c in session.list_classes()}
