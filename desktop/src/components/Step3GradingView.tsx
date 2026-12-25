@@ -803,7 +803,7 @@ export function Step3GradingView({
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {rescan && target && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-3">
-        <div role="dialog" aria-label="单张补扫" className="max-h-[95vh] w-full max-w-4xl overflow-auto rounded-xl bg-white p-4 text-sm">
+        <div role="dialog" aria-label="单张补扫" className="max-h-[95vh] w-full max-w-4xl overflow-auto rounded-xl border border-slate-200 bg-white p-4 text-sm shadow-xl">
           <h2 className="font-bold">补扫原纸 {target.sheet_no} · {target.student_name || target.name}</h2>
           <p className="my-2 text-slate-600">请确认同一学生和正背顺序。确认后备份整个项目，仅此份需重新批改。原教师改判保存在备份中，请核对后再归档。</p>
           <div className="flex flex-wrap items-center gap-2">
@@ -829,8 +829,8 @@ export function Step3GradingView({
             <div>原卷 · {pageName(side)}<img className="max-h-[45vh] w-full object-contain" src={submissionMediaUrl(backend,target.index,target.mapping.indexOf(side),mediaVer)}/></div>
             <div>{rescan.side && rescan.side!==side?'保留':'补扫'} · {pageName(side)}{rescan.images && <img className="max-h-[45vh] w-full object-contain" src={rescan.images[side-1]}/>}</div>
           </div>)}
-          <div className="sticky bottom-0 flex justify-end gap-3 bg-white py-2">
-            <button disabled={busy} onClick={()=>{setRescan(null);setError(null);}}>取消</button>
+          <div className="sticky bottom-0 flex justify-end gap-3 border-t border-slate-200 bg-white py-2">
+            <button className="rounded border p-2" disabled={busy} onClick={()=>{setRescan(null);setError(null);}}>取消</button>
             <button className="rounded bg-teal-700 p-2 text-white disabled:opacity-40" disabled={locked || !rescan.token || pairingDirty}
               onClick={()=>void applyRescan()}>已核对同一学生，备份并替换本份</button>
           </div>
