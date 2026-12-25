@@ -19,27 +19,119 @@ def _clean(text):
     return ' '.join(unicodedata.normalize('NFKC',text or '').replace('’',"'").split())
 
 
+_INITIAL_FULL_ONLY = re.compile(
+    r'完整(?:的)?单词|完整拼写|必须写全|不得省略|不能省略|大小写必须|'
+    r'完整写出|写出完整|首字母(?:也|同样)?(?:需|要|必须)|'
+    r'(?:不允许|不得|不能|禁止|不可)(?:省略|只写|漏写|缺写)(?:首字母|后半|部分)?|'
+    r'(?:full|whole) word',
+    re.I,
+)
+_INITIAL_GAP = re.compile(r'(?<![a-zA-Z])([A-Za-z])([ \t\u00a0]*)[_＿]+')
+_PLAIN_GAP = re.compile(r'[_＿]+')
+_LEFT_ADJ = re.compile(r"([A-Za-z]+(?:'[A-Za-z]+)?)[ \t\u00a0]*[,.;:(\"'“‘]*[ \t\u00a0]*$")
+_RIGHT_ADJ = re.compile(r"^[ \t\u00a0]*[,.;:)\"'”’]*[ \t\u00a0]*([A-Za-z]+(?:'[A-Za-z]+)?)")
+
+
+def _single_blank_match(prompt):
+    text = prompt or ''
+    if len(_PLAIN_GAP.findall(text)) != 1:
+        return None
+    gap = _INITIAL_GAP.search(text)
+    if gap and not (gap[2] and gap[1] in 'aAiI'):
+        return gap, True
+    return _PLAIN_GAP.search(text), False
+
+
+def adjacent_printed_words(q):
+    """Return immediately adjacent English words around a single blank in prompt."""
+    prompt = (q or {}).get('prompt') or ''
+    found = _single_blank_match(prompt)
+    if not found:
+        return '', ''
+    gap, _ = found
+    left_match = _LEFT_ADJ.search(prompt[:gap.start()])
+    right_match = _RIGHT_ADJ.match(prompt[gap.end():])
+    return (left_match[1] if left_match else ''), (right_match[1] if right_match else '')
+
+
 def printed_initial_suffix(q, key):
     """Accept only a single explicitly printed initial in a confirmed English gap."""
-    if not re.fullmatch(r'[A-Za-z]{3,}',key):
+    if not re.fullmatch(r'[A-Za-z]{3,}', key):
         return None
-    rubric=q.get('rubric') or ''
-    if '首字母' not in (q.get('type') or '')+rubric:
+    rubric = q.get('rubric') or ''
+    cue_text = ' '.join(str(q.get(field) or '') for field in ('type', 'rubric', 'group', 'prompt'))
+    if '首字母' not in cue_text:
         return None
-    if re.search(r'完整(?:的)?单词|完整拼写|必须写全|不得省略|不能省略|大小写必须|不允许|'
-                 r'完整写出|写出完整|首字母(?:也|同样)?(?:需|要|必须)|(?:full|whole) word',rubric,re.I):
+    if _INITIAL_FULL_ONLY.search(rubric):
         return None
     # A standalone article or pronoun before a blank ("A ___", "I ___")
     # is not part of the answer. A second blank makes attribution ambiguous.
-    prompt=q.get('prompt') or ''
-    gap=re.search(r'(?<![a-zA-Z])([A-Za-z])([ \t]*)[_＿]+',prompt)
-    if not gap or len(re.findall(r'[_＿]+',prompt))!=1:
+    prompt = q.get('prompt') or ''
+    found = _single_blank_match(prompt)
+    if not found:
         return None
-    if gap[2] and gap[1] in 'aAiI':
+    gap, has_initial = found
+    if not has_initial:
         return None
-    if (gap[1]!=key[0] if _SENSITIVE.search(rubric) else gap[1].casefold()!=key[0].casefold()):
+    if (gap[1] != key[0] if _SENSITIVE.search(rubric) else gap[1].casefold() != key[0].casefold()):
         return None
     return key[1:]
+
+
+def printed_initial_split_match(q, raw, keys, case_sensitive):
+    """Recognize '<printed initial> <exact suffix>' without treating it as a broken word."""
+    if not raw or raw.count(' ') != 1:
+        return False
+    first, second = raw.split(' ')
+    if len(first) != 1 or not first.isalpha() or not second.isalpha():
+        return False
+    for ref in keys:
+        suffix = printed_initial_suffix(q, ref)
+        if not suffix:
+            continue
+        if case_sensitive:
+            if first == ref[0] and second == suffix:
+                return True
+        elif first.casefold() == ref[0].casefold() and second.casefold() == suffix.casefold():
+            return True
+    return False
+
+
+def adjacent_printed_word_issue(q, raw, keys, case_sensitive):
+    """Hold reads that duplicate or glue adjacent printed context words instead of misgrading."""
+    if not q or not raw or not keys:
+        return None
+    left, right = adjacent_printed_words(q)
+    if not left and not right:
+        return None
+    exact_match = (raw in keys if case_sensitive else raw.casefold() in {k.casefold() for k in keys})
+    if exact_match or printed_initial_split_match(q, raw, keys, case_sensitive):
+        return None
+    left_cf = left.casefold()
+    right_cf = right.casefold()
+    adj = {w for w in (left_cf, right_cf) if w}
+    key_cf = {k.casefold() for k in keys}
+    raw_cf = raw.casefold()
+    tokens = [tok.strip(".,;:'\"()（）") for tok in raw_cf.split()]
+    tokens = [tok for tok in tokens if tok]
+    if not tokens:
+        return None
+    max_words = max(len(k.split()) for k in keys)
+    if len(tokens) == 1 and tokens[0] in adj and tokens[0] not in key_cf:
+        return '读数与题干相邻印刷词相同，请核对题框与原字迹'
+    if len(tokens) > max_words and ((left_cf and tokens[0] == left_cf) or (right_cf and tokens[-1] == right_cf)):
+        return '读数疑似混入相邻印刷词，请核对题框与原字迹'
+    compact = ''.join(tokens)
+    for k in key_cf:
+        if ' ' in k or len(k) < 2:
+            continue
+        if left_cf and compact == left_cf + k:
+            return '读数疑似混入相邻印刷词，请核对题框与原字迹'
+        if right_cf and compact == k + right_cf:
+            return '读数疑似混入相邻印刷词，请核对题框与原字迹'
+        if left_cf and right_cf and compact == left_cf + k + right_cf:
+            return '读数疑似混入相邻印刷词，请核对题框与原字迹'
+    return None
 
 
 def spelling_spec(q):
@@ -62,11 +154,16 @@ def spelling_spec(q):
     # A long answer or an unparsed explanation is not a safe exact key.
     keys=possibilities if all(_WORD.fullmatch(s) for s in possibilities) else []
     if not keys and not (_FIXED.search(kind) or table):return None
-    if len(keys)==1:
-        suffix=printed_initial_suffix(q,keys[0])
+    sensitive = bool(_SENSITIVE.search(rubric))
+    seen = {k if sensitive else k.casefold() for k in keys}
+    for key in list(keys):
+        suffix = printed_initial_suffix(q, key)
         if suffix:
-            keys.append(suffix)
-    return keys,bool(_SENSITIVE.search(rubric))
+            token = suffix if sensitive else suffix.casefold()
+            if token not in seen:
+                keys.append(suffix)
+                seen.add(token)
+    return keys, sensitive
 
 
 def merge_spelling_results(run,checked,paper):
@@ -122,7 +219,7 @@ def merge_spelling_results(run,checked,paper):
 
 
 _COMPETITION=re.compile(
-    r'划[掉去]|涂改|擦[掉去]|残片|残留|多(?:个|处|答)|两(?:个|处|种)|邻题|上一题|下一题|裁图|截断|'
+    r'划[掉去]|涂改|擦[掉去]|残片|残留|多(?:个|处|答)|两(?:个|处|种)|邻题|上一题|下一题|裁图|截断|相邻印刷词|印刷词|'
     r'multiple|(?:two|another) (?:words?|answers?)|crossed|fragment',re.I)
 
 
@@ -192,7 +289,19 @@ def spelling_verdict(q,t,spec,isolated):
             while start<end and (chars[end-1].replace('’',"'") in punctuation or chars[end-1].isspace()):end-=1
             chars=chars[start:end]
         t={**t,'transcription':raw,'literal_chars':chars}
+    printed_issue = adjacent_printed_word_issue(q, raw, keys, case_sensitive)
+    if printed_issue:
+        return dict(id=q['id'], verdict='needs_review', reason=printed_issue,
+                    suggested_answer=q['answer'], spelling_checked=True)
+    valid_chars = (isinstance(chars, list) and bool(chars) and len(chars) <= 100
+                   and all(isinstance(c, str) and _GLYPHS.fullmatch(c.replace('’', "'")) for c in chars)
+                   and _clean(''.join(chars)) == raw)
+    if (not t.get('uncertain') and isolated and clear_spelling_read(t) and valid_chars
+            and printed_initial_split_match(q, raw, keys, case_sensitive)):
+        return dict(id=q['id'], verdict='correct', reason='印刷首字母与手写后半词核对一致',
+                    suggested_answer=q['answer'], spelling_checked=True)
     space_match=(not t.get('uncertain') and isolated and clear_spelling_read(t) and raw.count(' ')==1
+                 and not printed_initial_split_match(q, raw, keys, case_sensitive)
                  and re.fullmatch(r'[A-Za-z]+ [A-Za-z]+',raw)
                  and (chars is None or (isinstance(chars,list) and all(isinstance(c,str) for c in chars)
                                         and _clean(''.join(chars))==raw))
