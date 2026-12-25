@@ -1,13 +1,14 @@
-name: 构建苹果芯片 Mac 桌面版
+name: 构建苹果芯片 Mac 独立证书测试版
 on:
   workflow_dispatch:
   push:
-    branches: ['release/mac-desktop-*']
+    branches: ['release/mac-desktop-ca-preview']
 permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-15
+    if: github.ref == 'refs/heads/release/mac-desktop-ca-preview'
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -25,22 +26,55 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: 安装依赖并验证桌面端
         run: |
-          test "$(uname -m)" = arm64
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          command -v openssl
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.txt pyinstaller==6.16.0
+          .venv/bin/python -m unittest discover -s tests -p 'test_model*.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_mac_ca_package.py' -v
           cd desktop
           pnpm install --frozen-lockfile
           pnpm test
-      - name: 构建并验证独立应用
+      - name: 构建证书测试版并只读复核镜像
         run: |
-          bash Build_Desktop_Mac.sh
-          folder=desktop/src-tauri/target/release/bundle
-          test -x "$folder/macos/GradeDesk.app/Contents/Resources/backend/gradedesk-backend"
-          hdiutil verify "$folder"/dmg/*.dmg
-          shasum -a 256 "$folder"/dmg/*.dmg
+          set -euo pipefail
+          bash Build_Desktop_Mac.sh --ca-test
+          folder=desktop/src-tauri/target/release/bundle/dmg
+          image=GradeDesk-CA-Test_3.0.0-alpha.8_aarch64.dmg
+          test -s "$folder/$image"
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/ca-test.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" "$folder/$image"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          app="$mount_dir/GradeDesk-CA-Test.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.gradedesk.desktop.catest
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 3.0.0-alpha.8
+          main="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
+          backend="$app/Contents/Resources/backend"
+          codesign --verify --deep --strict "$app"
+          for exe in "$main" "$backend/gradedesk-backend"; do
+            test -x "$exe"
+            lipo "$exe" -verify_arch arm64
+            codesign --verify --strict "$exe"
+          done
+          .venv/bin/python scripts/check_mac_ca.py "$backend" GradeDesk-CA-Test
+          cmp desktop/MAC_CA_TEST.md "$mount_dir/测试说明.md"
+          .venv/bin/python scripts/mac_ca_samples.py "$RUNNER_TEMP/ca-samples"
+          for sample in 1-空白卷.png 2-匿名作答卷.png; do
+            cmp "$RUNNER_TEMP/ca-samples/$sample" "$mount_dir/匿名样题/$sample"
+          done
+          hdiutil detach "$mount_dir"
+          trap - EXIT
+          cd "$folder"
+          shasum -a 256 "$image" > "$image.sha256"
+          shasum -a 256 -c "$image.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: GradeDesk-macOS-arm64
-          path: desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          name: GradeDesk-CA-Test-macOS-arm64
+          path: |
+            desktop/src-tauri/target/release/bundle/dmg/GradeDesk-CA-Test_3.0.0-alpha.8_aarch64.dmg
+            desktop/src-tauri/target/release/bundle/dmg/GradeDesk-CA-Test_3.0.0-alpha.8_aarch64.dmg.sha256
           if-no-files-found: error
+          retention-days: 7
           compression-level: 0
