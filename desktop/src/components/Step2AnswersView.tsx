@@ -280,6 +280,7 @@ export function Step2AnswersView({
 
   function switchTool(next: ToolMode) {
     if (saving || dirtyDraft || moved) return;
+    setHoverMove(null);
     if (next === 'draw_write' || next === 'draw_number' || next === 'draw_new') {
       setToolBeforeDraw(batchMode ? 'batch' : 'select');
     }
@@ -706,6 +707,10 @@ export function Step2AnswersView({
   function finishDraw() {
     setDrawStart(null);
     setDrawCur(null);
+    setHoverMove(null);
+    // The mouseup that finishes a draw is followed by a click on the same
+    // target; once batch mode is restored that click must not toggle selection.
+    suppressClickRef.current = true;
     if (tool === 'draw_write' || tool === 'draw_number' || tool === 'draw_new') {
       setTool(toolBeforeDraw);
     }
@@ -1247,7 +1252,8 @@ export function Step2AnswersView({
                   }}
                   style={{ width: `${Math.round(680 * zoom)}px`, touchAction: batchMode ? 'none' : 'auto' }}
                   className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
-                    tool !== 'select' ? 'cursor-crosshair'
+                    batchMode ? (area ? 'cursor-crosshair' : 'cursor-default')
+                      : tool !== 'select' ? 'cursor-crosshair'
                       : moveDrag ? 'cursor-grabbing'
                       : hoverMove ? 'cursor-grab' : 'cursor-default'
                   }`}
