@@ -43,8 +43,9 @@ class RosterTransactionTests(unittest.TestCase):
         before = self.other.list(include_archived=True)
         with self.assertRaisesRegex(ValueError, '重新预览'):
             self.register.batch_import_classes(plan, allow_conflicts=True)
-        self.assertEqual(self.other.list(include_archived=True), before)
-        self.assertNotIn('新班', [c['name'] for c in before])
+        reopened = ClassRegister(self.register.path).list(include_archived=True)
+        self.assertEqual(reopened, before)
+        self.assertNotIn('新班', [c['name'] for c in reopened])
 
     def test_create_cannot_silently_become_update(self):
         plan = self.plan()
@@ -69,12 +70,33 @@ class RosterTransactionTests(unittest.TestCase):
         self.other.replace_students(original, [dict(original['students'][0], id='different')])
         self.assert_stale(plan)
 
+    def test_changed_workbook_after_preview_blocks_import(self):
+        three = self.file.parent / 'three.xlsx'
+        def write(count):
+            book = Workbook()
+            sheet = book.active
+            sheet.title = '一班'
+            sheet.append(['学号', '姓名'])
+            for i in range(1, count + 1):
+                sheet.append([f'{i:02d}', f'示例{i}'])
+            book.save(three)
+            book.close()
+        write(3)
+        first = self.session.preview_batch_class_import(str(three))
+        self.session.batch_import_classes(str(three), preview_id=first['preview_id'])
+        second = self.session.preview_batch_class_import(str(three))
+        write(1)
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.session.batch_import_classes(str(three), preview_id=second['preview_id'], allow_conflicts=True)
+        reopened = ClassRegister(self.register.path).list()
+        self.assertEqual(len(reopened[0]['students']), 3)
+
     def test_legacy_request_cannot_overwrite_an_existing_class_without_preview(self):
         self.create_target()
         before = self.other.list()
         with self.assertRaisesRegex(ValueError, '重新预览'):
             self.session.batch_import_classes(str(self.file), allow_conflicts=True)
-        self.assertEqual(self.other.list(), before)
+        self.assertEqual(ClassRegister(self.register.path).list(), before)
         result = self.session.batch_import_classes(str(self.file), ['新班'])
         self.assertEqual(result['created_count'], 1)
 
@@ -94,7 +116,7 @@ class RosterTransactionTests(unittest.TestCase):
                 self.session.batch_import_classes(str(self.file), preview_id=preview['preview_id'],
                                                   allow_conflicts=True)
             commit.assert_called_once()
-        self.assertEqual(self.other.list(), [dict(original, students=edited)])
+        self.assertEqual(ClassRegister(self.register.path).list(), [dict(original, students=edited)])
         fresh = self.session.preview_batch_class_import(str(self.file))
         result = self.session.batch_import_classes(str(self.file), preview_id=fresh['preview_id'],
                                                    allow_conflicts=True)
@@ -116,7 +138,7 @@ class RosterTransactionTests(unittest.TestCase):
             with patch.object(classrooms, '_check_batch_target', side_effect=try_write) as guard:
                 self.register.batch_import_classes(plan, allow_conflicts=True)
                 self.assertEqual(guard.call_count, 2)
-        self.assertEqual(len(self.other.list()), 2)
+        self.assertEqual(len(ClassRegister(self.register.path).list()), 2)
 
     def test_unrelated_class_does_not_block_import_and_legacy_rows_still_work(self):
         plan = self.plan()
@@ -124,4 +146,4 @@ class RosterTransactionTests(unittest.TestCase):
         self.register.batch_import_classes(plan)
         result = self.register.batch_import_classes([dict(class_name='新班', students=[dict(name='示例丁')])])
         self.assertEqual(result[0]['action'], 'updated')
-        self.assertEqual(len(self.other.list()), 3)
+        self.assertEqual(len(ClassRegister(self.register.path).list()), 3)

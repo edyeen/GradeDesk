@@ -939,7 +939,27 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(partial['created_count'], 1)
         self.assertEqual(partial['updated_count'], 0)
 
-        # Explicit allow_conflicts updates 四年级1班
+        # Updating an existing class after modifying the workbook must reject stale preview_id
+        stale_preview_id = preview_second()
+        wb2_changed = Workbook()
+        c1_changed = wb2_changed.active
+        c1_changed.title = '四年级1班'
+        c1_changed.append(['学号', '姓名'])
+        c1_changed.append(['001', '仅剩一人'])
+        wb2_changed.save(xlsx2)
+        wb2_changed.close()
+        s, stale_err = _http_json(
+            self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
+            body={'path': str(xlsx2), 'sheet_names': ['四年级1班'], 'allow_conflicts': True,
+                  'preview_id': stale_preview_id},
+        )
+        self.assertEqual(s, 400)
+        self.assertIn('重新预览', stale_err['detail'])
+        s, after_stale = _http_json(self.base_url, '/api/classes', token=self.token)
+        c1_students = next(c['students'] for c in after_stale['items'] if c['name'] == '四年级1班')
+        self.assertEqual(len(c1_students), 2)
+
+        # Explicit allow_conflicts with fresh preview_id updates 四年级1班
         s, override = _http_json(
             self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
             body={'path': str(xlsx2), 'sheet_names': ['四年级1班'], 'allow_conflicts': True,
