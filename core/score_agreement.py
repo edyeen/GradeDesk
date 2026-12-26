@@ -3,7 +3,7 @@ import re
 from copy import deepcopy
 from core.choices import choice_key,choice_letters,single_letter,has_choice_rubric
 from core.marks import valid_box,DECIDED
-from core.spelling import spelling_spec,spelling_similarity
+from core.spelling import adjacent_printed_word_issue,spelling_spec,spelling_similarity
 
 def safe(row):
     return bool(row and row.get('revision_state') not in ('ambiguous','cancelled')
@@ -55,6 +55,7 @@ def resolve(first,new,q):
     def compact(s):return ''.join(s.split()).casefold()
     refs={compact(k) for k in keys}
     def usable(row,text):
+        if adjacent_printed_word_issue(q,text,keys,spec[1]):return False
         if not re.fullmatch('[a-zA-Z]+(?: +[a-zA-Z]+)*',text) or compact(text) in refs:return False
         chars=row.get('literal_chars')
         if chars and (not isinstance(chars,list) or not all(isinstance(c,str) for c in chars)

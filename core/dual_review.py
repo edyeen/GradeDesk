@@ -286,9 +286,12 @@ def _same_spelling_over_line(first,second,third,q):
 
 
 def _spelling_pair(first,new,q,review_model,initial_model=None):
-    from core.spelling import clear_spelling_read, spelling_similarity, spelling_spec, _clean
+    from core.spelling import adjacent_printed_word_issue, clear_spelling_read, spelling_similarity, spelling_spec, _clean
     spec=spelling_spec(q)
     if not spec or not spec[0] or not new or final_locations_disagree(first,new):
+        return None
+    if any(adjacent_printed_word_issue(q, _clean(row.get('transcription') or ''), spec[0], spec[1])
+           for row in (first, new)):
         return None
     from core.evidence17 import both_exclude
     if both_exclude(first,new,q):

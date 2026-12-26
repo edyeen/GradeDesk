@@ -88,3 +88,217 @@ class PrecisionTests(unittest.TestCase):
         self.assertFalse(independent_card_review(run,'q','judge'))
         enforce_run_review_holds(run)
         self.assertTrue(review_issue(row))
+
+
+class InitialBlankPrintedWordTests(unittest.TestCase):
+    """Issue #18: verify suffix, full word, missing letter, adjacent printed word, and revision."""
+
+    def _q(self, **overrides):
+        base = dict(
+            id='q1', label='1', page=1, type='首字母填空', group='四、根据首字母提示完成句子',
+            prompt='1. He went on a t____ to Beijing.', answer='trip',
+            rubric='拼写完全正确得1分，不允许给半对', confirmed=True, needs_context=False,
+            write_box=[.35, .20, .55, .24],
+        )
+        base.update(overrides)
+        return base
+
+    def _grade(self, q, text, **extra):
+        row = dict(id=q['id'], transcription=text, literal_chars=list(text),
+                   is_blank=False, uncertain=False)
+        row.update(extra)
+        return spelling_verdict(q, row, spelling_spec(q), True)
+
+    def test_suffix_full_word_and_printed_initial_space_split(self):
+        # 1. Suffix only, full word, and '<printed initial> <suffix>' with non-omission '不允许' rubric
+        q = self._q()
+        self.assertEqual(self._grade(q, 'rip')['verdict'], 'correct')
+        self.assertEqual(self._grade(q, 'trip')['verdict'], 'correct')
+        spaced = self._grade(q, 't rip')
+        self.assertEqual(spaced['verdict'], 'correct')
+        self.assertEqual(_text({'transcription': 't rip'}, q), _text({'transcription': 'trip'}, q))
+        self.assertEqual(_text({'transcription': 'rip'}, q), _text({'transcription': 'trip'}, q))
+
+        # Group/prompt cue still enables printed-initial suffix even when type='单词填空'
+        q_group = self._q(type='单词填空', group='三、根据首字母填空', rubric='拼写完全正确得1分')
+        self.assertEqual(self._grade(q_group, 'rip')['verdict'], 'correct')
+
+        # Multi-variant spelling answers (e.g., British/American) support both suffixes
+        q_multi = self._q(prompt='What c____ is the bag?', answer='colour / color')
+        self.assertEqual(self._grade(q_multi, 'olour')['verdict'], 'correct')
+        self.assertEqual(self._grade(q_multi, 'olor')['verdict'], 'correct')
+        self.assertEqual(self._grade(q_multi, 'c olour')['verdict'], 'correct')
+        self.assertEqual(_text({'transcription': 'olour'}, q_multi), _text({'transcription': 'colour'}, q_multi))
+        self.assertEqual(_text({'transcription': 'olor'}, q_multi), _text({'transcription': 'color'}, q_multi))
+
+        # Rubrics explicitly allowing suffix-only must NOT be vetoed
+        for allow_rubric in (
+            '首字母已给出，只需填写剩余字母',
+            '首字母不需要再写',
+            '首字母无需写出，只写后半词',
+            '首字母不用重复写',
+            '只判对错，不允许给半对',
+        ):
+            with self.subTest(allow_rubric=allow_rubric):
+                q_allow = self._q(rubric=allow_rubric)
+                self.assertEqual(self._grade(q_allow, 'rip')['verdict'], 'correct')
+                self.assertEqual(self._grade(q_allow, 't rip')['verdict'], 'correct')
+
+        # Anti-examples: mid-word split still partial; full-word requirement blocks suffix & 't rip'
+        mid_split = self._grade(q, 'tr ip')
+        self.assertEqual(mid_split['verdict'], 'partial')
+        for strict_rubric in (
+            '不允许省略首字母，必须写出完整单词',
+            '不允许漏掉首字母',
+            '不能少写首字母',
+            '首字母不可省略',
+            '首字母不允许漏掉',
+            '首字母也需要再写一次',
+            '首字母也要重新填写',
+        ):
+            with self.subTest(rubric=strict_rubric):
+                q_full = self._q(rubric=strict_rubric)
+                self.assertEqual(self._grade(q_full, 'rip')['verdict'], 'incorrect')
+                self.assertEqual(self._grade(q_full, 't rip')['verdict'], 'partial')
+        # Repeated leading letters ('ooze', 'llama') must NOT double-strip on spaced reads
+        for prompt, answer, good_suffix, good_spaced, bad_spaced, bad_short in (
+            ('The liquid will o____ out.', 'ooze', 'oze', 'o oze', 'o ze', 'ze'),
+            ('We saw a l____ at the zoo.', 'llama', 'lama', 'l lama', 'l ama', 'ama'),
+        ):
+            with self.subTest(answer=answer):
+                q_dbl = self._q(prompt=prompt, answer=answer)
+                self.assertEqual(self._grade(q_dbl, good_suffix)['verdict'], 'correct')
+                self.assertEqual(self._grade(q_dbl, good_spaced)['verdict'], 'correct')
+                self.assertEqual(self._grade(q_dbl, bad_short)['verdict'], 'incorrect')
+                self.assertNotEqual(self._grade(q_dbl, bad_spaced)['verdict'], 'correct')
+                self.assertNotEqual(_text({'transcription': bad_spaced}, q_dbl), answer)
+                self.assertNotEqual(_text({'transcription': bad_short}, q_dbl), answer)
+        # Missing literal_chars or uncertain must stay needs_review even for 't rip'
+        self.assertEqual(self._grade(q, 't rip', literal_chars=[])['verdict'], 'needs_review')
+        self.assertEqual(self._grade(q, 't rip', uncertain=True)['verdict'], 'needs_review')
+
+    def test_missing_letters_and_wrong_words_stay_incorrect(self):
+        q = self._q()
+        for wrong in ('ri', 'tri', 'trp', 'ip', 'trap', 'train', 'trips'):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self._grade(q, wrong)['verdict'], 'incorrect')
+        # Printed initial + space + missing letter cannot silently pass
+        self.assertEqual(self._grade(q, 't ri')['verdict'], 'needs_review')
+        # Plural '-s' must NOT be confused with right adjacent word 'soon'
+        q_soon = self._q(prompt='He went on a t____ soon.')
+        self.assertEqual(self._grade(q_soon, 'trips')['verdict'], 'incorrect')
+
+    def test_adjacent_printed_words_held_for_review_across_passes(self):
+        from core.dual_review import _spelling_pair
+        from core.evidence17 import both_exclude
+        from core.score_agreement import resolve as score_resolve
+
+        q = self._q(prompt='There are m____ students in our school.', answer='many')
+        # Clean reads vs missing letters still graded accurately
+        self.assertEqual(self._grade(q, 'any')['verdict'], 'correct')
+        self.assertEqual(self._grade(q, 'many')['verdict'], 'correct')
+        self.assertEqual(self._grade(q, 'man')['verdict'], 'incorrect')
+        self.assertEqual(self._grade(q, 'mny')['verdict'], 'incorrect')
+
+        # Adjacent printed words (exact, spaced, or glued) must stay needs_review
+        contaminated = (
+            'students', 'are', 'Students',
+            'are many', 'many students', 'any students', 'm any students',
+            'aremany', 'areany', 'manystudents', 'anystudents', 'aremanystudents',
+            'm anystudents', 'many, students',
+        )
+        for sample in contaminated:
+            with self.subTest(sample=sample):
+                res = self._grade(q, sample)
+                self.assertEqual(res['verdict'], 'needs_review')
+                self.assertIn('印刷词', res['reason'])
+                # Even with uncertain=True, certainly_wrong must NOT turn it into incorrect
+                res_unc = self._grade(q, sample, uncertain=True)
+                self.assertEqual(res_unc['verdict'], 'needs_review')
+
+        # Precise dual-review / score-agreement / both_exclude / card_judge must NOT auto-fail
+        box = [.35, .20, .55, .24]
+        first = dict(id='q1', page=1, transcription='any students', literal_chars=list('any students'),
+                     verdict='needs_review', reason='读数疑似混入相邻印刷词，请核对题框与原字迹',
+                     uncertain=False, answer_bbox=box, mark_box=box, is_blank=False)
+        second = dict(id='q1', page=1, transcription='anystudents', literal_chars=list('anystudents'),
+                      verdict='incorrect', uncertain=False, answer_bbox=box, mark_box=box, is_blank=False)
+        self.assertIsNone(_spelling_pair(first, second, q, 'qwen-plus'))
+        self.assertIsNone(score_resolve(
+            dict(first, transcription='students', literal_chars=list('students'), verdict='incorrect', reason='wrong'),
+            dict(second, transcription='students', literal_chars=list('students')),
+            q,
+        ))
+        self.assertFalse(both_exclude(
+            dict(first, transcription='students', literal_chars=list('students'), verdict='incorrect', reason='wrong'),
+            dict(second, transcription='students', literal_chars=list('students')),
+            q,
+        ))
+        from core.card_judge import adjudicate
+        cand = dict(first)
+        self.assertFalse(adjudicate(cand, q, dict(confidence='high', verdict='incorrect',
+                                                  answer='students', reason='printed', blank=False), [195, 270]))
+
+    def test_revisions_and_clean_initial_notes(self):
+        from core.auto_review import merge_auto_review
+        from core.revisions import revision_state
+
+        q = self._q()
+        # Clean note mentioning printed initial + no revision must NOT trigger in_place
+        for clean_note in (
+            '印刷首字母t清晰，无划改',
+            '题干给出首字母t，没有涂改',
+            '首字母清晰，未划改',
+            'first letter printed, no correction',
+        ):
+            with self.subTest(note=clean_note):
+                self.assertIsNone(revision_state({'note': clean_note}))
+        # Actual single-letter/initial revision still returns in_place
+        self.assertEqual(revision_state({'note': '首字母被划改成b'}), 'in_place')
+        self.assertEqual(revision_state({'note': '单词中间单个字母涂改'}), 'in_place')
+
+        # Crossed-out rewrite: Pass 1 reads suffix 'rip', Pass 2 reads full 'trip' -> agrees cleanly
+        box = [.35, .20, .55, .24]
+        r1 = dict(id='q1', page=1, transcription='rip', literal_chars=list('rip'), verdict='correct',
+                  uncertain=False, is_blank=False, revision_state='replaced',
+                  final_answer_bbox=box, mark_box=box)
+        r2 = dict(r1, transcription='trip', literal_chars=list('trip'))
+        merged, resolved = merge_auto_review([r1], [r2], [q], {'q1': 'rewrite'})
+        self.assertEqual(resolved, 1)
+        self.assertEqual(merged[0]['verdict'], 'correct')
+        self.assertEqual(merged[0]['auto_review'], 'resolved')
+
+        # Ambiguous revision stays needs_review
+        amb = self._grade(q, 'rip', revision='ambiguous', uncertain=True, note='划改后两处仍保留')
+        self.assertEqual(amb['verdict'], 'needs_review')
+
+    def test_pipeline_adds_initial_blank_guard_without_leaking_prompt_or_answer(self):
+        import json
+        import numpy as np
+        from core.geometry import encode
+        from core.pipeline import grade_template
+
+        page = dict(encode(np.full((500, 361, 3), 255, np.uint8)), pdf_mm=[195, 270])
+        qs = [
+            self._q(id='q1', label='1', prompt='He went on a t____ to Beijing.', answer='trip', write_box=[.35, .20, .55, .24]),
+            self._q(id='q2', label='2', prompt='There are m____ students.', answer='many', write_box=[.35, .30, .55, .34]),
+            self._q(id='q3', label='3', prompt='Open the w____ now.', answer='window', write_box=[.35, .40, .55, .44]),
+            self._q(id='q4', label='4', prompt='She likes a____ pie.', answer='apple', write_box=[.35, .50, .55, .54]),
+        ]
+        items = [
+            dict(id='q1', transcription='rip', literal_chars=list('rip'), is_blank=False, uncertain=False, answer_bbox=[.1, .17, .55, .75], note='印刷首字母t清晰，无划改'),
+            dict(id='q2', transcription='manystudents', literal_chars=list('manystudents'), is_blank=False, uncertain=False, answer_bbox=[.1, .17, .55, .75], note=''),
+            dict(id='q3', transcription='windo', literal_chars=list('windo'), is_blank=False, uncertain=False, answer_bbox=[.1, .17, .55, .75], note=''),
+            dict(id='q4', transcription='a pple', literal_chars=list('a pple'), is_blank=False, uncertain=False, answer_bbox=[.1, .17, .55, .75], note=''),
+        ]
+        def fake_model(config, prompt, pages):
+            self.assertIn('相邻印刷词', prompt)
+            for secret in ('trip', 'many', 'window', 'apple', 'Beijing', 'students'):
+                self.assertNotIn(secret, prompt)
+            return json.dumps({'items': items}), {}
+
+        with patch('core.engine.call_model', side_effect=fake_model):
+            run = grade_template({}, qs, [page], {'pages': [page], 'mapping': [1]}, [195, 270], lambda _: None)
+        verdicts = {r['id']: r['verdict'] for r in run['results']}
+        self.assertEqual(verdicts, {'q1': 'correct', 'q2': 'needs_review', 'q3': 'incorrect', 'q4': 'correct'})
+        self.assertIsNone(run['results'][0].get('revision_state'))

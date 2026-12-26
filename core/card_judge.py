@@ -45,7 +45,7 @@ def ask(config,inputs,record):
 def adjudicate(row,q,reply,paper):
     from core.layout import place_mark,review_issue
     from core.choices import choice_key,has_choice_rubric,choice_letters
-    from core.spelling import spelling_spec
+    from core.spelling import adjacent_printed_word_issue, spelling_spec
     if not isinstance(reply,dict) or reply.get('confidence')!='high':return False
     verdict=reply.get('verdict')
     answer=reply.get('answer')
@@ -65,6 +65,8 @@ def adjudicate(row,q,reply,paper):
             or verdict!=('correct' if letter==choice_key(q) else 'incorrect')):return False
     spec=spelling_spec(q)
     if spec and spec[0]:
+        if adjacent_printed_word_issue(q, answer.strip(), spec[0], spec[1]):
+            return False
         norm=lambda s:''.join(s.split()) if spec[1] else ''.join(s.split()).casefold()
         match=norm(answer) in {norm(k) for k in spec[0]}
         if (verdict!='incorrect')!=match:return False

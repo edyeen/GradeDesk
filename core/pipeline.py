@@ -13,7 +13,7 @@ from core.table_slots import literal_verdict
 from core.choices import choice_verdict,has_choice_rubric,normalize_choice_reading,is_tf_question,single_letter,choice_letters,scoring_question
 from core.answer_location import reading_window,model_candidate,print_candidate,reliable_question
 from core.reference_pair import STUDENT_REFERENCE
-from core.spelling import READ_LITERAL,spelling_spec,spelling_verdict,spelling_window
+from core.spelling import READ_LITERAL,printed_initial_suffix,spelling_spec,spelling_verdict,spelling_window
 from core.revisions import (CHOICE_REVISION_RULE,READ_REVISIONS,checked_revision,revision_state,revision_window,
                             rewrite_search_window,should_recheck)
 from core.ownership import (focused_window,neighbor_owns,isolate_short_ink,choice_location,
@@ -524,6 +524,12 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 coord+=' 仲裁图绿色框和 target_box_in_crop 标出本题原答题位。若绿框内有划掉或涂改的旧字，默认划掉的不算答案，在绿框紧邻的左、右、上、下寻找属于本题且未划掉的新答案（勿把邻题答案算作本题），并给出新答案的 final_answer_bbox。'
             slot_rule='每个独立表格格子只读该格内的手写，不得包含同一行其他格或印刷原形词。单格空白只影响本格。' if any(q.get('answer_slot') for q in group) else ''
             read_prompt=READ_LITERAL if strict else (engine.INK_READ_PROMPT if physical else engine.READ_PROMPT)
+            if strict and any(
+                printed_initial_suffix(q, key)
+                for q in group
+                for key in spelling.get(q['id'], ([], False))[0]
+            ):
+                read_prompt+=' 首字母填空题如小图边缘露出印刷首字母或相邻印刷词，不要把相邻印刷词抄入 literal_chars 和 transcription；若印刷词与手写粘连无法区分，请设 uncertain=true 并在 note 说明。'
             if not strict and any(has_choice_rubric(q) for q in group):
                 read_prompt+=' 单字母选择题只辨认最终字母，大小写、非标准笔形不算不确定。区分印刷括号与手写 C（写窄时可像左括号）；有手写但无法读清，不要判空。无法区分字母或有多个未划去的选项才标 uncertain；不要把印刷选项抄进去。'
             if strict and review_modes:
