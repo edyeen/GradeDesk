@@ -10,6 +10,10 @@ from core.regions import limit_horizontal
 
 
 READ_REVISIONS=(
+    '查看学生原卷的插入符、箭头和行间补写。指向本题且插入位置唯一时，按指向把补写并入原句，'
+    'transcription 返回完整原答，revision="inserted"，inserted_text 只抄插入片段。'
+    '不能只抄补写或猜补缺词。指向不明、可能属于邻行或教师订正时标 ambiguous。'
+    '学生明确作废、删除的部分不计入最终答案，整题作废且没有另答才标 cancelled。'
     '如发现学生划掉、擦掉或涂掉旧答案，默认被划掉/涂改的内容不算答案，'
     '先在同一题的左、右、上、下寻找没有划掉且属于本题的新答案，即使写出了原横线或括号也查找；'
     '不要把邻题作答算作本题。只转录未划掉的最终内容。'
@@ -33,10 +37,19 @@ _CROSS=re.compile(r'(?<!未)(?<!没)划[掉去除]|(?<!未)(?<!没)擦[掉去除
 
 def revision_state(t):
     kind=t.get('revision')
+    if kind=='inserted':
+        fragment=t.get('inserted_text')
+        text=(t.get('transcription') or '').strip()
+        if (not isinstance(fragment,str) or not fragment.strip() or fragment.strip()==text
+                or fragment.strip() not in text or t.get('uncertain') or t.get('is_blank')):
+            return 'ambiguous'
+        return 'inserted'
+    if kind in ('void','voided'):return 'cancelled'
     if kind in ('replaced','ambiguous','cancelled','in_place'):return kind
     # Older providers sometimes describe the correction but omit its box.
     note=' '.join(t.get(k) or '' for k in ('note','reason') if isinstance(t.get(k),str))
     if '教师' in note and not re.search(r'(?:学生|原答|旧答|最终|保留)',note):return None
+    if re.search(r'(?<!未)(?<!非)(?<!没有)作废|插入位置不明|补写归属不明',note):return 'ambiguous'
     note=re.sub(r'(?:未|没有|没)(?:被)?(?:划|擦|涂)[掉去除]','',note)
     if re.search(r'(?:首字母|单个字母|词内|单词中间|(?:first|one) letter).{0,48}(?:划|涂|改|strike|correct)',note,re.I):return 'in_place'
     if _CROSS.search(note):return 'ambiguous' if t.get('uncertain') else 'replaced'

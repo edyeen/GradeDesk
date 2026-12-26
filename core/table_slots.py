@@ -179,6 +179,8 @@ def split_comparison_rows(questions, pages, progress=lambda text: None):
                     child.update(confirmed=False,needs_context=True,
                                  context_note='已识别两个独立答题格，但原参考答案不能可靠分配到各格，请核对后填写本格答案。',
                                  combined_answer_for_review=answer)
+                    if child.get('context_status_error'):
+                        child['context_note']=child['context_status_error']+' '+child['context_note']
                 updated.append(child)
             replacements[q['id']]=updated
         out=[child for q in out for child in replacements.get(q['id'],[q])]

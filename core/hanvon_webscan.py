@@ -201,6 +201,15 @@ def _page(data, paper, index, encoded=None):
     return {'name':f'汉王扫描第 {index} 面','image':encoded or base64.b64encode(data).decode(),**info}
 
 
+def capture_webscan(settings, directory, paper, duplex, progress, cancel):
+    """Keep the scanner profile and calibration key stable across quality changes."""
+    notify = settings.get('_notify_pages')
+    if settings.get('scanner_profile') == PROFILE and settings.get('hanvon_quality') == 'software':
+        from core.scan_quality import enhanced_scan
+        return enhanced_scan(scan_web, directory, paper, duplex, progress, notify, cancel)
+    return scan_web(directory, paper, duplex, progress, notify, driver_ui=True, cancel=cancel)
+
+
 def _read_scan(ws,directory,paper,duplex,progress,notify=None,driver_ui=False,cancel=None):
     folder=Path(directory).resolve()
     device=_device(ws,cancel)
@@ -209,7 +218,10 @@ def _read_scan(ws,directory,paper,duplex,progress,notify=None,driver_ui=False,ca
                  multidoc=0,storepath=str(folder),headfile='GradeDesk')
     if driver_ui:
         command.update(showui=1,scannerdefaultsettings=1)
-        progress('请在汉王驱动选择彩色、300 DPI、实际纸型与单/双面，关闭跳过空白页。')
+        # WebScan ignores pixeltype, duplex and rotation when the TWAIN UI owns them.
+        side = '双面' if duplex else '单面正面'
+        progress(f'汉王 TWAIN · 请选择{side}、彩色、300 DPI、{paper[0]:g} × {paper[1]:g} mm，保留空白页。'
+                 '参考亮度 +15、对比度 +35、Gamma 1.20。')
     check(cancel)
     ws.send(json.dumps(command,ensure_ascii=False))
     try:
@@ -231,6 +243,15 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel):
     pages=[];paths=[];counts=[];seen=set()
     first=None
     digests=[]
+    def read_page(data, index, encoded=None):
+        page = _page(data, paper, index, encoded)
+        if command.get('showui'):
+            if page['scan_dpi'] != 300 or page['scan_policy'] == 'rescan':
+                raise ValueError(f'汉王驱动第 {index} 面为 {page["scan_px"][0]} × {page["scan_px"][1]} 像素，'
+                                 f'请在 TWAIN 中选择 300 DPI、{paper[0]:g} × {paper[1]:g} mm，并保留整张纸边。')
+            page['scan_source'] = 'Hanvon WebScan TWAIN'
+        return page
+
     activity=FeedActivity(folder,progress)
     activity.event=cancel
     activity.duplex=duplex
@@ -278,7 +299,7 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel):
         elif key in ('image','encoded'):
             encoded=value if key=='encoded' else None
             data=base64.b64decode(encoded,validate=True) if encoded is not None else value
-            pages.append(_page(data,paper,len(pages)+1,encoded))
+            pages.append(read_page(data,len(pages)+1,encoded))
             digests.append(hashlib.sha256(data).digest())
             del data
             activity.record("received",len(pages))
@@ -300,7 +321,7 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel):
             raise ValueError('扫描文件不在本次临时目录中或文件过大。')
         data=path.read_bytes()
         if i>len(digests):
-            pages.append(_page(data,paper,i))
+            pages.append(read_page(data,i))
             if notify:notify(pages)
         elif hashlib.sha256(data).digest()!=digests[i-1]:
             raise ValueError('回传图像与落盘文件顺序或内容不一致，已停止导入。')

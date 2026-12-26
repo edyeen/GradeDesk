@@ -8,8 +8,7 @@ from pathlib import Path
 import re
 
 from core.batching import latest_runs
-from core.layout import output_issue
-from core.project_stats import _cell
+from core.project_stats import _cell, check_batch_class, confirmed_student_id, score_issue
 from core.project_store import project_id
 from core.learning_atoms import analyze_spelling_error, atom_evidence
 
@@ -45,6 +44,7 @@ def initial_spelling(q):
 
 
 def assignment_snapshot(project,batch,classroom,name,day):
+    check_batch_class(batch,classroom)
     name=name.strip()
     if not name:raise ValueError('请输入作业名称。')
     try:day=date.fromisoformat(day.strip()).isoformat()
@@ -61,25 +61,26 @@ def assignment_snapshot(project,batch,classroom,name,day):
     runs=latest_runs(project,bid)
     for index,sub in enumerate(project['submissions']):
         if sub.get('batch_id')!=bid or sub.get('excluded'):continue
-        student=sub.get('student_id')
+        student=confirmed_student_id(sub)
         if student not in roster:
             counts['unbound']+=1
+            if sub.get('student_id') in roster:counts['unconfirmed']+=1
             continue
         if student in seen:raise ValueError('同一学生有多份卷，请先更正配对。')
         seen.add(student)
         run=runs.get(index,{})
-        for r in run.get('results',()):
-            if r['id'] not in questions or output_issue(r):continue
-            i,q=questions[r['id']]
-            if q.get('page')!=r.get('page') or q.get('page') not in sub['mapping']:continue
+        results={r['id']:r for r in run.get('results',())}
+        for qid,(i,q) in questions.items():
+            r=results.get(qid)
+            if score_issue(q,r,run,sub):
+                counts['pending']+=1
+                continue
             row={'student_id':student,'student_name':roster[student],'question_id':r['id'],'ordinal':i,
                  'question_type':q.get('type') or '未标题型','prompt':q.get('prompt') or '',
                  'expected':q.get('answer') or '','transcription':r.get('transcription') or '',
                  'is_blank':int(bool(r.get('is_blank'))),'verdict':r['verdict'],'error_tag':initial_error_tag(q,r)}
             row['atom_evidence']=atom_evidence(q,row,spelling=row['error_tag']==SPELLING or initial_spelling(q))
             rows.append(row)
-        counts['pending']+=max(0,sum(q.get('page') in sub['mapping'] for _,q in questions.values())
-                                  - sum(r['student_id']==student for r in rows))
     return assignment,rows,counts
 
 

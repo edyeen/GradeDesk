@@ -158,6 +158,8 @@ export interface EquipmentConfig {
 export interface MarkOptions {
   wrong: 'circle' | 'cross';
   hide_correct: boolean;
+  placement?: string;
+  sizing?: string;
   check_pct?: number;
   wrong_pct?: number;
   tick?: string;
@@ -241,6 +243,65 @@ export interface RosterPreviewResponse {
   class_id: string;
   class_name: string;
   sheets: RosterSheetPreview[];
+}
+
+export interface BatchImportSampleStudent {
+  number: string;
+  name: string;
+}
+
+export interface BatchImportSheetPreview {
+  sheet_name: string;
+  class_name: string;
+  status: 'ready' | 'skipped' | 'error';
+  action: 'create' | 'update' | 'skip' | 'error';
+  existing_class_id: string | null;
+  existing_class_name: string | null;
+  existing_student_count: number;
+  count: number;
+  samples: BatchImportSampleStudent[];
+  source_columns: string[];
+  duplicates_removed: number;
+  conflicts: RosterConflict[];
+  reason: string | null;
+}
+
+export interface BatchImportPreviewSummary {
+  total_sheets: number;
+  ready_count: number;
+  create_count: number;
+  update_count: number;
+  skipped_count: number;
+  error_count: number;
+  conflict_sheets: number;
+  total_students: number;
+}
+
+export interface BatchImportPreviewResponse {
+  preview_id: string;
+  path: string;
+  sheets: BatchImportSheetPreview[];
+  summary: BatchImportPreviewSummary;
+}
+
+export interface BatchImportedClassItem {
+  id: string;
+  name: string;
+  sheet: string;
+  action: 'created' | 'updated';
+  count: number;
+  duplicates_removed: number;
+  source_columns: string[];
+  conflicts: RosterConflict[];
+}
+
+export interface BatchImportClassesResponse {
+  imported: BatchImportedClassItem[];
+  created_count: number;
+  updated_count: number;
+  total_students: number;
+  duplicates_removed: number;
+  classes: Classroom[];
 }
 
 export interface Student {
@@ -386,6 +447,8 @@ export interface LayoutIssue {
 }
 
 export interface QuestionsState {
+  layout_token: string;
+  regrade_batches?: {id:string; name:string; mode:'precise'|'fast'; question_ids:string[]}[];
   items: QuestionItem[];
   blank_count: number;
   layout_approved: boolean;
@@ -414,6 +477,7 @@ export interface PendingScanState {
 }
 
 export interface SubmissionSummary {
+  sheet_id?: string;
   index: number;
   sheet_no: number;
   name: string;
@@ -488,6 +552,7 @@ export interface ReviewItem {
   position_pending: boolean;
   geometry_review: boolean;
   geometry_note: string;
+  symbol?: {box: NormBox; paper: number[]; paths: number[][][]; circle: boolean} | null;
   mark_box: NormBox | null;
   check_style: string;
   reading_summary: string;
@@ -538,6 +603,7 @@ export interface ReviewRunDetail {
 // ── Step 5: Print, Reports & Learning ──
 
 export interface PrintFaceStatus {
+  student_scan?: boolean;
   side: number;
   label: string;
   ready: boolean;

@@ -36,8 +36,9 @@ from core.regrade import reconcile_teacher_transcription, reshape_mark_for_verdi
 from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
 from core.scorecard import render as render_scorecard
-from core.stat_sheet import ReportOptions, write_report
-from core.report_background import aligned_candidates, needs_background, report_templates
+from core.stat_sheet import ReportOptions, blank_overrides, report_pdf, write_report
+from core.report_background import aligned_candidates, requires_review, report_templates
+from server.report_preview import ReportPreview, report_signature
 from server.workflow_ops import _checkpoint
 
 
@@ -73,7 +74,9 @@ def _review_token(session, run, row):
 
 
 def _enrich_row(session, run, row, question, original):
+    from core.marks import review_symbol
     init_mark(row, question)
+    paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
     side = row.get('page', 1)
     aligned = bool(run.get('review_pages', {}).get(str(side)))
     crop_rect, target_box = crop_boxes(run, row, question or {}, aligned)
@@ -96,6 +99,7 @@ def _enrich_row(session, run, row, question, original):
         'geometry_review': bool(row.get('geometry_review', False)),
         'geometry_note': row.get('geometry_note') or '',
         'mark_box': row.get('mark_box'),
+        'symbol': review_symbol(row,question,session.mark_options,paper),
         'check_style': row.get('check_style') or '轻快勾',
         'reading_summary': _reading_text(run, row, original),
         'crop_rect': crop_rect,
@@ -311,6 +315,8 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if 'check_style' in payload and payload['check_style']:
             row['check_style'] = str(payload['check_style'])
         position_confirmed = False
+        if payload.get('confirm_position') and row.get('position_pending') and 'mark_box' not in payload and not valid_box(row.get('answer_bbox')):
+            raise ValueError('请先点击原卷上的实际批注位置。')
         if 'mark_box' in payload:
             box = payload['mark_box']
             if not valid_box(box):
@@ -357,7 +363,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row['reviewed'] = False
             row.pop('auto_approved', None)
         elif teacher_decided:
-            if row.get('verdict') in DECIDED and valid_box(row.get('mark_box')) and not row.get('region_stale'):
+            if row.get('verdict') in DECIDED and valid_box(row.get('mark_box')) and not row.get('region_stale') and not row.get('position_pending') and not row.get('geometry_review'):
                 row['position_pending'] = False
                 row['geometry_review'] = False
                 row['reviewed'] = True
@@ -479,7 +485,9 @@ def _face_plan_for_batch(session, batch_id: str, side: int, *, reverse: bool = F
     plan = print_plan(session.project, batch_id, side, reverse=reverse, require_calibration=False,
                       sheet_numbers=numbers, skip_teacher=True)
     options = mark_options(session.mark_options)
-    return [dict(item, marks=options) for item in plan]
+    from core.marks import output_rows
+    paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
+    return [dict(item, marks=options,rows=output_rows(item['rows'],session.project,options,paper)) for item in plan]
 
 
 def get_print_state(session, batch_id: str | None = None):
@@ -509,12 +517,14 @@ def get_print_state(session, batch_id: str | None = None):
                     (s['mapping'] for s in sheets if s.get('mapping')), side_list)
             for side in side_list:
                 ready = False
+                per_sheet = False
                 reason = ''
                 count = 0
                 try:
                     plan = _face_plan_for_batch(session, chosen_id, side)
                     ready = bool(plan)
                     count = len(plan)
+                    per_sheet = ready and all(item.get('student_scan') for item in plan)
                 except ValueError as exc:
                     reason = str(exc)
                 cal_src, cal_val = calibration_source(dev, side, paper)
@@ -522,6 +532,7 @@ def get_print_state(session, batch_id: str | None = None):
                     'side': side,
                     'label': f'第 {side} 页' if chosen_batch.get('booklet') else '正面' if side == 1 else '背面',
                     'ready': ready,
+                    'student_scan': per_sheet,
                     'reason': reason,
                     'count': count,
                     'offset': list(offset_for(session.project, chosen_id, side)),
@@ -573,7 +584,7 @@ def get_print_state(session, batch_id: str | None = None):
             'printable': printable,
             'omitted': omitted,
             'swapped': swapped,
-            'needs_report_background': any(needs_background(t) for t in session.project.get('blank', [])),
+            'needs_report_background': any(requires_review(t) for t in session.project.get('blank', [])),
             'position_confirmed': print_position_confirmed(printer_name, paper) if printer_name else False,
             'faces': faces,
             'stats': stats,
@@ -658,6 +669,23 @@ def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = T
             return _submit_project_task(session, tasks, 'export_digital', render)
     with session.project_operation():
         return render(lambda *_: None, Event())
+
+
+def first_sheet_proof(session, batch_id, side, numbers, reverse):
+    import base64
+    from core.print_output import proof_png
+    from core.print_reframe import print_frames
+    with session.project_operation():
+        with session._lock:
+            item = _face_plan_for_batch(session, batch_id, side, numbers=numbers, reverse=reverse)[0]
+            paper = session.project['settings'].get('paper') or session.equipment['paper']
+            xy = offset_for(session.project, batch_id, side)
+            correction = saved_calibration(_device_settings(session), side, paper)
+            frame = print_frames(session.project, batch_id, side).get(item['paper_id'], {})
+            edges = frame.get('crop_mm') if item['student_scan'] else None
+        png = proof_png(item, side, paper, xy, correction, edges or (0, 0, 0, 0))
+        return {'sheet_no': item['sheet_no'], 'image': base64.b64encode(png).decode('ascii'),
+                'crop_mm': edges, 'calibrated': correction is not None}
 
 
 def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str | None = None,
@@ -903,61 +931,90 @@ def _report_scope(project, batch_id, batch_ids):
     return requested, '、'.join(labels[bid] for bid in requested)
 
 
-def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None, batch_ids=None,
-                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False, attendance=False, blank_path=None, preview_id=None):
-    if action not in ('preview', 'export', 'print'):
-        raise ValueError('不支持的讲评卷操作。')
-    options = ReportOptions(answers=answers, rates=rates, summary=summary,choices=choices,attendance=attendance)
-    with session._lock:
-        scope, name = _report_scope(session.project, batch_id, batch_ids)
-        stats = project_statistics(session.project, scope, name)
-        if attendance:
-            from core.project_stats import attendance_summary
-            stats['attendance']=attendance_summary(session.project,session.class_register.list(include_archived=True),scope)
-        templates = copy.deepcopy(session.project.get('blank', []))
-        if not templates:
-            raise ValueError('当前项目还没有空白试题页。')
-        needs_check = any(needs_background(t) for t in templates)
-        version = (session.project_generation, session.project.get('revision'), blank_path)
-        checked = needs_check or bool(blank_path)
-        if checked and action != 'preview':
-            cached = getattr(session, '_report_preview', None)
-            if not cached or cached[:2] != (version, preview_id):
-                raise ValueError('请先预览讲评卷，确认底图没有残留学生姓名或笔迹。')
-            templates = cached[2]
-        samples = aligned_candidates(session.project) if needs_check and not blank_path and action == 'preview' else None
-        paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        dev = _device_settings(session)
+def _report_inputs(session, batch_id, batch_ids, options, blank_path):
+    project = session.project
+    scope, name = _report_scope(project, batch_id, batch_ids)
+    stats = project_statistics(project, scope, name)
+    if options.attendance:
+        from core.project_stats import attendance_summary
+        stats['attendance'] = attendance_summary(project, session.class_register.list(include_archived=True), scope)
+    templates = project.get('blank', [])
+    if not templates:
+        raise ValueError('当前项目还没有空白试题页。')
+    paper = (project.get('settings') or {}).get('paper') or session.equipment['paper']
+    checked = blank_path or any(requires_review(t) for t in templates)
+    signature = report_signature(session, _active_runs(session), scope, stats, paper, options, blank_path) if checked else None
+    return signature, templates, stats, paper
 
+
+def _report_target(action, path, blank_path):
     if action == 'export':
         if not path:
             raise ValueError('请选择讲评卷保存路径。')
         target = Path(path).expanduser()
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if blank_path and (Path(blank_path).resolve() == target.resolve()
+                           or (target.exists() and target.samefile(blank_path))):
+            raise ValueError('请选择其他导出文件名，不能覆盖空白稿。')
     else:
-        folder = default_print_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f'GradeDesk_讲评卷_{uuid.uuid4().hex[:8]}.pdf'
+        target = default_print_dir() / f'GradeDesk_讲评卷_{uuid.uuid4().hex[:8]}.pdf'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
 
-    if blank_path and Path(blank_path).resolve() == target.resolve():
-        raise ValueError('请选择其他导出文件名，不能覆盖空白稿。')
-    if samples is not None:
-        templates = report_templates(templates, samples)
-    overrides = None
-    if blank_path:
-        from core.stat_sheet import blank_overrides
-        overrides = blank_overrides(templates, blank_path, stats['items']) if action == 'preview' else cached[3]
-    detail = write_report(target, templates, stats, paper, options, prepared=overrides)
-    detail['background'] = 'file' if blank_path else 'consensus' if needs_check else 'original'
-    if action == 'preview':
-        if checked:
-            with session._lock:
-                if version[:2] != (session.project_generation, session.project.get('revision')):
-                    raise ValueError('作业已经更换，请重新预览。')
-                detail['preview_id'] = uuid.uuid4().hex
-                session._report_preview = (version, detail['preview_id'], templates, overrides)
-        open_path(target)
-    elif action == 'print':
+
+def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None, batch_ids=None,
+                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False, attendance=False, blank_path=None, preview_id=None):
+    if action not in ('preview', 'export', 'print'):
+        raise ValueError('不支持的讲评卷操作。')
+    options = ReportOptions(answers=answers, rates=rates, summary=summary, choices=choices, attendance=attendance)
+    inputs = (session, batch_id, batch_ids, options, blank_path)
+    with session._lock:
+        previous = getattr(session, '_report_preview', None)
+        # Invalidate an earlier review immediately, even if the new source fails to load.
+        session._report_preview = None
+        signature, templates, stats, paper = _report_inputs(*inputs)
+        dev = {**session.project.get('settings', {}), **session.local_preferences.devices}
+        if preview_id is not None or (signature and action != 'preview'):
+            if not signature or not isinstance(previous, ReportPreview):
+                raise ValueError('请先预览讲评卷，逐页确认没有残留学生姓名或笔迹。')
+            previous.confirm(signature, preview_id, action)
+            if action != 'preview':
+                target = _report_target(action, path, blank_path)
+                target.write_bytes(previous.pdf)
+                detail = previous.detail
+        else:
+            previous = None
+            templates, stats, paper = copy.deepcopy((templates, stats, paper))
+            if signature and not blank_path:
+                samples = aligned_candidates(session.project)
+        if signature and action == 'preview':
+            # Rendering may take time. A concurrent request must supersede this one.
+            request = object()
+            session._report_preview = request
+
+    if not signature:
+        target = _report_target(action, path, blank_path)
+        detail = write_report(target, templates, stats, paper, options)
+        detail['background'] = 'original'
+        if action == 'preview':
+            open_path(target)
+    elif action == 'preview':
+        if previous is None:
+            overrides = None
+            if blank_path:
+                overrides = blank_overrides(templates, blank_path, stats['items'])
+            else:
+                templates = report_templates(templates, samples)
+            pdf, detail = report_pdf(templates, stats, paper, options, overrides)
+            detail['background'] = 'file' if blank_path else 'consensus'
+            previous = ReportPreview(signature, pdf, detail)
+        result = previous.next_page()
+        with session._lock:
+            if session._report_preview is not request or _report_inputs(*inputs)[0] != signature:
+                raise ValueError('讲评卷来源或内容已变，请重新预览。')
+            session._report_preview = previous
+        return result
+
+    if action == 'print':
         size = detail.get('paper') or paper
         print_pdf(dev.get('print_exe', ''), dev.get('printer_name', ''), target, size)
     return {'path': str(target), 'detail': detail}
@@ -1025,11 +1082,14 @@ def archive_batch_to_learning(session, *, batch_id: str, name: str | None = None
         assignment_day = (day or date.today().isoformat()).strip()
         assignment, rows, counts = assignment_snapshot(session.project, batch, room, assignment_name, assignment_day)
         if not rows:
+            if counts['unconfirmed']:
+                raise ValueError(f"有 {counts['unconfirmed']} 份试卷尚未确认归属，请到第 3 步核对并保存名单配对后再归档。")
             raise ValueError('没有可归档的已核对且已配对学生的批改记录。')
         saved = session.class_register.archive_batch(assignment, batch_id, rows)
         return {
             'saved_rows': saved,
             'unbound': counts.get('unbound', 0),
+            'unconfirmed': counts.get('unconfirmed', 0),
             'pending': counts.get('pending', 0),
             'assignment': assignment,
         }
@@ -1087,11 +1147,11 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     return {'path': str(target)}
 
 
-def paper_setup(session,action,side,path,batch_id):
+def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers='', fixed_origin=False):
     from core.paper_setup import make_sheet,read_calibration,profile
     from core.engine import load_pages
-    from core.print_reframe import batch_frame,batch_sheets,update_print_frames
-    if side not in (1,2):
+    from core.print_reframe import batch_frame,batch_sheets,update_print_frames,match_student_sheets
+    if action != 'student' and side not in (1,2):
         raise ValueError('请选择正面或背面。')
     with session._lock:
         project=session.project
@@ -1105,6 +1165,11 @@ def paper_setup(session,action,side,path,batch_id):
             profile(dev,0,paper,values)
             project['settings'].setdefault('print_geometry',{}).pop(str(side),None)
             message='已保存本机校准，上下偏差（毫米） '+str(values[:4])
+        elif action=='student' and batch_id:
+            if not 1 <= side <= len(project['blank']):
+                raise ValueError('找不到本面模板，请核对批次和页码。')
+            count=match_student_sheets(project,batch_id,side,paper,crop_mm=crop_mm,numbers=numbers,fixed_origin=fixed_origin)
+            message=f'已按 {count} 张学生原卷逐张定位，批改和复核结果均保留。请先按实际大小试印首张。'
         elif action in ('match','reset') and batch_id:
             frame=batch_frame(project,batch_id,side,paper) if action=='match' else None
             update_print_frames(project,batch_id,side,list(batch_sheets(project,batch_id,side)),frame)

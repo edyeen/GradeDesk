@@ -2,13 +2,19 @@
 
 from contextlib import closing
 import csv
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import sys
 import unicodedata
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 
 def register_path():
@@ -101,6 +107,116 @@ class ClassRegister:
                                    json.dumps(classroom['students'], ensure_ascii=False)))
             if result.rowcount != 1:
                 raise ValueError('班级名单已在其他窗口更新。请刷新后重试。')
+
+    def batch_import_classes(self, entries, *, allow_conflicts=False):
+        """Atomically create or update multiple classes and import their rosters."""
+        if not entries:
+            raise ValueError('没有可导入的班级工作表。')
+        try:
+            with closing(self.connect()) as conn, conn:
+                conn.execute('BEGIN IMMEDIATE')
+                existing_rows = conn.execute('SELECT id, name, archived, students FROM classes').fetchall()
+                existing_by_key = {
+                    sqlite_nocase_key(row['name']): {
+                        **dict(row),
+                        'students': json.loads(row['students']),
+                    }
+                    for row in existing_rows
+                }
+                seen_keys = {}
+                prepared = []
+                conflict_details = []
+                for entry in entries:
+                    sheet_name = str(entry.get('sheet_name') or entry.get('class_name') or '').strip()
+                    raw_name = entry.get('class_name') if entry.get('class_name') is not None else sheet_name
+                    class_name = str(raw_name).strip()
+                    if not class_name:
+                        raise ValueError('班级名称不能为空。')
+                    key = sqlite_nocase_key(class_name)
+                    if key in seen_keys:
+                        raise ValueError(f'批量导入中包含重复的班级名称：「{class_name}」与「{seen_keys[key]}」。')
+                    seen_keys[key] = sheet_name or class_name
+                    raw_incoming = list(entry.get('students') or ())
+                    incoming, _ = summarize_roster_rows(raw_incoming)
+                    if not incoming:
+                        raise ValueError(f'工作表「{sheet_name or class_name}」没有可导入的学生。')
+                    seen_numbers = set()
+                    for student in incoming:
+                        number = student['number']
+                        if number:
+                            number_key = unicodedata.normalize('NFKC', number).casefold()
+                            if number_key in seen_numbers:
+                                raise ValueError(f'工作表「{sheet_name or class_name}」存在重复学号：{number}')
+                            seen_numbers.add(number_key)
+                    existing = existing_by_key.get(key)
+                    # Check planned imports against the locked rows before reconciling any IDs.
+                    # Legacy callers can still submit raw rows without a preview.
+                    if 'action' in entry or 'existing_class_id' in entry:
+                        _check_batch_target(entry, existing)
+                    if existing and existing['archived']:
+                        raise ValueError(
+                            f'已有同名的已归档班级「{existing["name"]}」，请先恢复该班级或修改工作表名称。'
+                        )
+                    if existing:
+                        previous = existing['students']
+                        conflicts = roster_number_conflicts(previous, incoming)
+                        if conflicts and not allow_conflicts:
+                            sample = '、'.join(
+                                f"{c['number']}号（原：{c['previous_name']} → 新：{c['incoming_name']}）"
+                                for c in conflicts[:3]
+                            )
+                            extra = f' 等共 {len(conflicts)} 处' if len(conflicts) > 3 else ''
+                            conflict_details.append(f'「{existing["name"]}」：{sample}{extra}')
+                        prepared.append((entry, class_name, existing, previous, incoming, conflicts))
+                    else:
+                        prepared.append((entry, class_name, None, [], incoming, []))
+
+                if conflict_details:
+                    raise ValueError(
+                        '以下班级存在学号冲突：' + '；'.join(conflict_details)
+                        + '。已阻止导入以防止成绩归档错配，请核对工作表与班级是否对应。'
+                    )
+
+                results = []
+                for entry, class_name, existing, previous, incoming, conflicts in prepared:
+                    merged = reconcile_students(previous, incoming)
+                    payload = json.dumps(merged, ensure_ascii=False)
+                    if existing:
+                        updated = conn.execute(
+                            'UPDATE classes SET students=? WHERE id=? AND archived=0',
+                            (payload, existing['id']),
+                        )
+                        if updated.rowcount != 1:
+                            raise ValueError(f'班级「{existing["name"]}」状态已变更，请刷新后重试。')
+                        results.append({
+                            'id': existing['id'],
+                            'name': existing['name'],
+                            'sheet': entry.get('sheet_name') or existing['name'],
+                            'action': 'updated',
+                            'count': len(merged),
+                            'duplicates_removed': int(entry.get('duplicates_removed', 0)),
+                            'source_columns': list(entry.get('source_columns', ())),
+                            'conflicts': conflicts,
+                        })
+                    else:
+                        class_id = uuid.uuid4().hex
+                        conn.execute(
+                            'INSERT INTO classes(id,name,archived,students) VALUES (?,?,0,?)',
+                            (class_id, class_name, payload),
+                        )
+                        results.append({
+                            'id': class_id,
+                            'name': class_name,
+                            'sheet': entry.get('sheet_name') or class_name,
+                            'action': 'created',
+                            'count': len(merged),
+                            'duplicates_removed': int(entry.get('duplicates_removed', 0)),
+                            'source_columns': list(entry.get('source_columns', ())),
+                            'conflicts': [],
+                        })
+                return results
+        except sqlite3.IntegrityError as exc:
+            raise ValueError('批量导入时检测到同名班级冲突（包括已归档班级），请刷新后重试。') from exc
 
     def archive_batch(self, assignment, batch_id, rows):
         """Replace a batch snapshot and preserve confirmed tags on unchanged answers."""
@@ -213,7 +329,16 @@ def pair_in_order(papers,students,missing,choices):
 
 
 NAME_HEADERS = {'姓名', '学生姓名', '名字', 'name', 'studentname'}
-NUMBER_HEADERS = {'学号', '学生学号', '学生编号', '编号', '序号', '座号', 'studentid', 'number'}
+EXPLICIT_NUMBER_HEADERS = {'学号', '学生学号', '学生编号', 'studentid', 'studentno', 'studentnumber'}
+NUMBER_HEADERS = EXPLICIT_NUMBER_HEADERS | {'编号', '序号', '座号', '考号', '学籍号', 'number'}
+INSTRUCTION_SHEET_NAMES = frozenset({
+    '填写说明', '说明', '使用说明', '导入说明', '注意事项', '模板说明', 'readme', 'instructions',
+})
+
+
+def sqlite_nocase_key(name):
+    """Match SQLite's ASCII COLLATE NOCASE comparison for trimmed class names."""
+    return ''.join(ch.lower() if 'A' <= ch <= 'Z' else ch for ch in str(name or '').strip())
 
 
 def normalize_student_name(value):
@@ -288,22 +413,35 @@ def roster_rows_with_summary(rows):
         name_cols = [i for i, label in enumerate(labels) if label in NAME_HEADERS]
         if name_cols:
             number_cols = [i for i, label in enumerate(labels) if label in NUMBER_HEADERS]
+            explicit_number_cols = [i for i in number_cols if labels[i] in EXPLICIT_NUMBER_HEADERS]
             break
     else:
         raise ValueError('没有找到「姓名」列。请选正确的工作表或用导入模板。')
 
+    effective_number_cols = (
+        explicit_number_cols
+        if explicit_number_cols and len(explicit_number_cols) >= len(name_cols)
+        else number_cols
+    )
+
     # Keep complete side-by-side pairs together in either header order.
-    pairs = list(zip(name_cols, number_cols))
-    if len(name_cols) == len(number_cols) and all(max(a) < min(b) for a, b in zip(pairs, pairs[1:])):
+    pairs = list(zip(name_cols, effective_number_cols))
+    if len(name_cols) == len(effective_number_cols) and all(max(a) < min(b) for a, b in zip(pairs, pairs[1:])):
         number_for_name = dict(pairs)
     else:
-        # Some groups have names only. Prefer the nearest name, then the
-        # usual number-before-name order if the distances are equal.
+        # Some groups have names only, or mix explicit student IDs with generic row numbers.
+        # Prefer explicit student-ID headers, then nearest column, then number-before-name order.
         number_for_name = {}
-        for number_col in number_cols:
+        explicit_set = set(explicit_number_cols)
+        for number_col in effective_number_cols:
             nearest = min(name_cols, key=lambda col: (abs(col - number_col), col < number_col))
             current = number_for_name.get(nearest)
-            if current is None or abs(nearest - number_col) < abs(nearest - current):
+            candidate_rank = (0 if number_col in explicit_set else 1, abs(nearest - number_col), nearest < number_col)
+            current_rank = (
+                (0 if current in explicit_set else 1, abs(nearest - current), nearest < current)
+                if current is not None else None
+            )
+            if current_rank is None or candidate_rank < current_rank:
                 number_for_name[nearest] = number_col
 
     incoming = []
@@ -346,7 +484,8 @@ def roster_rows_with_summary(rows):
 
 def read_roster(path):
     path = Path(path)
-    if path.suffix.lower() == '.csv':
+    suffix = path.suffix.lower()
+    if suffix == '.csv':
         raw = path.read_bytes()
         for encoding in ('utf-8-sig', 'gb18030'):
             try:
@@ -357,28 +496,327 @@ def read_roster(path):
         else:
             raise ValueError('无法识别 CSV 编码。请另存为 CSV UTF-8。')
         return {path.stem: list(csv.reader(text.splitlines(keepends=True)))}
+    if suffix == '.xls':
+        raise ValueError('暂不支持旧版 .xls 格式，请先在 Excel 或 WPS 中另存为 .xlsx 后重新导入。')
 
     from openpyxl import load_workbook
-    with path.open('rb') as file:
-        book = load_workbook(file, read_only=True)
+    from openpyxl.utils.exceptions import InvalidFileException
+    try:
+        with path.open('rb') as file:
+            book = load_workbook(file, read_only=True)
+            try:
+                sheets = {}
+                for sheet in book.worksheets:
+                    if sheet.sheet_state != 'visible':
+                        continue
+                    rows = []
+                    for row in sheet.iter_rows(max_col=min(sheet.max_column or 64, 64)):
+                        values = []
+                        for cell in row:
+                            value = cell.value
+                            if isinstance(value, int) and not isinstance(value, bool) and re.fullmatch('0+', cell.number_format or ''):
+                                value = str(value).zfill(len(cell.number_format))
+                            values.append(value)
+                        rows.append(values)
+                    sheets[sheet.title] = rows
+                return sheets
+            finally:
+                book.close()
+    except (zipfile.BadZipFile, InvalidFileException, KeyError, ET.ParseError) as exc:
+        raise ValueError('无法读取 Excel 文件，请确认文件为未损坏的 .xlsx 工作簿。') from exc
+
+
+def roster_template_path():
+    """Locate the bundled roster-template.xlsx in both source and frozen modes."""
+    meipass = getattr(sys, '_MEIPASS', None)
+    candidates = []
+    if meipass:
+        candidates.append(Path(meipass) / 'assets' / 'roster-template.xlsx')
+    candidates.append(Path(__file__).resolve().parents[1] / 'assets' / 'roster-template.xlsx')
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[-1]
+
+
+def build_roster_template_workbook():
+    """Build the unified Excel roster import template (single-class and multi-sheet batch)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    book = Workbook()
+    roster = book.active
+    roster.title = '名单'
+    roster.freeze_panes = 'A2'
+    roster.column_dimensions['A'].width = 22
+    roster.column_dimensions['B'].width = 28
+    bold = Font(bold=True)
+    roster['A1'] = '学号'
+    roster['A1'].font = bold
+    roster['B1'] = '姓名'
+    roster['B1'].font = bold
+    for row_index in range(2, 102):
+        roster.cell(row=row_index, column=1).number_format = '@'
+        roster.cell(row=row_index, column=2).number_format = '@'
+
+    guide = book.create_sheet('填写说明')
+    guide.column_dimensions['A'].width = 78
+    instructions = (
+        '纸羽 · GradeDesk 班级学生名单导入模板',
+        '1. 每行填写一位学生：姓名必填，学号选填（已设为文本格式，支持 001 等前导零）。',
+        '2. 同班学号须唯一；重名学生建议填写不同学号以便区分。',
+        '3. 多班批量导入：将「名单」重命名为班级名称（如「五年级1班」），右键复制该工作表以增加更多班级（每个工作表对应一个班级），再在班级管理点击「批量导入班级」。',
+        '4. 单班导入：直接在「名单」页填写后，在班级管理中选中目标班级点击「导入 Excel / CSV」。',
+        '5. 导入前可预览每个工作表对应的班级与名单；「填写说明」工作表在批量导入时会自动跳过。',
+    )
+    for row_index, text in enumerate(instructions, 1):
+        cell = guide.cell(row=row_index, column=1, value=text)
+        if row_index == 1:
+            cell.font = bold
+    return book
+
+
+def write_roster_template(target):
+    """Write the unified Excel roster template to target path (appending .xlsx if needed)."""
+    out = Path(target).expanduser()
+    if out.suffix.lower() != '.xlsx':
+        out = Path(f'{out}.xlsx')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    source = roster_template_path()
+    if source.is_file():
+        if source.resolve() != out.resolve():
+            shutil.copyfile(source, out)
+    else:
+        book = build_roster_template_workbook()
         try:
-            sheets = {}
-            for sheet in book.worksheets:
-                if sheet.sheet_state != 'visible':
-                    continue
-                rows = []
-                for row in sheet.iter_rows(max_col=min(sheet.max_column or 64, 64)):
-                    values = []
-                    for cell in row:
-                        value = cell.value
-                        if isinstance(value, int) and not isinstance(value, bool) and re.fullmatch('0+', cell.number_format or ''):
-                            value = str(value).zfill(len(cell.number_format))
-                        values.append(value)
-                    rows.append(values)
-                sheets[sheet.title] = rows
-            return sheets
+            book.save(out)
         finally:
             book.close()
+    return out
+
+
+def roster_template_bytes():
+    """Return the unified Excel roster template bytes for HTTP download."""
+    source = roster_template_path()
+    if source.is_file():
+        return source.read_bytes()
+    book = build_roster_template_workbook()
+    buffer = io.BytesIO()
+    try:
+        book.save(buffer)
+    finally:
+        book.close()
+    return buffer.getvalue()
+
+
+def _sheet_has_content(rows):
+    return any(cell_text(value) for row in rows for value in row)
+
+
+def _roster_digest(students):
+    # Preserve student IDs, row order and namesakes without duplicating the previous roster in the plan.
+    raw = json.dumps(students, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _check_batch_target(entry, current):
+    if entry.get('action') == 'create' and current is None and entry.get('existing_class_id') is None:
+        return
+    if (entry.get('action') == 'update' and current and not current['archived']
+            and current['id'] == entry.get('existing_class_id')
+            and current['name'] == entry.get('existing_class_name')
+            and _roster_digest(current['students']) == entry.get('_roster_digest')):
+        return
+    name = entry.get('class_name') or entry.get('sheet_name')
+    raise ValueError(f'班级「{name}」或名单在预览后发生变化，请重新预览。整批未导入。')
+
+
+def plan_batch_class_import(sheets, existing_classes):
+    """Inspect all visible sheets and plan batch class creation / roster updates."""
+    existing_by_key = {
+        sqlite_nocase_key(item.get('name', '')): item
+        for item in existing_classes
+    }
+    seen_keys = {}
+    planned = []
+
+    for sheet_name, raw_rows in sheets.items():
+        class_name = str(sheet_name or '').strip()
+        try:
+            parsed_details = roster_rows_with_summary(raw_rows)
+        except ValueError as exc:
+            message = str(exc)
+            if not _sheet_has_content(raw_rows):
+                planned.append({
+                    'sheet_name': sheet_name,
+                    'class_name': class_name,
+                    'status': 'skipped',
+                    'action': 'skip',
+                    'existing_class_id': None,
+                    'existing_class_name': None,
+                    'existing_student_count': 0,
+                    'count': 0,
+                    'students': [],
+                    'samples': [],
+                    'source_columns': [],
+                    'duplicates_removed': 0,
+                    'conflicts': [],
+                    'reason': '空白工作表，已自动忽略',
+                })
+            elif '没有找到学生' in message:
+                planned.append({
+                    'sheet_name': sheet_name,
+                    'class_name': class_name,
+                    'status': 'skipped',
+                    'action': 'skip',
+                    'existing_class_id': None,
+                    'existing_class_name': None,
+                    'existing_student_count': 0,
+                    'count': 0,
+                    'students': [],
+                    'samples': [],
+                    'source_columns': [],
+                    'duplicates_removed': 0,
+                    'conflicts': [],
+                    'reason': '表头下暂无学生数据，已自动忽略',
+                })
+            elif '没有找到「姓名」列' in message and clean_header(sheet_name) in INSTRUCTION_SHEET_NAMES:
+                planned.append({
+                    'sheet_name': sheet_name,
+                    'class_name': class_name,
+                    'status': 'skipped',
+                    'action': 'skip',
+                    'existing_class_id': None,
+                    'existing_class_name': None,
+                    'existing_student_count': 0,
+                    'count': 0,
+                    'students': [],
+                    'samples': [],
+                    'source_columns': [],
+                    'duplicates_removed': 0,
+                    'conflicts': [],
+                    'reason': '说明工作表，已自动忽略',
+                })
+            else:
+                planned.append({
+                    'sheet_name': sheet_name,
+                    'class_name': class_name,
+                    'status': 'error',
+                    'action': 'error',
+                    'existing_class_id': None,
+                    'existing_class_name': None,
+                    'existing_student_count': 0,
+                    'count': 0,
+                    'students': [],
+                    'samples': [],
+                    'source_columns': [],
+                    'duplicates_removed': 0,
+                    'conflicts': [],
+                    'reason': message,
+                })
+            continue
+
+        students = parsed_details['students']
+        samples = [{'number': s['number'], 'name': s['name']} for s in students[:5]]
+        if not class_name:
+            planned.append({
+                'sheet_name': sheet_name,
+                'class_name': class_name,
+                'status': 'error',
+                'action': 'error',
+                'existing_class_id': None,
+                'existing_class_name': None,
+                'existing_student_count': 0,
+                'count': len(students),
+                'students': [],
+                'samples': samples,
+                'source_columns': parsed_details['source_columns'],
+                'duplicates_removed': parsed_details['duplicates_removed'],
+                'conflicts': [],
+                'reason': '工作表名称不能为空。',
+            })
+            continue
+
+        key = sqlite_nocase_key(class_name)
+        if key in seen_keys:
+            planned.append({
+                'sheet_name': sheet_name,
+                'class_name': class_name,
+                'status': 'error',
+                'action': 'error',
+                'existing_class_id': None,
+                'existing_class_name': None,
+                'existing_student_count': 0,
+                'count': len(students),
+                'students': [],
+                'samples': samples,
+                'source_columns': parsed_details['source_columns'],
+                'duplicates_removed': parsed_details['duplicates_removed'],
+                'conflicts': [],
+                'reason': f'工作表名称去掉首尾空格后与「{seen_keys[key]}」重名，请修改工作表名称后再导入。',
+            })
+            continue
+        seen_keys[key] = sheet_name
+
+        existing = existing_by_key.get(key)
+        if existing and existing.get('archived'):
+            planned.append({
+                'sheet_name': sheet_name,
+                'class_name': class_name,
+                'status': 'error',
+                'action': 'error',
+                'existing_class_id': existing['id'],
+                'existing_class_name': existing['name'],
+                'existing_student_count': len(existing.get('students', [])),
+                'count': len(students),
+                'students': [],
+                'samples': samples,
+                'source_columns': parsed_details['source_columns'],
+                'duplicates_removed': parsed_details['duplicates_removed'],
+                'conflicts': [],
+                'reason': f'已有同名的已归档班级「{existing["name"]}」，请先恢复该班级或修改工作表名称。',
+            })
+            continue
+
+        if existing:
+            previous = existing.get('students', [])
+            conflicts = roster_number_conflicts(previous, students)
+            planned.append({
+                'sheet_name': sheet_name,
+                'class_name': existing['name'],
+                'status': 'ready',
+                'action': 'update',
+                'existing_class_id': existing['id'],
+                'existing_class_name': existing['name'],
+                'existing_student_count': len(previous),
+                '_roster_digest': _roster_digest(previous),
+                'count': len(students),
+                'students': students,
+                'samples': samples,
+                'source_columns': parsed_details['source_columns'],
+                'duplicates_removed': parsed_details['duplicates_removed'],
+                'conflicts': conflicts,
+                'reason': None,
+            })
+        else:
+            planned.append({
+                'sheet_name': sheet_name,
+                'class_name': class_name,
+                'status': 'ready',
+                'action': 'create',
+                'existing_class_id': None,
+                'existing_class_name': None,
+                'existing_student_count': 0,
+                'count': len(students),
+                'students': students,
+                'samples': samples,
+                'source_columns': parsed_details['source_columns'],
+                'duplicates_removed': parsed_details['duplicates_removed'],
+                'conflicts': [],
+                'reason': None,
+            })
+
+    return planned
 
 
 def reconcile_students(previous, incoming):

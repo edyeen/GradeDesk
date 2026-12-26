@@ -16,14 +16,14 @@ class ReviewFallbackTests(unittest.TestCase):
         base=dict(timeout_seconds=60,max_calls=15,token_stop=1000)
         return connections(base,'official-key',RELAY,'relay-key','precise')
 
-    def test_timeout_switches_and_relay_cools_while_initial_model_is_unchanged(self):
+    def test_dns_failure_switches_and_relay_cools_while_initial_model_is_unchanged(self):
         grader,reviewer,_=self.routes()
         audit=shared_reviewer(grader,reviewer)
         routes=[]
         def network(config,prompt,pages):
             routes.append((config['url'],config['model'],config['key']))
             if config['url']==RELAY:
-                return '',dict(transport_failure='等待超时',usage={'total_tokens':2})
+                return '',dict(transport_failure='域名解析失败')
             return '{"items":[]}',dict(http_status=200,usage={'total_tokens':3})
         with patch('core.engine._call_model_network',side_effect=network):
             _,first=call_model(audit,'first',[])
@@ -35,7 +35,7 @@ class ReviewFallbackTests(unittest.TestCase):
         self.assertTrue(second['fallback_cooldown'])
         self.assertEqual(grader['_meter']['calls'],4)
         usage=collect_usage([{**first,'model_role':'review'}])['review']
-        self.assertEqual((usage['requests'],usage['tokens']),(2,5))
+        self.assertEqual((usage['requests'],usage['tokens']),(2,3))
 
     def test_valid_uncertainty_and_explicit_auth_failure_are_reported_directly(self):
         grader,reviewer,_=self.routes()
@@ -52,7 +52,7 @@ class ReviewFallbackTests(unittest.TestCase):
         breaker=shared_reviewer(grader,grader['_tie_breaker'])
         self.assertEqual(breaker['_review_fallback']['model'],'qwen3.8-max')
         breaker['max_calls']=1
-        with patch('core.engine._call_model_network',return_value=('',dict(http_status=503,error='服务器暂不可用'))) as net:
+        with patch('core.engine._call_model_network',return_value=('',dict(http_status=429,error='限流'))) as net:
             with self.assertRaises(SpendingStop):call_model(breaker,'tie',[])
         net.assert_called_once()
 
