@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-import copy,json,ssl,time,math
+import copy,json,math
 from concurrent.futures import ThreadPoolExecutor
 from core import engine
 from core.geometry import decode,encode
@@ -21,6 +21,7 @@ from core.ownership import (focused_window,neighbor_owns,isolate_short_ink,choic
 from core.revisions import to_page
 from core.grading_modes import crop_with_guard,ink_near_crop_edge
 from core.spending import SpendingStop
+from core.model_response import mark_request_failed,request_failure_reason
 
 
 def safe_teacher_ocr(q,reading,evidence,crop_risks):
@@ -41,23 +42,13 @@ COMPATIBLE_PIPELINE_VERSIONS=(90,93,95,96,97,99,100,101,102,103,104,105,106,107,
 GROUP_POOL=ThreadPoolExecutor(max_workers=64,thread_name_prefix='gradedesk-question-group')
 
 
-def request_reading(config,prompt,images,stage,record,*,initial=False):
-    for attempt in range(3 if initial else 1):
-        try:
-            raw,rec=engine.call_model(config,prompt,images)
-        except ssl.SSLError:
-            raise
-        except (TimeoutError,ConnectionError) as exc:
-            raw,rec='',{'error':str(exc) or type(exc).__name__,'transport_failure':'连接中断或接收失败'}
-        status=rec.get('http_status')
-        transient=(rec.get('transport_failure') in ('等待超时','连接中断或接收失败')
-                   or (isinstance(status,int) and 500<=status<=599)
-                   or (not (raw or '').strip() and rec.get('finish_reason') in (None,'stop')
-                       and (not rec.get('error') or (isinstance(status,int) and 200<=status<300))))
-        record({**rec,'stage':stage,'attempt':attempt+1})
-        if not initial or not transient or attempt==2:break
-        config.get('_progress',lambda _:None)(f'{stage}暂未返回，{2**attempt} 秒后重试')
-        time.sleep(2**attempt)
+def request_reading(config,prompt,images,stage,record):
+    try:
+        raw,rec=engine.call_model(config,prompt,images)
+    except (TimeoutError,ConnectionError) as exc:
+        kind='等待超时' if isinstance(exc,TimeoutError) else '连接中断或接收失败'
+        raw,rec='',{'error':kind,'transport_failure':kind}
+    record({**rec,'stage':stage,'attempt':1})
     return raw,rec
 
 
@@ -79,8 +70,7 @@ def arbitration_target(pixels,view,target):
 
 
 def read_group(config,prompt,images,ids,stage,record,*,grading=False):
-    raw,rec=request_reading(config,prompt,images,stage,record,
-                            initial=stage in ('学生识别','拼写转录','判分'))
+    raw,rec=request_reading(config,prompt,images,stage,record)
     obj=engine.parse_json(raw,rec)
     def annotate(items):
         if model:=rec.get('fallback_model'):
@@ -253,7 +243,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         frame_warning=None
         from core.print_geometry import verified_scan_trim
         if needs_paper_frame(template,paper) and frame is None and not verified_scan_trim(template,reg,paper):
-            frame_warning='电子模板与打印纸尺寸不同；当前结果按电子模板审核，需要同尺寸实物空白模板才能确认套印。'
+            frame_warning='模板与输出纸型不同。请在第 5 步核对学生原卷定位并试印首张，无需重新导入试题。'
         review_pages[str(page_no)]=aligned
         if frame is not None:
             review_pages[str(page_no)]=physical_page(review_pages[str(page_no)],frame)
@@ -313,6 +303,15 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         if guided and (physical or teacher_choices):
             from core.ownership import separate_choice_ink
             competing={q['id']:box for q in qs if (box:=separate_choice_ink(scoring_question(q),peers,a,ref,ink))}
+        from core.fraction_symbols import grade_symbols, is_comparison
+        symbols=[q for q in qs if is_comparison(q)]
+        if symbols:
+            progress(f'第{page_no}面：核对 {len(symbols)} 个分数比较符号')
+            rows=grade_symbols(config,symbols,peers,template,send_a,paper,record,frame)
+            if review_modes is not None:
+                for row in rows:row['review_read_box']=row['read_box']
+            results.extend(rows)
+            qs=[q for q in qs if not is_comparison(q)]
         tf=[q for q in qs if q.get('confirmed') and not q.get('needs_context') and is_tf_question(q,peers)]
         tf_ids={q['id'] for q in tf}
         regular=[q for q in qs if q['id'] not in spelling and q['id'] not in tf_ids]
@@ -344,7 +343,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             if strict and physical:optional_ids=readable
             context_ids=[q['id'] for q in group if physical and crop_mode
                          and not reliable_question(q) and q.get('auto_layout_note')]
-            rects={};descs=[];images=[];recognized={};crop_risks=set();request_failures=set()
+            rects={};descs=[];images=[];recognized={};crop_risks=set();request_failures={}
             ink_only_ids=set()
             if guided:
                 context_ids=[]
@@ -550,11 +549,13 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             if readable:
                 progress(f'第{page_no}面：{"逐字母识别" if strict else "识别"} {start+1}—{start+len(group)}/{len(qs)}题（等待模型）')
                 stage='自动复读' if review_modes is not None else '拼写转录' if strict else '学生识别'
+                reason=request_failure_reason(stage)
                 try:found,failed=read_group(config,prompt,images,readable,stage,record)
-                except (ValueError,OSError,SpendingStop):
+                except (ValueError,OSError,SpendingStop) as exc:
                     if not guided:raise
+                    reason=request_failure_reason(stage,exc)
                     found,failed=[],set(readable)
-                request_failures.update(failed)
+                request_failures.update(dict.fromkeys(failed,reason))
                 recognized.update((t['id'],t) for t in found)
                 auto_rewrite_look=(
                     False if config.get('_disable_auto_review')
@@ -600,8 +601,9 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                             reply,log=engine.call_model(config,second_prompt,second_images)
                             log['stage']='改写扩框复读';record(log)
                             look=engine.validate_items(engine.parse_json(reply,log),list(second_rects))
-                        except (ValueError,RuntimeError):
-                            look=[]  # keep the first-pass result on failure / spending stop
+                        except (ValueError,OSError,RuntimeError) as exc:
+                            look=[]
+                            request_failures.update(dict.fromkeys(second_rects,request_failure_reason('改写扩框复读',exc)))
                         for found in look:
                             key=found['id'];q=next(q for q in group if q['id']==key);first=recognized[key]
                             kind,box=checked_revision(found,q,peers,second_rects[key],a,ref,ink.get(key,{}).get('ink_bbox'))
@@ -616,8 +618,14 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                    is_blank=False,note='没有可靠的答题区图，未按题干猜测')) for q in group]
             byid={};data=[];corrections={}
             for q,t in zip(group,trans):
+                if q['id'] in request_failures:
+                    byid[q['id']]=dict(id=q['id'],verdict='needs_review',reason=request_failures[q['id']])
+                    continue
                 e=ink.get(q['id'],{})
                 kind=revision_state(t)
+                if kind=='inserted':
+                    # The insertion belongs to the full answer, not a separate replacement.
+                    kind='ambiguous' if has_choice_rubric(q) else None
                 normalize_choice_reading(q,t)
                 rect=rects.get(q['id'],[0,0,1,1])
                 candidate=to_page(t.get('answer_bbox'),rect)
@@ -737,16 +745,20 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 if review_modes is None and config.get('_text_grader'):
                     from core.dual_review import shared_reviewer
                     grade_client=shared_reviewer(config,config['_text_grader'])
+                stage='自动复判' if review_modes is not None else '判分'
+                reason=request_failure_reason(stage)
                 try:found,failed=read_group(grade_client,grading+engine.GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[],ids,
-                                            '自动复判' if review_modes is not None else '判分',record,grading=True)
-                except (ValueError,OSError,SpendingStop):
+                                            stage,record,grading=True)
+                except (ValueError,OSError,SpendingStop) as exc:
                     if not guided:raise
+                    reason=request_failure_reason(stage,exc)
                     found,failed=[],set(ids)
-                request_failures.update(failed)
+                request_failures.update(dict.fromkeys(failed,reason))
                 byid.update((v['id'],v) for v in found)
                 for key in failed:byid[key]={'id':key,'verdict':'needs_review','reason':'判分请求未完成，可单独继续'}
             for q,t in zip(group,trans):
                 v=byid[q['id']]
+                if not strict:v=engine.apply_rubric(q,t,v)
                 r={**t,**v,'id':q['id'],'label':q['label'],'page':page_no,'reviewed':False,'geometry_review':False}
                 if t['uncertain'] or (t.get('is_blank') is True and v['verdict'] in CHECK_VERDICTS):r['verdict']='needs_review'
                 bb=t.get('answer_bbox');r['source_answer_bbox']=copy.deepcopy(bb)
@@ -863,7 +875,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     for key in ('candidate_bbox','candidate_source','crossed_answer_bbox'):r.pop(key,None)
                 else:
                     for key in ('final_answer_bbox','crossed_answer_bbox','revision','revision_state'):r.pop(key,None)
-                    if revision_state(t)=='in_place':r['revision_state']='in_place'
+                    kind=revision_state(t)
+                    if kind in ('in_place','inserted'):r['revision_state']=kind
                 if q['id'] in competing:
                     r['other_choice_box']=competing[q['id']]
                     if r.get('revision_state')!='replaced' or not valid_box(r.get('final_answer_bbox')):
@@ -874,7 +887,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     r.update(crop_suspect=True, geometry_review=True,verdict='needs_review',
                              mapping_note='答题笔迹靠近裁图边缘，可能有遗漏，请核对整份原卷')
                 if q['id'] in request_failures:
-                    r.update(model_request_failed=True,verdict='needs_review',reason='模型请求没有完成，可继续处理此题')
+                    mark_request_failed(r,request_failures[q['id']])
                 place_mark(r,mark_q,paper)
                 if config.get("model"):r["read_model"]=config["model"]
                 group_results.append(r)

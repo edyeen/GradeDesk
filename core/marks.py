@@ -12,13 +12,22 @@ def mark_options(value=None):
 
     for key in ('check_pct','wrong_pct'):
         pct=value.get(key)
-        if type(pct) is int and 50<=pct<=150 and pct!=100:opts[key]=pct
+        if type(pct) is int and 25<=pct<=300 and pct!=100:opts[key]=pct
+    if value.get('placement') in ('write_br','write_center','question_br','question_center'):
+        opts['placement']=value['placement']
+    if value.get('sizing') in ('fixed','write','question'):opts['sizing']=value['sizing']
     if value.get('tick') in tuple(STYLES):opts['tick']=value['tick']
     return opts
 
 def base_mark_box(box,verdict,options,paper=None,*,manual_size=False):
     """For wrong='cross', anchor a fixed-size corner box at the bottom-right of the writing area, matching checkmarks."""
     opts=mark_options(options)
+    if verdict in CHECK_VERDICTS and paper and valid_box(box):
+        # 旧项目把长句错题圈原样留给了改判的勾。保留右下锚点，避免放大后超出纸面。
+        pw,ph=paper
+        x,y,u,v=box
+        if pw>10 and ph>10 and (u-x)*pw>24:
+            return [max(x,u-6/pw),max(y,v-4.32/ph),u,v]
     if verdict=='incorrect' and opts['wrong']=='cross' and not manual_size and valid_box(box):
         pw,ph=paper if (paper and len(paper)==2 and paper[0]>10 and paper[1]>10) else (195.0,270.0)
         x,y,u,v=box
@@ -42,6 +51,66 @@ def symbol_box(box,verdict,options):
 
 def display_mark_box(box,verdict,options,paper=None,*,manual_size=False):
     return symbol_box(base_mark_box(box,verdict,options,paper,manual_size=manual_size),verdict,options)
+
+def paper_mark_inputs(row,question,run):
+    """Return paper-space anchors without changing saved questions or local ink."""
+    q=question or {}
+    ink=row.get('ink_bbox')
+    side=str(row.get('page',q.get('page',1)))
+    frame=(run or {}).get('registrations',{}).get(side,{}).get('print_frame')
+    if not frame:return q,ink
+    from core.print_geometry import physical_box
+    keys=('write_box','bbox','choice_slot_box','number_bbox','prompt_bbox')
+    q={**q,**{k:physical_box(q[k],frame) for k in keys if k in q}}
+    # T/F 已确认墨迹和改写后的最终答案与 mark_box 一样，已在复核图的纸面坐标中。
+    if row.get('tf_status')!='resolved' and ink!=row.get('final_answer_bbox'):
+        ink=physical_box(ink,frame)
+    return q,ink
+
+def styled_box(row,question,options,paper,*,run=None):
+    """Calculate the final box once, always starting from the saved original."""
+    opts=mark_options(options)
+    original=row.get('mark_box')
+    verdict=row.get('verdict')
+    if not valid_box(original) or verdict not in DECIDED:return original
+    box=display_mark_box(original,verdict,opts,paper,manual_size=row.get('manual_cross_size'))
+    position=opts.get('placement','') if not (row.get('manual_mark') or row.get('teacher_position')) else ''
+    sizing=opts.get('sizing')
+    if not sizing and not position:return box
+    q,ink=paper_mark_inputs(row,question,run)
+    writing=q.get('write_box') if valid_box((question or {}).get('write_box')) else ink
+    areas={'write':writing,'question':q.get('bbox')}
+    target=areas.get(position.split('_')[0])
+    size=areas.get(sizing)
+    w,h=box[2]-box[0],box[3]-box[1]
+    factor=opts.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
+    if sizing=='fixed':w,h=6*factor/paper[0],4.5*factor/paper[1]
+    elif valid_box(size):w,h=(size[2]-size[0])*factor,(size[3]-size[1])*factor
+    w,h=min(.994,w),min(.994,h)
+    if not valid_box(target):target=original
+    if position.endswith('_br'):x,y=target[2]-w,target[3]-h
+    else:x,y=(target[0]+target[2]-w)/2,(target[1]+target[3]-h)/2
+    x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
+    return [x,y,x+w,y+h]
+
+def output_rows(rows,project,options,paper,*,run=None):
+    qs={q['id']:q for q in project.get('questions',[])}
+    return [dict(r,_display_box=styled_box(r,qs.get(r['id']),options,paper,run=run)) for r in rows]
+
+def review_symbol(row,q,options,paper,*,run=None):
+    b=styled_box(row,q,options,paper,run=run)
+    if not valid_box(b) or row.get('position_pending'):return None
+    opts=mark_options(options)
+    verdict=row.get('verdict')
+    box=[v*paper[i%2] for i,v in enumerate(b)]
+    paths=[]
+    if verdict in CHECK_VERDICTS:
+        style=opts.get('tick') or row.get('check_style') or '轻快勾'
+        if verdict!='correct' or not opts['hide_correct']:
+            paths=[check_points(style,box)]
+            if verdict=='partial':paths.append(partial_slash_points(style,box))
+    elif verdict=='incorrect' and opts['wrong']=='cross':paths=cross_lines(box)
+    return dict(box=b,paper=paper,paths=paths,circle=verdict=='incorrect' and opts['wrong']=='circle')
 
 def wrong_symbol(options):
     return '×' if mark_options(options)['wrong']=='cross' else '○'

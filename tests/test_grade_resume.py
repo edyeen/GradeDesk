@@ -1,4 +1,5 @@
 """Resume real grading tasks with synthetic scans and an offline transport."""
+import copy
 import json
 from pathlib import Path
 import tempfile
@@ -56,7 +57,7 @@ class GradeResumeTests(unittest.TestCase):
         return json.dumps({'items': [item]}), {'http_status': 200, 'finish_reason': 'stop',
                                                'usage': {'total_tokens': 10}, 'seconds': .01}
 
-    def grade(self, limit, *, judge='arbiter', reviewer='review-disagrees', direct=False, full=False):
+    def grade(self, limit, *, judge='arbiter', reviewer='review-disagrees', direct=False, full=False, selected=None):
         def stage(model):
             return {'vendor': 'ollama', 'model': model, 'thinking': 'off',
                     'vision': 'no' if model.startswith('judge-') else 'yes'}
@@ -67,7 +68,8 @@ class GradeResumeTests(unittest.TestCase):
                     'active_vendor': 'ollama', 'vendors': {'ollama': {'enabled': True, 'model': 'primary'}},
                     'stages': {'primary': stage('primary'), 'review': stage(reviewer), 'judge': stage(judge)}},
         })
-        task = workflow_ops.start_grade_task(self.session, self.tasks, self.batch, mode='precise', full=full)
+        task = workflow_ops.start_grade_task(self.session, self.tasks, self.batch, mode='precise', full=full,
+                                             submission_index=selected)
         for _ in self.tasks.iter_events(task['id']):
             pass
         snap = self.tasks.get(task['id'])
@@ -77,6 +79,40 @@ class GradeResumeTests(unittest.TestCase):
 
     def export(self):
         return run_face_pdf(self.session, batch_id=self.batch, side=1, action='export', folder=str(self.root))
+
+    def test_trial_uses_only_this_task_and_does_not_extrapolate_cache_hits(self):
+        project = self.session.project
+        project.setdefault('records', []).append({'usage': {'total_tokens': 99999}})
+        for i in range(1, 4):
+            sub = copy.deepcopy(project['submissions'][0])
+            sub.update(id=f'sample-{i}', name=f'匿名卷{i}')
+            project['submissions'].append(sub)
+        first = self.grade(20, direct=True, selected=0)['trial']
+        self.assertEqual(first['project_id'], project['project_id'])
+        self.assertEqual(first['batch_id'], self.batch)
+        self.assertEqual(first['remaining_sheets'], 3)
+        self.assertEqual(first['known_tokens'], len(self.calls) * 10)
+        self.assertEqual(first['estimated_tokens'], first['known_tokens'] * 3)
+        self.assertNotIn('trial', project['runs'][0])
+        second = self.grade(20, direct=True, selected=1)['trial']
+        self.assertEqual(second['remaining_sheets'], 2)
+        self.assertGreater(second['cached'], 0)
+        self.assertIsNone(second['known_tokens'])
+        self.assertIsNone(second['estimated_tokens'])
+        self.assertNotIn('trial', self.grade(20, direct=True))
+
+    def test_partial_and_resumed_trials_are_not_fresh_samples(self):
+        project = self.session.project
+        duplicate = copy.deepcopy(project['submissions'][0])
+        duplicate.update(id='another', name='匿名卷')
+        project['submissions'].append(duplicate)
+        for limit in (2, 20):
+            result = self.grade(limit, selected=0)
+            trial = result['trial']
+            self.assertFalse(trial['complete_sample'])
+            self.assertEqual(trial['pending'], result['current_remaining'])
+            self.assertIsNone(trial['estimated_tokens'])
+            self.assertIsNone(trial['estimated_pending'])
 
     def test_changed_text_judge_cannot_pass_using_the_previous_score(self):
         self.assertEqual(self.grade(2, judge='judge-old', reviewer='review-agrees')['partial'], 1)

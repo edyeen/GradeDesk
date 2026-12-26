@@ -17,6 +17,80 @@ PAPER=[195,270]
 
 
 class PrintReframeTests(unittest.TestCase):
+    def card_project(self):
+        template=encode(np.full((540,390,3),255,np.uint8))
+        template['pdf_mm']=[210,297]
+        subs=[]
+        runs=[]
+        for i in range(2):
+            subs.append(dict(id=str(i),name='test',batch_id='b',mapping=[1],
+                             pages=[dict(pdf_mm=[194.3,274.1])]))
+            reg=dict(accepted=True,alignment_checked=True,source_size=[390,540],target_size=[780,1080],
+                     matrix=[[1.9,-.01,29+i*5],[.005,1.92,30]],mode='printed_feed_bands')
+            rows=[dict(id='q',page=1,reviewed=True,teacher_verdict=True,manual_mark=True,
+                       verdict='partial',mark_box=[.102,.778,.626,.822])]
+            runs.append(dict(submission=i,revision=1,coordinate_space='template',results=rows,
+                             registrations={'1':reg},review_pages={'1':template}))
+        return dict(blank=[template],card_mode=True,revision=1,submissions=subs,runs=runs,
+                    settings=dict(paper=PAPER))
+
+    def test_card_reprint_uses_each_scan_and_keeps_manual_review(self):
+        from core.print_reframe import match_student_sheets
+        p=self.card_project()
+        before=copy.deepcopy(p)
+        plan=print_plan(p,'b',1,require_calibration=False)
+        self.assertEqual(p,before)
+        self.assertAlmostEqual(project_point(0,0,plan[0]['projection'])[0],29/780)
+        self.assertAlmostEqual(project_point(0,0,plan[1]['projection'])[0],34/780)
+        self.assertEqual(match_student_sheets(p,'b',1,PAPER),2)
+        self.assertEqual(p['runs'],before['runs'])
+        self.assertEqual(p['revision'],before['revision'])
+        self.assertEqual(print_plan(p,'b',1,require_calibration=False),plan)
+        with tempfile.TemporaryDirectory() as folder:
+            for item in plan:item['marks']={'check_pct':150}
+            path,_,_=write_face_pdf(plan,1,PAPER,[0,0],Path(folder))
+            with fitz.open(path) as doc:
+                self.assertEqual(len(doc),2)
+                self.assertTrue(all(page.get_drawings() and not page.get_images() for page in doc))
+
+    def test_failed_rematch_does_not_change_previous_print_settings(self):
+        from core.print_reframe import match_student_sheets
+        for change in [dict(accepted=False),dict(mode='ai_local'),dict(alignment_checked=False),
+                       dict(matrix=[[0,0,1],[0,0,1]]),dict(homography=[[1,0,0],[0,1,0],[0,0,0]])]:
+            p=self.card_project()
+            match_student_sheets(p,'b',1,PAPER)
+            p['runs'][1]['registrations']['1'].update(change)
+            before=copy.deepcopy(p)
+            with self.assertRaisesRegex(ValueError,'原纸 002'):
+                match_student_sheets(p,'b',1,PAPER)
+            self.assertEqual(p,before)
+            with self.assertRaisesRegex(ValueError,'原纸 002'):
+                print_plan(p,'b',1,require_calibration=False)
+            self.assertEqual(len(print_plan(p,'b',1,require_calibration=False,sheet_numbers='1')),1)
+
+    def test_mismatch_requires_verified_physical_paper(self):
+        p=self.card_project()
+        p['submissions'][0]['pages'][0]['pdf_mm']=[210,297]
+        with self.assertRaisesRegex(ValueError,'输出纸型'):
+            print_plan(p,'b',1,require_calibration=False)
+        p['card_mode']=False
+        with self.assertRaisesRegex(ValueError,'按学生原卷重新定位'):
+            print_plan(p,'b',1,require_calibration=False)
+
+    def test_card_corner_homography_and_manual_frame_precedence(self):
+        p=self.card_project()
+        reg=p['runs'][0]['registrations']['1']
+        reg.update(mode='corner_fiducials',homography=reg.pop('matrix')+[[.00005,0,1]])
+        plan=print_plan(p,'b',1,require_calibration=False)
+        self.assertEqual(plan[0]['projection'],projection_for(reg))
+        frame=dict(matrix=[[1,0,0],[0,1,0]],source_size=[1,1],target_size=[1,1],
+                   paper_mm=PAPER,template_key=page_key(p['blank'][0]))
+        update_print_frames(p,'b',1,[1],frame)
+        plan=print_plan(p,'b',1,require_calibration=False)
+        self.assertEqual(plan[0]['projection'],projection_for(frame))
+        self.assertFalse(plan[0]['student_scan'])
+        self.assertTrue(plan[1]['student_scan'])
+
     def test_fit_printed_sample_with_scale_translation_and_handwriting(self):
         img=np.full((1080,780,3),255,np.uint8)
         rng=np.random.default_rng(571)

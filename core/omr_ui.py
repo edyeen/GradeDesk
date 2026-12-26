@@ -155,7 +155,8 @@ def setup(app):
             )
             if q.get('answer'):
                 q['rubric'] = default_card_rubric(q, q['answer'])
-                q['needs_context'] = False
+                if not q.get('context_status_error'):
+                    q['needs_context'] = False
             for k in ('auto_layout_note', 'choice_slot_box', 'slot_box'):
                 q.pop(k, None)
         if new_items:
@@ -303,6 +304,8 @@ def quick_answers_dialog(app):
             q['answer'] = ans
             if ans:
                 q['rubric'] = rub or default_card_rubric(q, ans)
+                if q.get('context_status_error'):
+                    continue
                 q['needs_context'] = False
                 q.pop('context_note', None)
                 q['confirmed'] = True
@@ -417,7 +420,8 @@ def create_bubble_grid_dialog(editor, drag_box):
                 )
                 if existing.get('answer'):
                     existing['rubric'] = default_card_rubric(existing, existing['answer'])
-                    existing['needs_context'] = False
+                    if not existing.get('context_status_error'):
+                        existing['needs_context'] = False
                 for k in ('auto_layout_note', 'choice_slot_box', 'slot_box'):
                     existing.pop(k, None)
                 last_q = existing

@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   BackendConfig,
+  BatchImportClassesResponse,
+  BatchImportPreviewResponse,
   BatchesState,
   ClassLearningSummary,
   Classroom,
@@ -279,6 +281,21 @@ export const api = {
       `/api/classes/${classId}/import-roster`,
       { method: 'POST', body: JSON.stringify({ path, sheet_name: sheet_name ?? null, allow_conflicts }) },
     ),
+  exportRosterTemplate: (path: string) =>
+    request<{ ok: boolean; path: string }>('/api/classes/roster-template', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  previewBatchImportClasses: (path: string) =>
+    request<BatchImportPreviewResponse>('/api/classes/batch-import/preview', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  batchImportClasses: (path: string, sheet_names?: string[], allow_conflicts = false, preview_id?: string) =>
+    request<BatchImportClassesResponse>('/api/classes/batch-import', {
+      method: 'POST',
+      body: JSON.stringify({ path, sheet_names: sheet_names ?? null, allow_conflicts, preview_id }),
+    }),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),
   saveModelSettings: (fields: Partial<ModelFields>, hub?: ModelHubConfig) =>
@@ -342,6 +359,7 @@ export const api = {
   // Step 1
   getSetupState: () => request<SetupState>('/api/setup/state'),
   stopScan: () => request<{active:boolean}>('/api/scan/stop', {method:'POST'}),
+  scanStatus: () => request<{active:boolean; message:string}>('/api/scan/status'),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
     scan?: boolean; duplex?: boolean; scan_mode?: ScanMode;
@@ -353,7 +371,13 @@ export const api = {
     physical?: boolean;
     answer_key?: boolean; teacher_demo?: boolean;
   }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+  pdfImportStatus: (id: string, cancel = false) =>
+    request<{ message: string; cancellable: boolean }>(
+      '/api/setup/import-stack/' + encodeURIComponent(id) + (cancel ? '/cancel' : ''),
+      cancel ? { method: 'POST' } : {},
+    ),
   importStack: (body: {
+    import_id?: string;
     source: 'scan' | 'pdf' | 'photos' | 'mobile';
     paths?: string[];
     scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex';
@@ -373,6 +397,13 @@ export const api = {
 
   // Step 2
   getQuestions: () => request<QuestionsState>('/api/questions'),
+  editQuestionBatch: (body: { layout_token: string } & (
+    | { action: 'move'; page: number; ids: string[]; dx: number; dy: number; sync_marks_only: boolean }
+    | { action: 'delete'; page: number; ids: string[]; confirm_delete: true }
+    | { action: 'undo'; undo_id: string }
+  )) => request<{ questions: QuestionsState; state: WorkspaceState; undo_id: string | null }>(
+    '/api/questions/batch-edit', { method: 'POST', body: JSON.stringify(body) },
+  ),
   addQuestion: (body: Record<string, unknown>) =>
     request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions', { method: 'POST', body: JSON.stringify(body) }),
   updateQuestion: (
@@ -387,6 +418,7 @@ export const api = {
       rubric?: string;
       needs_context?: boolean;
       confirm?: boolean;
+      regrade_one?: boolean;
       sync_marks_only?: boolean;
       write_box?: NormBox | null;
       number_bbox?: NormBox | null;
@@ -438,21 +470,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ class_id }),
     }),
+  previewRescan: (batchId: string, index: number, body: {sheet_id: string; side: number; paths: string[]; scan_mode?: ScanMode}) =>
+    request<{token: string; images: string[]}>(`/api/batches/${batchId}/submissions/${index}/rescan`,
+      {method: 'POST', body: JSON.stringify(body)}),
+  confirmRescan: (batchId: string, index: number, token: string) =>
+    request<{batches: BatchesState; state: WorkspaceState; backup: string}>(`/api/batches/${batchId}/submissions/${index}/rescan/confirm`,
+      {method: 'POST', body: JSON.stringify({token})}),
   excludeSubmission: (batchId: string, subIndex: number, excluded: boolean) =>
     request<{ batches: BatchesState; state: WorkspaceState }>(
       `/api/batches/${batchId}/submissions/${subIndex}/exclude`,
       { method: 'POST', body: JSON.stringify({ excluded }) },
     ),
-  saveBatchPairing: (batchId: string, assignments: Record<string, string>, absent_student_ids: string[]) =>
+  saveBatchPairing: (batchId: string, assignments: Record<string, string>, absent_student_ids?: string[]) =>
     request<{ batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/pairing`, {
-      method: 'POST',
+      method: 'PATCH',
       body: JSON.stringify({ assignments, absent_student_ids }),
     }),
   startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
     request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
   startGradeBatch: (
     batchId: string,
-    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean },
+    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string },
   ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 4
@@ -496,6 +534,10 @@ export const api = {
     request<{ path: string }>('/api/print/export-digital', { method: 'POST', body: JSON.stringify(body) }),
   startDigitalExport: (body: { batch_id: string; path: string; annotated: boolean; numbers?: string; open_after?: boolean }) =>
     request<TaskSnapshot>('/api/print/export-digital/start', { method: 'POST', body: JSON.stringify(body) }),
+  firstSheetProof: (batch_id: string, side: number, numbers: string, reverse: boolean) =>
+    request<{ sheet_no: number; image: string; crop_mm: number[] | null; calibrated: boolean }>('/api/print/proof', {
+      method: 'POST', body: JSON.stringify({batch_id, side, numbers, reverse}),
+    }),
   facePdfAction: (body: {
     numbers?: string;
     compensate?: boolean;
@@ -536,9 +578,9 @@ export const api = {
     request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
       method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
-  paperSetup: (action: string, side: number, batch_id: string, path?: string | null) =>
+  paperSetup: (action: string, side: number, batch_id: string, path?: string | null, crop_mm?: number[], numbers?: string, fixed_origin = false) =>
     request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {
-      method: 'POST', body: JSON.stringify({action,side,batch_id,path}),
+      method: 'POST', body: JSON.stringify({action,side,batch_id,path,crop_mm,numbers,fixed_origin}),
     }),
   calibrationProbe: (direct_print: boolean) =>
     request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),

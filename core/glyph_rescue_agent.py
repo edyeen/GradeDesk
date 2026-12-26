@@ -12,6 +12,7 @@ from core.choices import choice_letters, choice_verdict, has_choice_rubric, repe
 from core.geometry import encode
 from core.layout import place_mark, review_issue
 from core.marks import model_normalized_box, valid_box
+from core.model_response import mark_request_failed, request_failure_reason
 from core.ownership import center, neighbor_owns, snap_to_unique_ink
 from core.revision_agent import _page_inputs, run_expert_jobs
 from core.revisions import _ink_supported
@@ -59,6 +60,10 @@ def glyph_plan(run,questions):
             continue
         first=original.get(key,row)
         second=audits.get(key,{}).get('second') or {}
+        if (row.get('model_request_failed') or row.get('auto_review')=='incomplete'
+                or second.get('model_request_failed') or audits.get(key,{}).get('state')=='missing'
+                or run.get('precision_review',{}).get('items',{}).get(key,{}).get('state')=='missing'):
+            continue
         if reading_holds(first,[row,second]):continue
         if repeated_choice(q,first) and not row.get('other_choice_box'):
             plan[key]='repeat'
@@ -200,7 +205,14 @@ def review_glyphs(config,model,run,questions,templates,paper,record,progress,*,p
             data=engine.parse_json(raw,log)
             accepted=merge_reading(row,q,peers,by_side[side],scan,ref,crop,data,paper,kind)
             return accepted or hold(row,'ambiguous','宽裁原图仍不足以确认唯一选项和位置'),data,log
-        except (ValueError,OSError,cv2.error):
+        except (ValueError,OSError) as exc:
+            if log is not None or isinstance(exc,OSError):
+                reason=request_failure_reason('字形复读',exc)
+                result=hold(row,'missing',reason)
+                mark_request_failed(result,reason)
+                return result,None,log
+            return hold(row,'missing','未能准备字形复读原图'),None,log
+        except cv2.error:
             return hold(row,'missing','原图复读未得到有效结果，可重试'),None,log
     progress(f'大字与混写专家检查 {len(rows)} 道题')
     return run_expert_jobs(config,model,run,rows,one,record,STAGE,'glyph_expert','glyph_review',hold)

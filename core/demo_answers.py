@@ -51,10 +51,14 @@ def read_demo(config, questions, demos, record, progress, cancel, instructions='
                 mark = evidence.get('answer')
                 if mark and value and mark != value:
                     q.update(answer='', confirmed=False, needs_context=True, context_note=f'本地涂卡 {mark} 与模型 {value} 不同，请核对。')
+                    if q.get('context_status_error'):
+                        q['context_note']=q['context_status_error']+' '+q['context_note']
                     continue
                 value = value or mark or ''
             q.update(answer=value, rubric=default_card_rubric(q,value), confirmed=False,
                      needs_context=not value, context_note='' if value else '教师示范卡未读清，请手动补充。')
+            if q.get('context_status_error'):
+                q.update(needs_context=True, context_note=q['context_status_error'])
             count += bool(value)
     if not count:
         raise ValueError('未读到可采用的新答案，原答案保持不变。请检查示范卡页序和题号。')

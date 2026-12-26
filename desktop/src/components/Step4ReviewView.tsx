@@ -29,6 +29,8 @@ import type {
 import { Modal } from './Modal';
 
 interface Step4ReviewViewProps {
+  activeBatchId: string;
+  setActiveBatchId: React.Dispatch<React.SetStateAction<string>>;
   backend: BackendConfig;
   grading?: boolean;
   state: WorkspaceState;
@@ -47,117 +49,23 @@ function issueKey(issue: ReviewIssueItem) {
   return `${issue.run_index}:${issue.id}`;
 }
 
-function renderMarkSvg(item: ReviewItem, box: NormBox, isSelected: boolean, wrongStyle: 'circle' | 'cross') {
-  const x = box[0] * 1000;
-  const y = box[1] * 1000;
-  const w = Math.max(8, (box[2] - box[0]) * 1000);
-  const h = Math.max(8, (box[3] - box[1]) * 1000);
-  const cx = x + w / 2;
-  const cy = y + h / 2;
-
-  const isIssue = item.issue || item.position_pending || item.geometry_review;
-  const stroke = isIssue ? '#DD8500' : '#D90000';
-
-  if (item.verdict === 'correct' || item.verdict === 'partial') {
-    const path = `M ${x + w * 0.08} ${y + h * 0.50} Q ${x + w * 0.24} ${y + h * 0.72} ${x + w * 0.34} ${y + h * 0.82} Q ${x + w * 0.56} ${y + h * 0.44} ${x + w * 0.95} ${y + h * 0.06}`;
-    return (
-      <g>
-        {isSelected && (
-          <rect
-            x={x - 6}
-            y={y - 6}
-            width={w + 12}
-            height={h + 12}
-            rx={6}
-            fill="rgba(0, 126, 170, 0.12)"
-            stroke="#007EAA"
-            strokeWidth={2}
-            strokeDasharray="5 3"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
-        <path
-          d={path}
-          fill="none"
-          stroke={stroke}
-          strokeWidth={isSelected ? 4.2 : 3.2}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          vectorEffect="non-scaling-stroke"
-        />
-        {item.verdict === 'partial' && (
-          <line
-            x1={x + w * 0.45}
-            y1={y + h * 0.22}
-            x2={x + w * 0.78}
-            y2={y + h * 0.52}
-            stroke={stroke}
-            strokeWidth={3.2}
-            strokeLinecap="round"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
-      </g>
-    );
-  }
-
-  if (item.verdict === 'incorrect') {
-    if (wrongStyle === 'cross') {
-      const d = Math.min(w, h) * 0.42;
-      return (
-        <g>
-          {isSelected && (
-            <rect
-              x={x - 6}
-              y={y - 6}
-              width={w + 12}
-              height={h + 12}
-              rx={6}
-              fill="rgba(0, 126, 170, 0.12)"
-              stroke="#007EAA"
-              strokeWidth={2}
-              strokeDasharray="5 3"
-              vectorEffect="non-scaling-stroke"
-            />
-          )}
-          <line x1={cx - d} y1={cy - d} x2={cx + d} y2={cy + d} stroke={stroke} strokeWidth={3.4} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-          <line x1={cx - d} y1={cy + d} x2={cx + d} y2={cy - d} stroke={stroke} strokeWidth={3.4} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-        </g>
-      );
-    }
-    return (
-      <g>
-        <ellipse
-          cx={cx}
-          cy={cy}
-          rx={Math.max(10, w * 0.54)}
-          ry={Math.max(8, h * 0.58)}
-          fill={isSelected ? 'rgba(217, 0, 0, 0.08)' : 'none'}
-          stroke={stroke}
-          strokeWidth={isSelected ? 3.8 : 2.8}
-          vectorEffect="non-scaling-stroke"
-        />
-      </g>
-    );
-  }
-
-  return (
-    <rect
-      x={x}
-      y={y}
-      width={w}
-      height={h}
-      rx={4}
-      fill="rgba(221, 133, 0, 0.16)"
-      stroke="#DD8500"
-      strokeWidth={isSelected ? 3.5 : 2.4}
-      strokeDasharray="6 4"
-      vectorEffect="non-scaling-stroke"
-    />
-  );
+function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
+  const symbol = item.symbol;
+  if (!symbol || !item.mark_box) return null;
+  const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
+  return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+    <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`} stroke="red" fill="none">
+      {selected && <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6"/>}
+      {symbol.circle && <ellipse cx={(x+u)*w/2} cy={(y+v)*h/2} rx={(u-x)*w/2} ry={(v-y)*h/2} strokeWidth={.4}/>}
+      {symbol.paths.map((path,k)=>path.slice(1).map(([a,b],i)=>
+        <line key={k+'-'+i} x1={path[i][0]} y1={path[i][1]} x2={a} y2={b}
+          strokeLinecap={path.length===2?'round':'butt'} strokeWidth={path.length===2?.43:.25+.2*Math.sin(Math.PI*i/Math.max(1,path.length-2))}/>))}
+    </g>
+  </svg>;
 }
 
 export function Step4ReviewView({
+  activeBatchId, setActiveBatchId,
   backend,
   grading = false,
   state,
@@ -210,18 +118,19 @@ export function Step4ReviewView({
       setReview(res);
       setRunIndex((prev) => {
         if (prev !== null && res.runs.some((r) => r.run_index === prev)) return prev;
-        const firstWithIssues = res.runs.find((r) => r.pending > 0);
+        const chosen=res.runs.filter(r=>r.batch_id===activeBatchId);
+        const firstWithIssues = chosen.find(r=>r.pending>0) ?? chosen[0] ?? res.runs.find((r) => r.pending > 0);
         return firstWithIssues?.run_index ?? res.runs[0]?.run_index ?? null;
       });
     } catch (e) {
       if (request === requestId.current) setError((e as Error).message);
     }
-  }, []);
+  }, [activeBatchId]);
 
   useEffect(() => {
     void loadState();
     return () => { requestId.current += 1; };
-  }, [loadState, state.project.id, state.project.revision, grading, refresh]);
+  }, [loadState, state.project.id, state.project.revision, grading, refresh, JSON.stringify(state.marks)]);
 
   useEffect(() => {
     if (!working || saving) return;
@@ -252,7 +161,7 @@ export function Step4ReviewView({
       })
       .catch((e) => {if(!stale)setError((e as Error).message)});
     return ()=>{stale=true};
-  }, [runIndex, runVersion, refresh]);
+  }, [runIndex, runVersion, refresh, JSON.stringify(state.marks)]);
 
   const sideItems = useMemo(
     () => (runDetail?.items ?? []).filter((it) => it.page === side),
@@ -276,6 +185,7 @@ export function Step4ReviewView({
   const byRun = new Map(runs.map(r => [r.run_index, r]));
   const batchNames = new Map(runs.map(r => [r.batch_id, r.batch_name]));
   const activeBatch = (mode === 'fast' ? batch : null) ?? byRun.get(runIndex ?? -1)?.batch_id ?? '*';
+  useEffect(()=>{ if (activeBatch !== '*') setActiveBatchId(activeBatch); },[activeBatch,setActiveBatchId]);
   const issues = (review?.issues ?? []).filter(it => activeBatch === '*' || byRun.get(it.run_index)?.batch_id === activeBatch);
   const fastIdx = Math.max(0, issues.findIndex(it => issueKey(it) === fastFocus));
   const currentFastIssue = issues[fastIdx];
@@ -310,7 +220,7 @@ export function Step4ReviewView({
         setReview(res.review);
         if (targetRunIdx === runIndex) setRunDetail(res.run);
         onStateChange(res.state);
-        if (advanceAfter) {
+        if (advanceAfter && !res.run.items.find(it=>it.id===qid)?.issue) {
           if (mode === 'whole') {
             const nextIssue = res.run.items.find((it) => it.issue && it.id !== qid);
             if (nextIssue) {
@@ -437,7 +347,7 @@ export function Step4ReviewView({
 
     // Hit-test mark_box to start dragging
     const hit = sideItems.find((it) => {
-      const b = it.mark_box;
+      const b = it.symbol?.box ?? it.mark_box;
       if (!b) return false;
       const pad = 0.012;
       return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
@@ -494,7 +404,7 @@ export function Step4ReviewView({
   }
 
   const currentRunIdxInList = runs.findIndex((r) => r.run_index === runIndex);
-  const wrongStyle = review?.marks.wrong ?? 'circle';
+
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -506,7 +416,11 @@ export function Step4ReviewView({
           <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
             <button
               type="button"
-              disabled={saving} onClick={() => setMode('whole')}
+              disabled={saving} onClick={() => {
+                const first=runs.find(r=>r.batch_id===activeBatch);
+                if(mode==='fast' && first) setRunIndex(currentFastIssue?.run_index ?? first.run_index);
+                setMode('whole');
+              }}
               className={`rounded-md px-3 py-1 font-medium transition ${
                 mode === 'whole' ? 'bg-[#0D9488] text-white shadow-2xs' : 'text-slate-500 hover:text-slate-800'
               }`}
@@ -678,7 +592,13 @@ export function Step4ReviewView({
                     onReady={imageLoaded}
                     src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer + ':' + byRun.get(currentFastIssue.run_index)?.run_version)}
                     crop={currentFastIssue.crop_rect}
-                    markBox={currentFastIssue.mark_box}
+                    symbol={currentFastIssue.symbol}
+                    onPlace={saving ? undefined : (x,y)=>{
+                      const b=currentFastIssue.mark_box;
+                      const w=b&&!currentFastIssue.position_pending?b[2]-b[0]:.03, h=b&&!currentFastIssue.position_pending?b[3]-b[1]:.02;
+                      const left=Math.max(.003,Math.min(.997-w,x-w/2)),top=Math.max(.003,Math.min(.997-h,y-h/2));
+                      void applyEdit(currentFastIssue.run_index,currentFastIssue.id,{mark_box:[left,top,left+w,top+h],confirm_position:true,action:'move'},true);
+                    }}
                     targetBox={currentFastIssue.target_box}
                   />
                 </div>
@@ -710,7 +630,8 @@ export function Step4ReviewView({
                     </div>
                   )}
 
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-700">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap break-words max-h-56 overflow-auto text-slate-700">
+                    {(currentFastIssue.position_pending||currentFastIssue.geometry_review||!currentFastIssue.mark_box)&&<p className="font-bold text-red-700">批注位置待确认，请点左侧「点选批注位置」后点击落点。{currentFastIssue.geometry_note}</p>}
                     {currentFastIssue.reading_summary}
                   </div>
 
@@ -784,7 +705,7 @@ export function Step4ReviewView({
                     4 · 半对
                   </button>
                   {(currentFastIssue.geometry_review || currentFastIssue.position_pending) &&
-                    currentFastIssue.verdict !== 'needs_review' && currentFastIssue.mark_box && (
+                    !currentFastIssue.position_pending && currentFastIssue.verdict !== 'needs_review' && currentFastIssue.mark_box && (
                     <button type="button" className="col-span-2 rounded-lg border border-teal-300 py-2 text-sm text-teal-800"
                       onClick={() => void applyEdit(currentFastIssue.run_index, currentFastIssue.id,
                         { confirm_position: true, action: 'position' }, true)}>
@@ -952,7 +873,7 @@ export function Step4ReviewView({
                       {sideItems.map((it) => {
                         const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
                         if (!box) return null;
-                        return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid, wrongStyle)}</g>;
+                        return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid)}</g>;
                       })}
                     </svg>
                   </div>
@@ -1000,7 +921,8 @@ export function Step4ReviewView({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] whitespace-pre-wrap text-slate-700">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] whitespace-pre-wrap break-words max-h-56 overflow-auto text-slate-700">
+                  {(selectedItem.position_pending||selectedItem.geometry_review||!selectedItem.mark_box)&&<button className="mb-2 block font-bold text-red-700" onClick={()=>setPlaceMode(true)}>位置待确认，点此后在原卷选择落点。{selectedItem.geometry_note}</button>}
                   {selectedItem.reading_summary}
                 </div>
 
@@ -1047,7 +969,7 @@ export function Step4ReviewView({
                   </button>
                 </div>
 
-                {(selectedItem.position_pending || selectedItem.geometry_review) && (
+                {!selectedItem.position_pending && selectedItem.mark_box && selectedItem.geometry_review && (
                   <button
                     type="button"
                     disabled={saving}
@@ -1136,16 +1058,20 @@ function FastCropPreview({
   onReady,
   src,
   crop,
-  markBox,
+  symbol, onPlace,
   targetBox,
 }: {
   onReady: () => void;
   src: string;
   crop: NormBox | null;
-  markBox: NormBox | null;
+  symbol: ReviewItem['symbol'];
+  onPlace?: (x:number,y:number)=>void;
   targetBox: NormBox | null;
 }) {
   const [status, setStatus] = useState<'loading' | 'error' | 'ready'>('loading');
+  const [placing,setPlacing]=useState(false);
+  const extent=useRef([0,0,1,1]);
+  useEffect(()=>setPlacing(false),[src,crop]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -1179,18 +1105,36 @@ function FastCropPreview({
         ctx.restore();
       };
       drawBox(targetBox, '#0D9488', true);
-      drawBox(markBox, '#DD8500', false);
+      const iw=img.naturalWidth, ih=img.naturalHeight;
+      extent.current=[sx/iw,sy/ih,sw/iw,sh/ih];
+      if(symbol){
+        const [w,h]=symbol.paper,[x,y,u,v]=symbol.box;
+        ctx.save();ctx.translate(-sx,-sy);ctx.scale(iw/w,ih/h);ctx.strokeStyle='red';
+        if(symbol.circle){ctx.lineWidth=.4;ctx.beginPath();ctx.ellipse((x+u)*w/2,(y+v)*h/2,(u-x)*w/2,(v-y)*h/2,0,0,2*Math.PI);ctx.stroke();}
+        for(const path of symbol.paths) path.slice(1).forEach(([a,b],i)=>{
+          ctx.lineWidth=path.length===2?.43:.25+.2*Math.sin(Math.PI*i/Math.max(1,path.length-2));
+          ctx.beginPath();ctx.moveTo(path[i][0],path[i][1]);ctx.lineTo(a,b);ctx.stroke();
+        });
+        ctx.restore();
+      }
       setStatus('ready');
       onReady();
     };
     img.src = src;
     return () => { img.onload = null; img.onerror = null; };
-  }, [src, crop, markBox, targetBox, onReady]);
+  }, [src, crop, symbol, targetBox, onReady]);
 
   return (
     <>
     {status !== 'ready' && <p className="text-sm text-slate-600">{status === 'error' ? '裁图加载失败，请展开整卷查看。' : '正在加载作答原图…'}</p>}
+    <button className="absolute left-2 top-2 z-10 rounded-lg bg-teal-800 px-3 py-2 text-sm text-white" disabled={!onPlace||status!=='ready'} onClick={()=>setPlacing(!placing)}>{placing?'请点击落点 · 再按取消':'点选批注位置'}</button>
     <canvas
+      style={{cursor:placing?'crosshair':'default'}}
+      onClick={e=>{
+        if(!placing||!onPlace)return;
+        const r=e.currentTarget.getBoundingClientRect(),[x,y,w,h]=extent.current;
+        setPlacing(false);onPlace(x+w*(e.clientX-r.left)/r.width,y+h*(e.clientY-r.top)/r.height);
+      }}
       ref={canvasRef}
       className={status === 'ready' ? 'max-h-full max-w-full rounded-lg bg-white shadow-md' : 'hidden'}
       aria-label="局部裁图特写"

@@ -33,6 +33,26 @@ export function canAppend(setup: SetupState | null) {
   return !!setup && !setup.card_mode && setup.blank.length > 0 && !hasExistingWork(setup);
 }
 
+// 留空跳过核数，格式有误时先让老师更正。
+export function expectedCopies(input: string): number | undefined | null {
+  const text = input.trim().normalize('NFKC');
+  if (!text) return undefined;
+  const value = Number(text);
+  return /^\d+$/.test(text) && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+export function stackWarning(expected: number | undefined, result: { count: number; feed_warnings: string[] }) {
+  // 直接使用入批后的学生卷份数，后端已按来源处理首份并配好正背面。
+  const { count, feed_warnings } = result;
+  const warnings: string[] = [];
+  if (expected !== undefined && count !== expected) {
+    const difference = count < expected ? '少' : '多';
+    warnings.push(`预计学生卷 ${expected} 份，已导入 ${count} 份，${difference} ${Math.abs(count - expected)} 份。请先核对原卷和导入顺序，检查是否漏扫或重复。`);
+  }
+  if (feed_warnings.length) warnings.push('疑似多张一起进纸，请在第 3 步检查第 ' + feed_warnings.join('、') + ' 份。');
+  return warnings.join(' ');
+}
+
 export function pageLabel(kind: 'blank' | 'context', count: number, index: number) {
   if (kind === 'context') return `第 ${index + 1} 页`;
   if (count === 2) return index === 0 ? '正面' : '背面';

@@ -5,6 +5,7 @@ import secrets
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +21,7 @@ from core.app_log import (
     log_dir,
     read_recent_logs,
 )
+from core.classrooms import roster_template_bytes
 from core.native_dialog import pick_path as native_pick_path
 from core.platform_utils import open_path, open_print_settings
 from core.version import APP_VERSION
@@ -68,6 +70,17 @@ class PreviewRosterBody(BaseModel):
     path: str
 
 
+class ExportRosterTemplateBody(BaseModel):
+    path: str
+
+
+class BatchImportClassesBody(BaseModel):
+    preview_id: str | None = None
+    path: str
+    sheet_names: list[str] | None = None
+    allow_conflicts: bool = False
+
+
 class EquipmentBody(BaseModel):
     items: list[str]
     paper: Any
@@ -106,6 +119,7 @@ class SetupImportBody(BaseModel):
 
 class StackImportBody(BaseModel):
     source: str = 'scan'
+    import_id: str | None = None
     paths: list[str] | None = None
     scan_mode: str | None = None
     duplex: bool = False
@@ -166,6 +180,17 @@ class BatchClassBody(BaseModel):
     class_id: str = ''
 
 
+class RescanBody(BaseModel):
+    sheet_id: str
+    side: int = 0
+    paths: list[str] = Field(default_factory=list)
+    scan_mode: str | None = None
+
+
+class ConfirmRescanBody(BaseModel):
+    token: str
+
+
 class ExcludeSubmissionBody(BaseModel):
     excluded: bool
 
@@ -175,12 +200,18 @@ class BatchPairingBody(BaseModel):
     absent_student_ids: list[str] = Field(default_factory=list)
 
 
+class PairingChangesBody(BaseModel):
+    assignments: dict[str, str]
+    absent_student_ids: list[str] | None = None
+
+
 class AutoPairBody(BaseModel):
     online: bool = False
     refresh_unlocked: bool = False
 
 
 class GradeBatchBody(BaseModel):
+    question_id: str | None = None
     mode: str = 'fast'
     submission_index: int | None = None
     full: bool = False
@@ -260,6 +291,9 @@ class PaperSetupBody(BaseModel):
     side: int = 1
     path: str | None = None
     batch_id: str = ''
+    crop_mm: list[float] | None = None
+    fixed_origin: bool = False
+    numbers: str = ''
 
 
 class ScorecardBody(BaseModel):
@@ -491,6 +525,32 @@ def create_app(
     def list_classes(include_archived: bool = Query(default=False)):
         return {'items': session.list_classes(include_archived=include_archived)}
 
+    @app.get('/api/classes/roster-template')
+    def download_roster_template():
+        content = _run(roster_template_bytes)
+        encoded = quote('班级名单导入模板.xlsx')
+        return Response(
+            content=content,
+            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={
+                'Content-Disposition': f"attachment; filename=\"roster-template.xlsx\"; filename*=UTF-8''{encoded}",
+            },
+        )
+
+    @app.post('/api/classes/roster-template')
+    def export_roster_template(body: ExportRosterTemplateBody):
+        return _run(lambda: session.export_roster_template(body.path))
+
+    @app.post('/api/classes/batch-import/preview')
+    def preview_batch_import_classes(body: PreviewRosterBody):
+        return _run(lambda: session.preview_batch_class_import(body.path))
+
+    @app.post('/api/classes/batch-import')
+    def batch_import_classes(body: BatchImportClassesBody):
+        return _run(lambda: session.batch_import_classes(
+            body.path, body.sheet_names, allow_conflicts=body.allow_conflicts, preview_id=body.preview_id,
+        ))
+
     @app.post('/api/classes')
     def create_class(body: ClassNameBody):
         return _run(lambda: session.create_class(body.name))
@@ -618,6 +678,12 @@ def create_app(
 
     # ── Step 1: Setup & Analyze ──
 
+    @app.get('/api/scan/status')
+    def scan_status():
+        with session._lock:
+            event=getattr(session,'scan_stop',None)
+            return {'active':bool(event),'message':getattr(session,'scan_message','') or ''}
+
     @app.post('/api/scan/stop')
     def stop_scan():
         with session._lock:
@@ -667,7 +733,16 @@ def create_app(
         return _run(lambda: wf.import_stack(
             session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
             duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
+            import_id=body.import_id,
         ))
+
+    @app.get('/api/setup/import-stack/{import_id}')
+    def pdf_import_status(import_id: str):
+        return wf.pdf_import_status(session, import_id)
+
+    @app.post('/api/setup/import-stack/{import_id}/cancel')
+    def cancel_pdf_import(import_id: str):
+        return wf.pdf_import_status(session, import_id, cancel=True)
 
     @app.delete('/api/setup/pages/{kind}/{index}')
     def setup_delete_page(kind: str, index: int):
@@ -716,6 +791,10 @@ def create_app(
     def questions_bulk_confirm(body: BulkConfirmBody):
         return _run(lambda: wf.bulk_confirm_questions(session, override_ids=body.override_ids))
 
+    @app.post('/api/questions/batch-edit')
+    def questions_batch_edit(payload: dict[str, Any]):
+        return _run(lambda: wf.edit_question_batch(session, payload))
+
     @app.post('/api/questions/approve-layout')
     def questions_approve_layout():
         return _run(lambda: wf.approve_question_layout(session))
@@ -757,6 +836,17 @@ def create_app(
     def batches_set_class(batch_id: str, body: BatchClassBody):
         return _run(lambda: wf.set_batch_classroom(session, batch_id, body.class_id))
 
+    @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan')
+    def preview_rescan(batch_id: str, sub_index: int, body: RescanBody):
+        from server import rescan
+        return _run(lambda: rescan.preview(session, batch_id, sub_index, body.sheet_id,
+                                           body.side, body.paths, body.scan_mode))
+
+    @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan/confirm')
+    def confirm_rescan(batch_id: str, sub_index: int, body: ConfirmRescanBody):
+        from server import rescan
+        return _run(lambda: rescan.confirm(session, batch_id, sub_index, body.token))
+
     @app.post('/api/batches/{batch_id}/submissions/{sub_index}/exclude')
     def batches_exclude(batch_id: str, sub_index: int, body: ExcludeSubmissionBody):
         return _run(lambda: wf.toggle_submission_excluded(session, batch_id, sub_index, body.excluded))
@@ -765,6 +855,14 @@ def create_app(
     def batches_pairing(batch_id: str, body: BatchPairingBody):
         return _run(lambda: wf.save_batch_pairing(
             session, batch_id,
+            assignments=body.assignments,
+            absent_student_ids=body.absent_student_ids,
+        ))
+
+    @app.patch('/api/batches/{batch_id}/pairing')
+    def change_pairing(batch_id: str, body: PairingChangesBody):
+        return _run(lambda: wf.save_batch_pairing(
+            session, batch_id, partial=True,
             assignments=body.assignments,
             absent_student_ids=body.absent_student_ids,
         ))
@@ -785,6 +883,7 @@ def create_app(
             submission_index=body.submission_index,
             full=body.full,
             preserve_teacher=body.preserve_teacher,
+            question_id=body.question_id,
         ))
 
     # ── Step 4: Review & Fast Issue Queue ──
@@ -829,6 +928,10 @@ def create_app(
             annotated=body.annotated, numbers=body.numbers, open_after=body.open_after,
         ))
 
+    @app.post('/api/print/proof')
+    def first_sheet_proof(body: FacePdfBody):
+        return _run(lambda: rp.first_sheet_proof(session, body.batch_id, body.side, body.numbers, body.reverse))
+
     @app.post('/api/print/face-pdf')
     def print_face_pdf(body: FacePdfBody):
         return _run(lambda: rp.run_face_pdf(
@@ -849,7 +952,8 @@ def create_app(
 
     @app.post('/api/print/paper-setup')
     def paper_setup(body: PaperSetupBody):
-        return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id))
+        return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id,
+                                            crop_mm=body.crop_mm, numbers=body.numbers, fixed_origin=body.fixed_origin))
 
     @app.post('/api/print/calibration/probe')
     def print_calibration_probe(body: CalibrationProbeBody):

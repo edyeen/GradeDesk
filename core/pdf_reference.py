@@ -336,7 +336,7 @@ def layout_previews(project):
         a=decode(page);h,w=a.shape[:2]
         for q in project['questions']:
             if q['page']!=side or not valid_box(q.get('write_box')):continue
-            b=q['write_box'];col=(0,125,65) if q.get('layout_source') in ('native_pdf_v084','ocr_lines_v085','local_structure_v086','table_cell_v090','teacher_ink_v119') else (210,105,0)
+            b=q['write_box'];col=(0,125,65) if q.get('layout_source') in ('native_pdf_v084','ocr_lines_v085','local_structure_v086','table_cell_v090','teacher_ink_v119','fraction_circle') else (210,105,0)
             cv2.rectangle(a,(int(b[0]*w),int(b[1]*h)),(int(b[2]*w),int(b[3]*h)),col,2)
             number=q.get('number_bbox')
             if valid_box(number):

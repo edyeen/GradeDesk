@@ -12,6 +12,7 @@ from core.choices import choice_key, choice_verdict, has_choice_rubric, single_l
 from core.geometry import decode, encode
 from core.layout import place_mark, review_issue
 from core.marks import model_normalized_box, valid_box
+from core.model_response import mark_request_failed, request_failure_reason
 from core.ownership import center, fraction, neighbor_owns, separate_choice_ink, snap_to_unique_ink
 from core.revisions import _ink_supported
 from core.spending import SpendingStop,request_stopped
@@ -330,7 +331,14 @@ def review_revisions(config,model,initial,questions,templates,paper,record,progr
                 result.update(answer_bbox=box,ink_bbox=box,final_answer_bbox=box)
                 place_mark(result,mark_q,paper)
             return result,data,log
-        except (ValueError,OSError,cv2.error):
+        except (ValueError,OSError) as exc:
+            if log is not None or isinstance(exc,OSError):
+                reason=request_failure_reason('改写复读',exc)
+                result=_hold(row,'missing',reason)
+                mark_request_failed(result,reason)
+                return result,None,log
+            return _hold(row,'missing','未能准备改写复读原图'),None,log
+        except cv2.error:
             return _hold(row,'missing','改写专家未取得可用结果，可继续复读'),None,log
 
     progress(f'改写专家核对 {len(rows)} 道有改写或框外笔迹的题')

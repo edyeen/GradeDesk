@@ -50,6 +50,7 @@ export default function App() {
 
   const [view, setView] = useState<ActiveView>('home');
   const [grading, setGrading] = useState(false);
+  const [activeBatchId, setActiveBatchId] = useState('');
   const [openSequence, setOpenSequence] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -172,6 +173,7 @@ export default function App() {
     setBusy(true);
     try {
       const next = await api.openProject(path, discardUnsaved);
+      setActiveBatchId('');
       setOpenSequence((seq) => seq + 1);
       setConflict(null);
       setState(next);
@@ -518,6 +520,7 @@ export default function App() {
         <main className="min-h-0 flex-1 overflow-y-auto">
           {/* 首批会升级题框版本，切步或升级都不能中断批改订阅。重开同一文件才重置草稿。 */}
           <Step3GradingView
+              activeBatchId={activeBatchId} setActiveBatchId={setActiveBatchId}
             key={`grade:${state.project.id}:${openSequence}`}
             visible={view === 2}
             onGrading={setGrading}
@@ -566,6 +569,7 @@ export default function App() {
             />
           ) : view === 2 ? null : view === 3 ? (
             <Step4ReviewView
+              activeBatchId={activeBatchId} setActiveBatchId={setActiveBatchId}
               key={`review:${state.project.id}:${state.project.revision}`}
               grading={grading}
               backend={backend}
@@ -576,6 +580,7 @@ export default function App() {
             />
           ) : (
             <Step5PrintView
+              activeBatchId={activeBatchId} setActiveBatchId={setActiveBatchId}
               state={state}
               onStateChange={setState}
               onNotify={notify}

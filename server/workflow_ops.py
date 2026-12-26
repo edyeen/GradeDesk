@@ -1,17 +1,20 @@
 """Milestone 2 workflow operations: Step 1 (setup), Step 2 (answers & layout), Step 3 (batches, pairing & grading)."""
 import copy
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import errno
+import tempfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 import time
 import uuid
 
-from core.answers import confirm_rubric
+from core.answers import can_bulk_confirm, confirm_rubric
 from core.app_state import invalidate_print_jobs
 from core.api_pool import batch_budget, concurrency, parse_keys, parse_parallel_limit, route_batch_budget
 from core.auto_review import grade_with_review
 from core.batching import (
     append_duplex_pdf,
-    corner_marks,
     append_scan_pages,
     edit_pairing_page,
     latest_runs,
@@ -44,6 +47,8 @@ from core.review_cleanup import needs_saved_choice_check, recheck_saved_choices
 from core.roster_matcher import PAIR_FIELDS, apply_roster_results, pairing_locked, read_headers, roster_entries, switch_class
 from core.spending import SpendingStop, init_request_runtime, request_stopped
 from core.teacher_layout import aligned_samples, detects_coloured_answers, is_teacher_page, validate_template_layout_before_batch
+from server.grade_trial import trial_summary
+from server.question_batch import apply_batch, layout_token, synced_row
 
 
 def _page_meta(page: dict, index: int) -> dict:
@@ -420,10 +425,16 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
 
     def work(report, cancel):
         from core.pdf_reference import apply_native_pages
+        from threading import Event
         from core.reference_pair import STUDENT_REFERENCE, answer_source_pages, map_answer_geometry
         from core.table_slots import split_comparison_rows
         from core.vision_layout import generate, primary_layout, uses_dashscope_official
 
+        if cancel is None:
+            cancel = Event()
+        if cancel.is_set():
+            return None
+        config['_cancel_event'] = cancel
         n = len(pages)
         student = bool(project_snapshot.get('student_answer_source'))
         mode = pages[0].get('answer_mode') if not teacher else None
@@ -482,10 +493,18 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 if not use_teacher:
                     obj['questions'] = apply_native_pages(obj['questions'], pages)
                     obj['questions'], _ = split_comparison_rows(obj['questions'], pages[:n], lambda msg: report(msg, 0.8))
+                samples = aligned_samples(project_snapshot, cancel=cancel) if use_teacher else None
+                if cancel.is_set():
+                    return None
+                def layout_progress(message):
+                    if cancel.is_set():
+                        raise InterruptedError('已取消识别')
+                    report(message, 0.9)
                 obj['questions'], obj['layout_report'], summary = primary_layout(
-                    obj['questions'], pages, work_data, lambda msg: report(msg, 0.9),
-                    use_teacher, aligned_samples(project_snapshot) if use_teacher else None,
+                    obj['questions'], pages, work_data, layout_progress, use_teacher, samples,
                 )
+                if cancel.is_set():
+                    return None
                 if card:
                     from core.card_layout import merge_answers,locate,check_key
                     from core.geometry import decode
@@ -501,7 +520,11 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                     obj['notes'] = (obj.get('notes') or '') + '\n' + summary
 
         except Exception as exc:
+            if cancel.is_set():
+                return None
             with session._lock:
+                if cancel.is_set():
+                    return None
                 if records and _same_project_target(session, target_project, target_gen, target_pid):
                     session.project.setdefault('records', []).extend(records)
                     _checkpoint(session)
@@ -510,6 +533,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             raise
 
         with session._lock:
+            if cancel.is_set():
+                return None
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 cancel.set()
                 return {'discarded': True, 'reason': '项目已切换，旧识别结果未写入当前项目。'}
@@ -542,6 +567,17 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
 # ───────────────────────── Step 2: Questions & Layout ─────────────────────────
 
 
+def _pending_answers(project):
+    pending=[]
+    for batch in project.get('batches',[]):
+        runs=latest_runs(project,batch['id'])
+        ids=sorted({row['id'] for run in runs.values() for row in run.get('results',[]) if row.get('answer_stale')})
+        if ids:
+            pending.append(dict(id=batch['id'],name=batch.get('name') or batch['id'],question_ids=ids,
+                                mode='precise' if any(r.get('grading_mode')=='precise' for r in runs.values()) else 'fast'))
+    return pending
+
+
 def get_questions_state(session):
     with session._lock:
         qs = session.project.get('questions', [])
@@ -549,6 +585,8 @@ def get_questions_state(session):
         issues_raw = validate_template_layout_before_batch(session.project, blank, qs) if qs and blank else []
         issues = [{'label': label, 'reasons': list(reasons)} for label, reasons in issues_raw]
         return {
+            'layout_token': layout_token(session),
+            'regrade_batches': _pending_answers(session.project),
             'items': copy.deepcopy(qs),
             'blank_count': len(blank),
             'layout_approved': layout_is_approved(session.project, qs) if qs and blank else False,
@@ -556,6 +594,12 @@ def get_questions_state(session):
             'notes': str(session.project.get('notes', '')),
             'confirmed_count': sum(1 for q in qs if q.get('confirmed')),
         }
+
+
+def edit_question_batch(session, payload: dict):
+    with session._lock:
+        undo_id = apply_batch(session, payload)
+        return {'questions': get_questions_state(session), 'state': session.state_summary(), 'undo_id': undo_id}
 
 
 def add_question(session, payload: dict):
@@ -629,6 +673,9 @@ def update_question(session, question_id: str, payload: dict):
         content_changed = False
         for text_field in ('group', 'label', 'type', 'prompt', 'answer', 'rubric', 'context_note'):
             if text_field in payload:
+                if (target.get('context_status_error') and text_field in ('answer', 'rubric')
+                        and not isinstance(payload[text_field], str)):
+                    raise ValueError('请填写参考答案和评分规则。')
                 val = str(payload[text_field]).strip()
                 if updated.get(text_field, '') != val:
                     updated[text_field] = val
@@ -640,10 +687,16 @@ def update_question(session, question_id: str, payload: dict):
                 updated['page'] = new_page
                 content_changed = True
         if 'needs_context' in payload:
+            if target.get('context_status_error') and type(payload['needs_context']) is not bool:
+                raise ValueError('请明确选择是否仍缺少必要资料。')
             new_missing = bool(payload['needs_context'])
             if bool(updated.get('needs_context', False)) != new_missing:
                 updated['needs_context'] = new_missing
                 content_changed = True
+        if target.get('context_status_error'):
+            if payload.get('confirm') is not True and not updated.get('needs_context'):
+                raise ValueError('请核对答案和评分规则后点“保存并确认此题”解除资料提示。')
+            updated['context_note'] = target.get('context_note') or target['context_status_error']
         geometry_changed = False
         region_changed = False
         keep_read_region = 'read_region' in payload and payload['read_region'] is not None
@@ -682,7 +735,7 @@ def update_question(session, question_id: str, payload: dict):
             if updated.get('needs_context') or not updated.get('answer', '').strip() or not updated.get('rubric', '').strip():
                 raise ValueError('请补全参考答案与评分规则并取消“缺少资料”后再确认。')
             before_rubric = updated.get('rubric', '')
-            confirm_rubric(updated)
+            confirm_rubric(updated, individual=True)
             if updated.get('rubric', '') != before_rubric:
                 content_changed = True
         elif payload.get('confirm') is False:
@@ -695,11 +748,17 @@ def update_question(session, question_id: str, payload: dict):
         if not changed:
             return {'questions': get_questions_state(session), 'state': session.state_summary()}
         changes = []
-        if region_changed and not content_changed:
+        # 旧客户端仍使用整卷修订协议，工作台显式选择按题重批。
+        answer_only=(payload.get('regrade_one') is True and content_changed and not geometry_changed
+                     and any(updated.get(k)!=target.get(k) for k in ('answer','rubric'))
+                     and all(updated.get(k)==target.get(k) for k in ('prompt','type','page','needs_context')))
+        if answer_only or (region_changed and not content_changed):
             old_version = int(target.get('region_version', 0))
             updated['region_version'] = old_version + 1
             runs = [run for run in session.project.get('runs', ())
                     if not run.get('comparison_only') and run.get('revision') == session.project.get('revision', 0)]
+            if answer_only:
+                runs=list({r['submission']:r for r in runs}.values())
             if sync_only:
                 # 同一份原纸只同步最新有效记录，保留旧批次的历史快照。
                 runs = list({run['submission']: run for run in runs}.values())
@@ -710,21 +769,13 @@ def update_question(session, question_id: str, payload: dict):
                         continue
                     next_row = row.copy()
                     if sync_only:
-                        if (row.get('region_stale') or row.get('region_version', old_version) != old_version
-                                or run.get('coordinate_space') != 'template' or row.get('page') != updated['page']):
-                            raise ValueError('存在已失效或跨页的旧结果，请先重批此题。')
-                        if not row.get('position_pending'):
-                            # 清除旧参照，保留教师逐卷手动拖动的批注。整批算完才写回。
-                            next_row.pop('corner_target', None)
-                            corner_marks(preview, run, [next_row])
-                            if not valid_box(next_row.get('corner_target')):
-                                raise ValueError('新书写框无法映射到原纸，请检查位置。尚未修改任何批注。')
-                            next_row['mark_region_version'] = old_version + 1
-                        for key in ('verdict_region_version', 'transcription_region_version'):
-                            if next_row.get(key) == old_version:
-                                next_row[key] = old_version + 1
-                        next_row['region_version'] = old_version + 1
+                        next_row = synced_row(preview, run, row, updated)
                     else:
+                        if answer_only:
+                            next_row['answer_stale']=True
+                            if not row.get('region_stale') or row.get('answer_stale'):
+                                for key in ('verdict_region_version','transcription_region_version','mark_region_version'):
+                                    if next_row.get(key,old_version)==old_version:next_row[key]=old_version+1
                         next_row['region_stale'] = True
                         next_row['reviewed'] = False
                         next_row.pop('auto_approved', None)
@@ -734,9 +785,9 @@ def update_question(session, question_id: str, payload: dict):
         seed_layout(qs)
         if geometry_changed:
             session.project.pop('teacher_layout_approval', None)
-        if content_changed:
+        if content_changed and not answer_only:
             _invalidate(session)
-        elif region_changed:
+        elif region_changed or answer_only:
             affected_batches = set()
             subs = session.project.get('submissions', ())
             for sub_idx, row, next_row in changes:
@@ -751,7 +802,7 @@ def update_question(session, question_id: str, payload: dict):
                     session.project,
                     faces={int(updated.get('page', 1))},
                     batch_ids=affected_batches,
-                    reason='批注位置已同步，请重新导出' if sync_only else '题框已调整，需重批并重新打印',
+                    reason='参考答案已改，请重批此题再打印' if answer_only else ('批注位置已同步，请重新导出' if sync_only else '题框已调整，需重批并重新打印'),
                 )
             session.dirty = True
         _checkpoint(session)
@@ -760,6 +811,9 @@ def update_question(session, question_id: str, payload: dict):
 
 def delete_question(session, question_id: str):
     with session._lock:
+        session._ensure_no_active_project_task('删除题目')
+        if session.project.get('runs'):
+            raise ValueError('已有批改记录，不能删除题目。')
         qs = session.project.get('questions', [])
         before = len(qs)
         session.project['questions'] = [q for q in qs if q['id'] != question_id]
@@ -783,7 +837,7 @@ def bulk_confirm_questions(session, *, override_ids: list[str] | None = None):
             for q in qs:
                 if q['id'] not in id_set:
                     continue
-                if q.get('answer', '').strip() and q.get('rubric', '').strip():
+                if can_bulk_confirm(q, override=True):
                     before = (bool(q.get('confirmed')), bool(q.get('needs_context')), q.get('rubric', ''))
                     if q.get('needs_context'):
                         q['teacher_override_note'] = q.get('context_note', '')
@@ -800,7 +854,7 @@ def bulk_confirm_questions(session, *, override_ids: list[str] | None = None):
                     skipped += 1
         else:
             for q in qs:
-                if not q.get('needs_context') and q.get('answer', '').strip() and q.get('rubric', '').strip():
+                if can_bulk_confirm(q):
                     before = (bool(q.get('confirmed')), q.get('rubric', ''))
                     confirm_rubric(q)
                     after = (bool(q.get('confirmed')), q.get('rubric', ''))
@@ -830,9 +884,54 @@ def approve_question_layout(session):
         return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
 
+@dataclass
+class _PdfImport:
+    token: str
+    message: str = '正在打开整叠 PDF'
+    cancelled: bool = False
+    saving: bool = False
+
+    def check(self):
+        if self.cancelled:
+            raise ValueError('已取消整叠 PDF 导入，本次页面未写入作业。')
+
+
+def pdf_import_status(session, token, *, cancel=False):
+    # Only the caller that started this import may stop it. Never stop the scanner.
+    job = getattr(session, '_pdf_import', None)
+    if job is None or job.token != token:
+        return {'message': '', 'cancellable': False}
+    if cancel and not job.saving:
+        with session._lock:
+            if getattr(session, '_pdf_import', None) is job and not job.saving:
+                job.cancelled = True
+    return {'message': '正在取消导入…' if job.cancelled else job.message,
+            'cancellable': not job.saving and not job.cancelled}
+
+
+@contextmanager
+def _pdf_staging(session, token):
+    from core.image_store import AssetWriter
+    job = _PdfImport(token)
+    with session._lock:
+        if getattr(session, '_pdf_import', None):
+            raise ValueError('请等待正在导入的整叠 PDF 完成。')
+        session._pdf_import = job
+    try:
+        with tempfile.TemporaryDirectory(prefix='gradedesk-pdf-') as directory:
+            yield job, AssetWriter(Path(directory) / 'stack')
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise ValueError('空间不足，请检查临时目录和作业目录所在磁盘的可用空间。') from exc
+        raise
+    finally:
+        with session._lock:
+            session._pdf_import = None
+
+
 def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
                   duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
-                  class_id: str | None = None, progress=None):
+                  class_id: str | None = None, progress=None, import_id: str | None = None):
     """Import one full stack: first sheet as teacher copy, the rest as a student batch.
 
     Compatible with the classic '整叠作业' flow. Sources: scan / pdf / photos / mobile.
@@ -860,7 +959,7 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
         if any(target_project.get(k) for k in ('blank','questions','submissions','runs','batches','pending_scan')):
             raise ValueError('已有试题、学生卷或配对草稿。请新建作业后再整叠导入，原项目已保留。')
 
-    with session.project_operation() as (target_project, target_gen, target_pid, op_token):
+    with session.project_operation() as (target_project, target_gen, target_pid, op_token), ExitStack() as resources:
         with session._lock:
             check_target()
             paper = target_project.get('settings', {}).get('paper') or session.equipment['paper']
@@ -868,7 +967,16 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
         if source == 'scan':
             pages = capture(session, paper, duplex, scan_mode=scan_mode)
         elif source == 'pdf':
-            pages = read_stack_pdf(paths[0], duplex, progress)
+            job, staging = resources.enter_context(_pdf_staging(session, import_id or op_token))
+
+            def report(message):
+                job.check()
+                job.message = message
+                progress(message)
+                job.check()
+
+            pages = read_stack_pdf(paths[0], duplex, report, staging=staging)
+            job.check()
         else:
             if any(Path(p).suffix.lower()=='.pdf' for p in paths):
                 raise ValueError('照片与 PDF 请分开导入。')
@@ -886,9 +994,15 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 raise ProjectConflictError('项目已切换，整叠导入结果未写入当前项目。')
             check_target()
+            if source == 'pdf':
+                # The stop endpoint shares this lock. Once committing, report the real save result.
+                job.check()
+                job.saving = True
+                job.message = '正在核对纸张并保存作业…'
             # Validate and checkpoint the complete batch together. Never save an intermediate empty project.
             original = dict(target_project)
             was_dirty = session.dirty
+            before_save = session._review_file_baseline
             try:
                 target_project.update(blank=teachers, submissions=[], batches=[], pending_scan={
                     'fronts': [r['pages'][0] for r in rows],
@@ -897,13 +1011,17 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
                 _set_source(target_project, answer_source == 'teacher', answer_source == 'student')
                 _invalidate(session)
                 result = commit_pending_batch(session, name=name, class_id=cid)
-            except Exception:
+                result.update(teacher_pages=len(teachers), feed_warnings=suspects, setup=get_setup_state(session))
+            except Exception as exc:
+                if session._review_file_baseline is not before_save:
+                    # The checkpoint succeeded; a later preview error must not undo it.
+                    session.project_generation += 1
+                    raise ValueError('整叠作业已保存，但刷新失败。请重开作业核对，无需重复导入。') from exc
                 target_project.clear()
                 target_project.update(original)
                 session.dirty = was_dirty
                 raise
             session.project_generation += 1
-            result.update(teacher_pages=len(teachers), feed_warnings=suspects, setup=get_setup_state(session))
             return result
 
 
@@ -972,6 +1090,7 @@ def get_batches_state(session):
                 subs.append({
                     'index': idx,
                     'sheet_no': sheet_no,
+                    'sheet_id': sub.get('id', ''),
                     'name': sub.get('name', f'原纸 {sheet_no:03d}'),
                     'page_count': len(sub.get('pages', [])),
                     'mapping': list(sub.get('mapping', [])),
@@ -979,7 +1098,7 @@ def get_batches_state(session):
                     'student_id': sub.get('student_id') or '',
                     'student_name': sub.get('student_name') or '',
                     'student_match_status': sub.get('student_match_status') or '',
-                    'student_binding_locked': bool(sub.get('student_binding_locked', False)),
+                    'student_binding_locked': bool(pairing_locked(sub)),
                     'graded': bool(run and results),
                     'run_index': run_index_map.get(id(run)) if run else None,
                     'issue_count': issues,
@@ -1057,6 +1176,9 @@ def capture(session,paper,duplex,scan_mode=None):
         event=session.scan_stop=threading.Event()
     try:
         progress=lambda msg:setattr(session,'scan_message',msg)
+        def scan_notify(pages):
+            session.scan_message=f'已扫描 {len(pages)} 面'
+        settings['_notify_pages']=scan_notify
         if sys.platform == 'darwin':
             from core.mac_scanner import profile_value, scan_pages
             if not profile_value(settings.get('scanner_profile')).strip():
@@ -1070,7 +1192,9 @@ def capture(session,paper,duplex,scan_mode=None):
     except Exception as exc:
         raise _scan_failure(ScanStopped() if event.is_set() else exc,mode) from exc
     finally:
-        with session._lock:session.scan_stop=None
+        with session._lock:
+            session.scan_stop=None
+            session.scan_message=''
     # Drivers can still return valid pages after a stop, even during PDF decoding.
     if event.is_set():raise ValueError(str(ScanStopped()))
     return pages
@@ -1305,7 +1429,8 @@ def toggle_submission_excluded(session, batch_id: str, sub_index: int, excluded:
         return {'batches': get_batches_state(session), 'state': session.state_summary()}
 
 
-def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str], absent_student_ids: list[str]):
+def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str],
+                       absent_student_ids: list[str] | None, partial: bool = False):
     with session._lock:
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1319,20 +1444,27 @@ def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str], a
         students = {s['id']: s for s in classroom['students']}
         entries = [(i, s) for i, s in enumerate(session.project.get('submissions', []))
                    if s.get('batch_id') == batch_id and not s.get('excluded')]
-        chosen = {int(k): str(v) for k, v in assignments.items() if str(v)}
-        if not chosen.keys() <= {i for i, _ in entries}:
+        # PATCH 只修改指定卷，空值表示主动解除。旧版 POST 仍按整批替换。
+        chosen = {int(k): str(v) for k, v in assignments.items() if partial or str(v)}
+        if not chosen.keys() <= {i for i, _ in entries} or (partial and len(chosen) != len(assignments)):
             raise ValueError('本批次的作业已变化，请刷新后重新核对名单。')
-        missing = set(absent_student_ids)
-        assigned_ids = [chosen[i] for i, _ in entries if i in chosen]
+        if partial and absent_student_ids is None:
+            missing = set(batch.get('absent_student_ids') or []) - set(chosen.values())
+        else:
+            missing = set(absent_student_ids or [])
+        # 先用保存后的完整名单校验重复，再只写入教师选择的卷。
+        assigned_ids = [sid for i, sub in entries
+                        if (sid := chosen.get(i, sub.get('student_id') if partial else None))]
         if (len(assigned_ids) != len(set(assigned_ids))
                 or not set(assigned_ids).issubset(students)
                 or not missing.issubset(students)
                 or set(assigned_ids).intersection(missing)):
             raise ValueError('有重复配对或配到了缺交学生，请核对。')
 
-        before = [(sub, {k: sub[k] for k in PAIR_FIELDS if k in sub}) for _, sub in entries]
+        targets = [(i, sub) for i, sub in entries if not partial or i in chosen]
+        before = [(sub, {k: sub[k] for k in PAIR_FIELDS if k in sub}) for _, sub in targets]
         old_absent = batch.get('absent_student_ids')
-        for i, sub in entries:
+        for i, sub in targets:
             sid = chosen.get(i)
             # Saving one header must not mark other unread papers as manually skipped.
             if not sid and not sub.get('student_id'):
@@ -1439,7 +1571,8 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
 
 
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
-                     submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True):
+                     submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True,
+                     question_id: str | None = None):
     if mode not in MODE_LABELS:
         raise ValueError('无效的批改模式。')
     with session._lock:
@@ -1447,6 +1580,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         if batch is None:
             raise FileNotFoundError('找不到对应批次。')
         qs = copy.deepcopy(session.project.get('questions', []))
+        trial = submission_index is not None and question_id is None and not full
+        trial_questions = copy.deepcopy(qs) if trial else None
+        trial_profile = session.model_profile if trial else None
         if not qs:
             raise ValueError('请先在第 2 步生成或添加参考答案。')
         if any(not q.get('confirmed') for q in qs):
@@ -1464,16 +1600,23 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         from core.subjects import apply_rules
         qs = apply_rules(session.project, qs)
         grader, reviewer, scope = _build_grade_connections(session, mode)
-        if session.project.get('layout_engine_version', 0) < 86:
+        if question_id is None and session.project.get('layout_engine_version', 0) < 86:
             _invalidate(session)
             session.project['calibrations'] = {}
             session.project['layout_engine_version'] = 86
 
-        requested = list(select_work(
-            session.project, batch_id, qs,
-            'card' if grader.get('_card_judge') else grader.get('_grading_mode'),
-            selected=submission_index, full=full,
-        ))
+        if question_id is not None:
+            if full or submission_index is not None or not any(q['id']==question_id for q in qs):
+                raise ValueError('请选择有效的单道题。')
+            requested=[(i,r,{question_id}) for i,r in latest_runs(session.project,batch_id).items()
+                       if not session.project['submissions'][i].get('excluded') and
+                       any(v.get('id')==question_id and v.get('answer_stale') for v in r.get('results',()))]
+        else:
+            requested = list(select_work(
+                session.project, batch_id, qs,
+                'card' if grader.get('_card_judge') else grader.get('_grading_mode'),
+                selected=submission_index, full=full,
+            ))
         if not requested:
             raise ValueError('所选范围没有需要继续批改的题目。')
 
@@ -1568,11 +1711,16 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         attempted = resolved = remaining = 0
         completed = failed = 0
         records_buf = []
+        trial_records = []
+        trial_run = None
 
         def record_fn(entry):
             records_buf.append(entry)
+            if trial:
+                trial_records.append(entry)
 
         def save_partial_run(run_obj, touched_ids: set[str] | None = None):
+            nonlocal trial_run
             with session._lock:
                 if not _same_project_target(session, target_project, target_gen, target_pid):
                     cancel.set()
@@ -1596,7 +1744,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
 
                 runs = session.project.setdefault('runs', [])
                 existing = next(
-                    (idx for idx, r in enumerate(runs)
+                    (idx for idx in reversed(range(len(runs))) for r in [runs[idx]]
                      if r.get('submission') == run_obj['submission']
                      and r.get('revision') == run_obj['revision']
                      and not r.get('comparison_only')),
@@ -1688,7 +1836,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                         merged_row['mark_box'] = copy.deepcopy(live_row['mark_box'])
                                         merged_row['position_pending'] = False
                                         merged_row['geometry_review'] = False
-                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper)
+                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper, run=run_obj)
                                 if teacher_edited_transcription:
                                     merged_row['transcription'] = copy.deepcopy(live_row.get('transcription', ''))
                                     merged_row['teacher_transcription'] = True
@@ -1708,6 +1856,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                     merged_row,
                                     live_q,
                                     live_paper,
+                                    run=run_obj,
                                     model_transcription=r_trans,
                                     model_is_blank=r_blank,
                                 )
@@ -1821,6 +1970,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     records_buf.clear()
                 cache_dirty['flag'] = False
                 _checkpoint(session)
+                if trial:
+                    trial_run = run_obj
                 return True, final_summary
 
         def _run_has_unfinished_requests(run_dict: dict) -> bool:
@@ -1855,7 +2006,13 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 prepared = None
                 local_fixed = 0
                 stale_ids: set[str] = set()
-                if targets is not None and old:
+                if question_id:
+                    side=next(q['page'] for q in qs if q['id']==question_id)
+                    stored=old.get('review_pages',{}).get(str(side))
+                    reg=old.get('registrations',{}).get(str(side),{})
+                    if stored and reg.get('alignment_checked') and not reg.get('print_frame'):
+                        prepared={side:(stored,reg.copy())}
+                elif targets is not None and old:
                     stale_ids = {r['id'] for r in old.get('results', ()) if r.get('region_stale')}
                     replayable = targets - stale_ids
                     replayed = replay_scores(old, qs, replayable, paper) if replayable else set()
@@ -1923,7 +2080,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                         targets = None
 
                 resume_initial = None
-                if reviewer and not local.get('_card_judge') and old and targets and prepared is not None:
+                if not question_id and reviewer and not local.get('_card_judge') and old and targets and prepared is not None:
                     resume_initial = resume_review_input(old, targets, local, signatures)
                 raw_result = grade_with_review(
                     local, qs, templates, subs[idx], paper, record_fn, announce,
@@ -1962,19 +2119,24 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                 (grader.get('_meter') or {}).get('stop_reason')
                                 or '达到本次请求次数或 Token 预算上限，本份作业尚未开始识别。'
                             )
-                        return idx, None, RuntimeError('模型请求未完成，未取得有效识别结果。')
+                        reason = next((r['reason'] for r in fresh_rows if r.get('reason')), None)
+                        return idx, None, RuntimeError(reason or '模型请求未完成，未取得有效识别结果。')
 
+                if question_id and {v.get('id') for v in raw_result.get('results',())}!={question_id}:
+                    raise ValueError('未获得本题独立判分，保留原记录。')
                 # Stamp before merging so untouched questions retain their own route.
                 for first in raw_result.get('original_results', ()):
                     first['initial_signature'] = signatures[0]
                 for item in ((raw_result.get('dual_review') or {}).get('items') or {}).values():
                     item['review_signature'] = signatures[1]
+                raw_result.setdefault('auto_review_summary',{'attempted':len(raw_result.get('results',[])), 'resolved':0})
                 result = merge_results(old, raw_result, targets, qs, paper, preserve_teacher=preserve_teacher)
                 q_versions = {q['id']: q.get('region_version', 0) for q in qs}
                 refreshed_ids = set(targets) if targets is not None else {r['id'] for r in result.get('results', [])}
                 for r in result.get('results', []):
                     if r.get('id') in refreshed_ids:
                         r.pop('region_stale', None)
+                        r.pop('answer_stale', None)
                         if r['id'] in q_versions:
                             r['region_version'] = q_versions[r['id']]
                 if targets is not None and old:
@@ -2197,7 +2359,18 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 summary_message = '批改未完成：' + '，'.join(parts_msg) + '，请检查模型连接后继续批改'
         elif failed > 0 and completed == 0:
             summary_message = f'批改未完成：失败 {failed} 份，待复核 {remaining} 题'
-        return {
+        estimate = None
+        if trial and completed and not failed and not cancel.is_set():
+            with session._lock:
+                if (_same_project_target(session, target_project, target_gen, target_pid)
+                        and session.project.get('revision') == rev and session.project.get('questions') == trial_questions
+                        and session.model_profile is trial_profile):
+                    estimate = trial_summary(
+                        session.project, batch_id, submission_index, trial_run, mode=mode,
+                        records=trial_records, meter=grader.get('_meter', {}), token_limit=grader.get('token_stop'),
+                        fresh=fully_completed == 1 and work_items[0][1] is None and not budget_hit,
+                    )
+        summary = {
             'completed': completed,
             'fully_completed': fully_completed,
             'partial': partial,
@@ -2215,6 +2388,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             'summary_message': summary_message,
             'failures': failures,
         }
+        if estimate:
+            summary['trial'] = {**estimate, 'project_id': target_pid}
+        return summary
 
     return _submit_project_task(session, tasks, 'grade', work)
 

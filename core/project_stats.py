@@ -4,7 +4,60 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from core.layout import answer_needs_review, row_incomplete_review_reason
 from core.marks import DECIDED, score
+from core.roster_matcher import pairing_locked
+
+
+def confirmed_student_id(sub):
+    """Old bindings can lack a lock. An automatic suggestion is not a binding."""
+    if pairing_locked(sub) and sub.get('student_match_status') in (None, '', 'confirmed', 'matched'):
+        return sub.get('student_id')
+
+
+def check_batch_class(batch, room):
+    linked = (batch.get('classroom') or {}).get('id')
+    if linked and linked != room.get('id'):
+        raise ValueError('批次关联班级已改变，请重新核对当前班级和名单。')
+
+
+def score_issue(q, r, run, sub):
+    """Return the reason a result cannot count, without changing the review or print state."""
+    if not r:
+        return '缺少判分，请单题重批'
+    version = q.get('region_version', 0)
+    # Single-answer edits also advance region_version. Mark placement has its own version.
+    stale = (r.get('region_version', 0) != version
+             or r.get('verdict_region_version', version) != version
+             or r.get('transcription_region_version', version) != version)
+    if r.get('answer_stale') or r.get('region_stale') or stale:
+        reason = '参考答案已改' if r.get('answer_stale') else '题框或判分版本已变更'
+        if r.get('teacher_verdict'):
+            return reason + '，已保留教师改判，请单题重批并确认是否沿用原判'
+        return reason + '，请到第 2 步单题重批'
+    # Regrading can carry a teacher verdict forward and auto-approve the new row.
+    # An explicit teacher verdict clears auto_approved.
+    if version and r.get('teacher_verdict') and r.get('auto_approved'):
+        return '重批保留了教师改判，请核对原卷并确认是否沿用原判'
+    page = q.get('page')
+    if r.get('page') != page or ('mapping' in sub and page not in (sub['mapping'] or ())):
+        return '题目与原卷页码不符，请核对页面后单题重批'
+    if r.get('incomplete_review_hold'):
+        return '独立复判未完成或存在分歧，请核对判分'
+    reason = row_incomplete_review_reason(run, r)
+    if reason:
+        return reason
+    if r.get('verdict') not in DECIDED or answer_needs_review(r):
+        return '答案待判断，请先核对判分'
+    # Teacher decisions can have reviewed=False solely because no mark can be placed.
+    # A geometry warning alone can also mean that the answer region is uncertain.
+    teacher_position_only = r.get('teacher_verdict') and (r.get('position_pending') or r.get('geometry_review'))
+    if r.get('geometry_review') and not (r.get('position_pending') or teacher_position_only):
+        return '作答位置待确认，请先核对判分'
+    legacy = 'page' not in q and 'reviewed' not in r
+    if not legacy and not r.get('reviewed') and not teacher_position_only:
+        return '判分尚未复核，请先完成核对'
+    return None
 
 
 def band(correct, count):
@@ -57,13 +110,12 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
     selections={q['id']:dict.fromkeys((*options(q),'未答','不明'),0) for q in questions if options(q)}
     counts = Counter()
     fully_reviewed = []
-    for run in latest.values():
+    for index, run in latest.items():
         rows = {r['id']: r for r in run['results']}
         correct = reviewed = 0
         for q in questions:
             r = rows.get(q['id'], {})
-            if (r.get('reviewed') and not r.get('position_pending') and not r.get('geometry_review')
-                    and r.get('verdict') in DECIDED and r.get('page') == q['page']):
+            if not score_issue(q, r, run, project['submissions'][index]):
                 # A blank is an assessed wrong answer, not a missing review.
                 if q['id'] in selections:
                     dist=selections[q['id']]
@@ -132,7 +184,7 @@ def attendance_summary(project,classrooms,batch_ids=None):
             count=Counter()
             for sub in papers[batch['id']]:
                 has_papers=True
-                sid=sub.get('student_id')
+                sid=confirmed_student_id(sub)
                 if sid in valid:
                     count[sid]+=1
                 else:
