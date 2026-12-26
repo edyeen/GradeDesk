@@ -52,7 +52,7 @@ def symbol_box(box,verdict,options):
 def display_mark_box(box,verdict,options,paper=None,*,manual_size=False):
     return symbol_box(base_mark_box(box,verdict,options,paper,manual_size=manual_size),verdict,options)
 
-def styled_box(row,question,options,paper):
+def styled_box(row,question,options,paper,*,run=None):
     """Calculate the final box once, always starting from the saved original."""
     opts=mark_options(options)
     original=row.get('mark_box')
@@ -64,8 +64,19 @@ def styled_box(row,question,options,paper):
     if not sizing and not position:return box
     q=question or {}
     writing=q.get('write_box')
-    if not valid_box(writing):writing=row.get('ink_bbox')
-    areas={'write':writing,'question':q.get('bbox')}
+    from_ink=not valid_box(writing)
+    if from_ink:writing=row.get('ink_bbox')
+    area=q.get('bbox')
+    side=str(row.get('page',q.get('page',1)))
+    frame=(run or {}).get('registrations',{}).get(side,{}).get('print_frame')
+    if frame:
+        # T/F 已确认墨迹和改写后的最终答案与 mark_box 一样，已在复核图的纸面坐标中。
+        from core.print_geometry import physical_box
+        paper_ink=from_ink and (row.get('tf_status')=='resolved' or writing==row.get('final_answer_bbox'))
+        if not paper_ink:
+            writing=physical_box(writing,frame)
+        area=physical_box(area,frame)
+    areas={'write':writing,'question':area}
     target=areas.get(position.split('_')[0])
     size=areas.get(sizing)
     w,h=box[2]-box[0],box[3]-box[1]
@@ -79,12 +90,12 @@ def styled_box(row,question,options,paper):
     x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
     return [x,y,x+w,y+h]
 
-def output_rows(rows,project,options,paper):
+def output_rows(rows,project,options,paper,*,run=None):
     qs={q['id']:q for q in project.get('questions',[])}
-    return [dict(r,_display_box=styled_box(r,qs.get(r['id']),options,paper)) for r in rows]
+    return [dict(r,_display_box=styled_box(r,qs.get(r['id']),options,paper,run=run)) for r in rows]
 
-def review_symbol(row,q,options,paper):
-    b=styled_box(row,q,options,paper)
+def review_symbol(row,q,options,paper,*,run=None):
+    b=styled_box(row,q,options,paper,run=run)
     if not valid_box(b) or row.get('position_pending'):return None
     opts=mark_options(options)
     verdict=row.get('verdict')

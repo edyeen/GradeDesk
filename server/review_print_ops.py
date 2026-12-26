@@ -99,7 +99,7 @@ def _enrich_row(session, run, row, question, original):
         'geometry_review': bool(row.get('geometry_review', False)),
         'geometry_note': row.get('geometry_note') or '',
         'mark_box': row.get('mark_box'),
-        'symbol': review_symbol(row,question,session.mark_options,paper),
+        'symbol': review_symbol(row,question,session.mark_options,paper,run=run),
         'check_style': row.get('check_style') or '轻快勾',
         'reading_summary': _reading_text(run, row, original),
         'crop_rect': crop_rect,
@@ -487,7 +487,9 @@ def _face_plan_for_batch(session, batch_id: str, side: int, *, reverse: bool = F
     options = mark_options(session.mark_options)
     from core.marks import output_rows
     paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
-    return [dict(item, marks=options,rows=output_rows(item['rows'],session.project,options,paper)) for item in plan]
+    runs = latest_runs(session.project, batch_id)
+    return [dict(item, marks=options, rows=output_rows(
+        item['rows'], session.project, options, paper, run=runs[item['submission']])) for item in plan]
 
 
 def get_print_state(session, batch_id: str | None = None):

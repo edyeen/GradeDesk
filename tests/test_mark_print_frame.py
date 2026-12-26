@@ -1,0 +1,137 @@
+"""批注样式以各面复核图为基准，换印纸面时只应用剩余投影。"""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+import fitz
+import numpy as np
+
+from core.digital import export
+from core.geometry import encode
+from core.marks import output_rows, review_symbol
+from core.print_output import write_face_pdf
+from core.print_reframe import page_key
+from server.review_print_ops import _enrich_row, _face_plan_for_batch
+
+
+PAPER = [195, 270]
+STYLE = dict(placement='write_center', sizing='write')
+WRITING = [.2, .2, .6, .4]
+MAPPED = [.21, .21, .53, .37]
+
+
+def frame(scale, shift):
+    return dict(matrix=[[scale, 0, shift], [0, scale, shift]],
+                source_size=[1000, 1000], target_size=[1000, 1000], paper_mm=PAPER)
+
+
+class MarkPrintFrame(unittest.TestCase):
+    def setUp(self):
+        page = dict(encode(np.full((270, 195, 3), 255, np.uint8)), pdf_mm=PAPER)
+        self.q = dict(id='A', page=1, write_box=WRITING, bbox=[.1, .1, .8, .5])
+        self.row = dict(id='A', page=1, verdict='incorrect', reviewed=True,
+                        mark_box=[.32, .44, .38, .48], check_style='轻快勾')
+        self.run_data = dict(submission=0, revision=1, coordinate_space='template',
+                             registrations={'1': dict(print_frame=frame(.8, 50)), '2': {}},
+                             review_pages={'1': page, '2': page},
+                             results=[self.row, dict(self.row, id='B', page=2)])
+        self.project = dict(settings=dict(paper=PAPER), revision=1, blank=[page, page],
+                            questions=[self.q, dict(self.q, id='B', page=2)], runs=[self.run_data],
+                            submissions=[dict(batch_id='b', id='s', name='001', pages=[page, page], mapping=[2, 1])])
+        self.session = SimpleNamespace(project=self.project, mark_options=STYLE)
+
+    def check_boxes(self, expected, opts=STYLE):
+        symbol = review_symbol(self.row, self.q, opts, PAPER, run=self.run_data)
+        rows = output_rows([self.row], self.project, opts, PAPER, run=self.run_data)
+        np.testing.assert_allclose(symbol['box'], expected)
+        self.assertEqual(symbol['box'], rows[0]['_display_box'])
+        again = output_rows(rows, self.project, opts, PAPER, run=self.run_data)
+        self.assertEqual(again, rows)
+
+    def test_review_output_and_sizes_use_same_paper(self):
+        before = deepcopy(self.project)
+        item = _enrich_row(self.session, self.run_data, self.row, self.q, None)
+        np.testing.assert_allclose(item['target_box'], MAPPED)
+        np.testing.assert_allclose(item['symbol']['box'], MAPPED)
+        self.check_boxes(MAPPED)
+        self.check_boxes([.13, .13, .69, .45], dict(placement='question_center', sizing='question'))
+        self.check_boxes([.37, .29, .69, .45], dict(placement='question_br', sizing='write'))
+        self.check_boxes([.53-6/195, .37-4.5/270, .53, .37], dict(placement='write_br', sizing='fixed'))
+        self.assertEqual(self.project, before)
+
+    def test_manual_positions_and_defaults_are_already_on_paper(self):
+        self.check_boxes(self.row['mark_box'], {})
+        for key in ('teacher_position', 'manual_mark'):
+            self.row[key] = True
+            self.check_boxes(self.row['mark_box'], dict(placement='question_br'))
+            self.check_boxes([.19, .38, .51, .54])  # 手调中心不变，只匹配映射后的宽高
+            self.row.pop(key)
+        self.row['position_pending'] = True
+        self.assertIsNone(review_symbol(self.row, self.q, STYLE, PAPER, run=self.run_data))
+
+    def test_ink_fallback_and_revised_answer_are_mapped_once(self):
+        self.q.pop('write_box')
+        self.row['ink_bbox'] = WRITING
+        self.check_boxes(MAPPED)
+        self.row.update(ink_bbox=MAPPED, final_answer_bbox=MAPPED)
+        self.check_boxes(MAPPED)
+
+    def test_resolved_tf_ink_fallback_is_already_on_paper(self):
+        from core.tf_reader import fuse_tf_readings
+        self.q.pop('write_box')
+        self.q.update(label='1', answer='F', type='判断题', choice_slot_box=[.34, .4, .49, .45])
+        ink = dict(ink_state='ink', ink_bbox=[.38, .406, .433, .442])
+        reading = dict(confidence='high', letter='T', horizontal_bar_count=1, bar_side='both_sides')
+        self.row = fuse_tf_readings(self.q, ink, reading, {}, None, None, None, None, False,
+                                    PAPER, frame=self.run_data['registrations']['1']['print_frame'])
+        self.assertEqual(self.row['tf_status'], 'resolved')
+        self.assertNotIn('final_answer_bbox', self.row)
+        self.check_boxes([.354, .3748, .3964, .4036])
+        self.q['write_box'] = WRITING
+        self.check_boxes(MAPPED)
+
+    def test_each_side_uses_its_own_frame_or_original_coordinates(self):
+        rows = self.run_data['results']
+        plain = output_rows(rows, self.project, STYLE, PAPER)
+        mixed = output_rows(rows, self.project, STYLE, PAPER, run=self.run_data)
+        np.testing.assert_allclose(plain[0]['_display_box'], WRITING)
+        np.testing.assert_allclose(mixed[0]['_display_box'], MAPPED)
+        self.assertEqual(mixed[1], plain[1])
+        self.run_data['registrations']['2']['print_frame'] = frame(.6, 100)
+        self.run_data['registrations']['2']['print_frame']['homography'] = [[.5,0,100],[0,.5,100],[0,0,1]]
+        mixed = output_rows(rows, self.project, STYLE, PAPER, run=self.run_data)
+        np.testing.assert_allclose(mixed[1]['_display_box'], [.2, .2, .4, .3])
+
+    def test_reverse_print_order_keeps_each_submissions_frame(self):
+        self.project['submissions'].append(dict(self.project['submissions'][0], id='s2', name='002'))
+        other = dict(self.run_data, submission=1, registrations={'1': dict(print_frame=frame(.5, 100))})
+        self.project['runs'].extend([other, dict(other, submission=0, comparison_only=True)])
+        plan = _face_plan_for_batch(self.session, 'b', 1, reverse=True)
+        self.assertEqual([item['submission'] for item in plan], [1, 0])
+        np.testing.assert_allclose(plan[0]['rows'][0]['_display_box'], [.2, .2, .4, .3])
+        np.testing.assert_allclose(plan[1]['rows'][0]['_display_box'], MAPPED)
+
+    def check_pdf(self, page, expected):
+        drawings = page.get_drawings()
+        self.assertEqual(len(drawings), 1)
+        rect = np.array(list(drawings[0]['rect']))
+        np.testing.assert_allclose(rect / ([page.rect.width, page.rect.height]*2), expected, atol=.00001)
+
+    def test_digital_and_reframed_print_pdf(self):
+        with TemporaryDirectory() as folder:
+            dest = Path(folder)/'review.pdf'
+            export(self.project, 'b', PAPER, dest, marks=STYLE)
+            with fitz.open(dest) as doc:
+                self.check_pdf(doc[0], WRITING)
+                self.check_pdf(doc[1], MAPPED)
+            for replacement, expected in [(False, MAPPED), (True, [.28, .28, .64, .46])]:
+                if replacement:
+                    new = dict(frame(.9, 100), template_key=page_key(self.project['blank'][0]))
+                    self.project['batch_print_frames'] = {'b': {'1': {'s': new}}}
+                plan = _face_plan_for_batch(self.session, 'b', 1)
+                np.testing.assert_allclose(plan[0]['rows'][0]['_display_box'], MAPPED)
+                path, _, _ = write_face_pdf(plan, 1, PAPER, [0,0], folder)
+                with fitz.open(path) as doc:
+                    self.check_pdf(doc[0], expected)
