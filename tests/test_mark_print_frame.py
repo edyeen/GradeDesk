@@ -113,6 +113,33 @@ class MarkPrintFrame(unittest.TestCase):
         np.testing.assert_allclose(plan[0]['rows'][0]['_display_box'], [.2, .2, .4, .3])
         np.testing.assert_allclose(plan[1]['rows'][0]['_display_box'], MAPPED)
 
+    def test_regrade_uses_merged_registration_for_teacher_verdict(self):
+        from core.regrade import merge_results
+        old = deepcopy(self.run_data)
+        old['results'][0].update(verdict='partial', teacher_verdict=True)
+        new = dict(results=[deepcopy(self.row)], auto_review_summary={})
+        result = merge_results(old, new, {'A'}, [self.q], PAPER, preserve_teacher=True)
+        self.assertEqual(result['results'][0]['verdict'], 'partial')
+        np.testing.assert_allclose(result['results'][0]['mark_box'][2:], MAPPED[2:])
+
+    def test_transcription_fallback_uses_paper_slot_or_ink_without_changing_evidence(self):
+        from core.regrade import reconcile_teacher_transcription
+        q = dict(self.q, type='选择题', confirmed=True, answer='A', choice_slot_box=[.3, .26, .36, .31])
+        for ink, target in [(None, [.314, .278]), ([.313, .27, .329, .293], [.3068, .2752])]:
+            row = dict(id='A', page=1, transcription='A', verdict='incorrect', coordinate_space='template')
+            if ink:
+                row['ink_bbox'] = ink[:]
+            reconcile_teacher_transcription(row, q, PAPER, run=self.run_data)
+            x, y, u, v = row['mark_box']
+            np.testing.assert_allclose([(x+u)/2, (y+v)/2], target)
+            self.assertEqual(row.get('ink_bbox'), ink)
+
+    def test_wrong_circle_keeps_paper_center_and_sizes_from_mapped_ink(self):
+        from core.regrade import reshape_mark_for_verdict
+        row = dict(self.row, ink_bbox=[.3, .2, .4, .25])
+        reshape_mark_for_verdict(row, 'correct', self.q, PAPER, run=self.run_data)
+        np.testing.assert_allclose(row['mark_box'], [.306, .437, .394, .483])
+
     def check_pdf(self, page, expected):
         drawings = page.get_drawings()
         self.assertEqual(len(drawings), 1)

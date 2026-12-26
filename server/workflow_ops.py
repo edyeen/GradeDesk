@@ -1836,7 +1836,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                         merged_row['mark_box'] = copy.deepcopy(live_row['mark_box'])
                                         merged_row['position_pending'] = False
                                         merged_row['geometry_review'] = False
-                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper)
+                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper, run=run_obj)
                                 if teacher_edited_transcription:
                                     merged_row['transcription'] = copy.deepcopy(live_row.get('transcription', ''))
                                     merged_row['teacher_transcription'] = True
@@ -1856,6 +1856,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                     merged_row,
                                     live_q,
                                     live_paper,
+                                    run=run_obj,
                                     model_transcription=r_trans,
                                     model_is_blank=r_blank,
                                 )

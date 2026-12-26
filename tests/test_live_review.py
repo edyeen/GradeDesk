@@ -37,6 +37,37 @@ class LiveReviewTests(unittest.TestCase):
             self.assertEqual(row['mark_box'], anchor)
             self.assertTrue(row['manual_mark'])
 
+    def test_legacy_verdict_change_maps_only_template_anchors(self):
+        run = self.runs[0]
+        run['registrations'] = {'2': dict(print_frame=dict(
+            matrix=[[.8, 0, 50], [0, .8, 50]], source_size=[1000, 1000], target_size=[1000, 1000]))}
+        for i, verdict, expected in [(0, 'correct', [.6, .4]), (2, 'correct', [.53, .37]), (2, 'partial', [.53, .37])]:
+            q = self.s.project['questions'][i]
+            q.update(type='填空', answer='12', write_box=[.2, .2, .6, .4])
+            row = run['results'][i]
+            row.update(verdict='incorrect', mark_box=[.18, .23, .45, .36])
+            update_review_item(self.s, 0, q['id'], dict(verdict=verdict))
+            self.assertEqual(row['mark_box'][2:], expected)
+            self.assertEqual(q['write_box'], [.2, .2, .6, .4])
+        saved = [.3, .32, .36, .35]
+        row.update(manual_mark=True, mark_box=saved[:], verdict='incorrect')
+        update_review_item(self.s, 0, 'QB', dict(verdict='partial'))
+        self.assertEqual(row['mark_box'], saved)
+
+    def test_blank_uses_paper_number_before_mapped_template_fallback(self):
+        self.runs[0]['registrations'] = {'1': dict(print_frame=dict(
+            matrix=[[.8, 0, 50], [0, .8, 50]], source_size=[1000, 1000], target_size=[1000, 1000]))}
+        for i, cx in enumerate((.37, .7)):
+            q = self.s.project['questions'][i]
+            q.update(number_bbox=[.38, .2, .42, .24])
+            row = self.runs[0]['results'][i]
+            row.pop('mark_box')
+            if i:
+                row['print_number_bbox'] = [.68, .21, .72, .25]
+            update_review_item(self.s, 0, q['id'], dict(is_blank=True))
+            x, _, u, _ = row['mark_box']
+            self.assertAlmostEqual((x + u) / 2, cx)
+
     def test_return_to_correct_with_ink_keeps_mark_center_and_pending_conflict(self):
         q = self.s.project['questions'][0]
         q.update(write_box=[.12, .44, .15, .47], answer='>')

@@ -3,7 +3,7 @@ from copy import deepcopy
 import unicodedata
 
 from core.layout import place_mark, review_issue, row_incomplete_review_reason
-from core.marks import DECIDED
+from core.marks import DECIDED, paper_mark_inputs
 
 
 def _clean_transcription(value) -> str:
@@ -29,7 +29,7 @@ def _valid_for_region(saved_row, version_key, question):
     return not saved_row.get('region_stale')
 
 
-def reshape_mark_for_verdict(row, old_verdict, question, paper):
+def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None):
     """Resize non-manual mark boxes when verdict flips between tick and wrong mark."""
     from core.choices import choice_key
     from core.geometry import check_box
@@ -45,10 +45,11 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper):
         return
     # Keep an existing mark anchored to the handwriting (wqh227, #34).
     has_ink = any(valid_box(row.get(k)) for k in ('ink_bbox', 'answer_bbox', 'final_answer_bbox'))
+    mark_q, ink = paper_mark_inputs(row, question, run)
     if (old_verdict=='incorrect' and new_verdict in CHECK_VERDICTS
             and not row.get('position_pending') and not has_ink
             and not row.get('template_mark_fallback')):
-        area=(question or {}).get('write_box')
+        area = mark_q.get('write_box')
         if valid_box(area) and not (row.get('single_choice') or choice_key(question or {})):
             u,v=area[2:]
             row['mark_box']=[max(.001,u-6/paper[0]),max(.001,v-4.5/paper[1]),u,v]
@@ -67,9 +68,8 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper):
             mm = min(mm, 7)
         row['mark_box'] = check_box([cx, cy], paper, mm)
     elif short:
-        row['mark_box'] = choice_mark_box((cx, cy), paper, row.get('ink_bbox'))
+        row['mark_box'] = choice_mark_box((cx, cy), paper, ink)
     else:
-        ink = row.get('ink_bbox')
         if valid_box(ink):
             hw, hh = (ink[2] - ink[0]) / 2 + 0.004, (ink[3] - ink[1]) / 2 + 0.003
         else:
@@ -78,7 +78,19 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper):
     row.pop('corner_target', None)
 
 
-def reconcile_teacher_transcription(row, question, paper, *, model_transcription=None, model_is_blank=None):
+def _place_teacher_mark(row, question, paper, run):
+    mark_q, ink = paper_mark_inputs(row, question, run)
+    if ink is row.get('ink_bbox'):
+        return place_mark(row, mark_q, paper)
+    original = row['ink_bbox']
+    try:
+        row['ink_bbox'] = ink
+        return place_mark(row, mark_q, paper)
+    finally:
+        row['ink_bbox'] = original
+
+
+def reconcile_teacher_transcription(row, question, paper, *, run=None, model_transcription=None, model_is_blank=None):
     """Reconcile verdict/reason after a transcription-only teacher edit or regrade merge."""
     from core.choices import choice_letters, choice_verdict, has_choice_rubric, repeated_choice, single_letter
     from core.marks import valid_box
@@ -105,9 +117,9 @@ def reconcile_teacher_transcription(row, question, paper, *, model_transcription
                 row['uncertain'] = False
                 row.pop('score_ratio', None)
                 row.pop('model_request_failed', None)
-                reshape_mark_for_verdict(row, old_verdict, q, paper)
+                reshape_mark_for_verdict(row, old_verdict, q, paper, run=run)
                 if not valid_box(row.get('mark_box')) and row.get('coordinate_space') == 'template' and valid_box(q.get('write_box')):
-                    place_mark(row, q, paper)
+                    _place_teacher_mark(row, q, paper, run)
                 if not review_issue(row) and valid_box(row.get('mark_box')):
                     row['reviewed'] = True
                     row['auto_approved'] = True
@@ -338,9 +350,9 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                     row.pop('transcription_needs_verdict', None)
                     row['uncertain'] = False
                     if old.get('coordinate_space') == 'template':
-                        reshape_mark_for_verdict(row, old_v, q, paper)
+                        reshape_mark_for_verdict(row, old_v, q, paper, run=new)
                     elif qid in byid:
-                        place_mark(row, byid[qid], paper)
+                        _place_teacher_mark(row, q, paper, new)
                     row['reviewed'] = bool(saved.get('reviewed') and not review_issue(row))
 
         for row in new['results']:
@@ -357,7 +369,7 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                 if 'transcription_region_version' in saved:
                     row['transcription_region_version'] = saved['transcription_region_version']
                 reconcile_teacher_transcription(
-                    row, q, paper, model_transcription=model_trans, model_is_blank=model_blank,
+                    row, q, paper, run=new, model_transcription=model_trans, model_is_blank=model_blank,
                 )
 
         if old.get('coordinate_space') == 'template':

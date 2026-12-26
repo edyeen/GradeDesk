@@ -16,7 +16,7 @@ from core.digital import export as export_digital_pdf
 from core.image_store import image_bytes
 from core.layout import output_issue, review_issue
 from core.learning import assignment_snapshot, trends, write_learning_csv
-from core.marks import DECIDED, init_mark, mark_options, score, valid_box
+from core.marks import DECIDED, init_mark, mark_options, paper_mark_inputs, score, valid_box
 from core.platform_utils import open_path
 from core.print_calibration import calibration_source, inset, output_calibration, saved_calibration
 from core.print_output import (
@@ -341,7 +341,8 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
 
         # Blank items can anchor to the printed question number or write box when missing mark_box.
         if row.get('is_blank') and not valid_box(row.get('mark_box')):
-            anchor = next((b for b in (row.get('print_number_bbox'), q.get('number_bbox'), q.get('write_box')) if valid_box(b)), None)
+            mark_q, _ = paper_mark_inputs(row, q, run)
+            anchor = next((b for b in (row.get('print_number_bbox'), mark_q.get('number_bbox'), mark_q.get('write_box')) if valid_box(b)), None)
             if anchor is not None:
                 cx, cy = (anchor[0] + anchor[2]) / 2, (anchor[1] + anchor[3]) / 2
                 dx = min(0.015, (anchor[2] - anchor[0]) * 0.52)
@@ -353,10 +354,10 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 position_confirmed = True
 
         if teacher_decided and 'mark_box' not in payload:
-            reshape_mark_for_verdict(row, old_verdict, q, paper)
+            reshape_mark_for_verdict(row, old_verdict, q, paper, run=run)
 
         if transcription_only_edit:
-            reconcile_teacher_transcription(row, q, paper)
+            reconcile_teacher_transcription(row, q, paper, run=run)
 
         explicit_reviewed = payload.get('reviewed')
         if explicit_reviewed is False:
