@@ -22,6 +22,7 @@ import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, su
 import { gradeNotification, type GradeResult } from '../gradeNotification';
 import type { GradeTrial } from '../gradeTrial';
 import { GradeTrialNotice } from './GradeTrialNotice';
+import { pairingEdits, suggestedPairings } from '../pairingChanges';
 import type {
   BackendConfig,
   BatchesState,
@@ -347,7 +348,7 @@ export function Step3GradingView({
     }
   }
 
-  async function handleSavePairing(next = assignments, absent = absentIds) {
+  async function handleSavePairing(next: Record<string, string>, absent?: string[]) {
     if (!activeBatch || pairingLocked) return;
     setBusy(true);
     setError(null);
@@ -356,7 +357,7 @@ export function Step3GradingView({
       if (!mounted.current) return;
       setData(res.batches);
       onStateChange(res.state);
-      setPairingDirty(false);
+      if (absent !== undefined) setPairingDirty(false);
       onNotify('已保存学生名单配对');
       return true;
     } catch (e) {
@@ -516,6 +517,8 @@ export function Step3GradingView({
   );
 
   const sheets = activeBatch?.submissions.filter(s => !s.excluded) ?? [];
+  const suggestions = suggestedPairings(sheets);
+  const suggestionCount = Object.keys(suggestions).length;
   const unmatched = sheets.filter(s => !assignments[s.index]);
   const currentSheet = sheets.find(s => s.index === headerIndex);
   const remaining = unmatched.filter(s => s.index !== headerIndex);
@@ -535,8 +538,10 @@ export function Step3GradingView({
 
   async function confirmHeader() {
     if (!currentSheet || !chosenStudent) return;
-    const next = { ...assignments, [currentSheet.index]: chosenStudent };
-    if (await handleSavePairing(next, absentIds.filter(id => id !== chosenStudent))) {
+    if (await handleSavePairing({ [currentSheet.index]: chosenStudent })) {
+      // 保留名单面板里尚未保存的其他改动。
+      setAssignments(prev => ({ ...prev, [currentSheet.index]: chosenStudent }));
+      setAbsentIds(prev => prev.filter(id => id !== chosenStudent));
       if (remaining.length) showHeader(remaining[0].index);
       else setHeaderIndex(null);
     }
@@ -789,7 +794,8 @@ export function Step3GradingView({
                           <div className="text-[11px] text-slate-400">{sub.page_count} 面
                             {activeRoom && !sub.excluded && <button type="button" disabled={pairingLocked} onClick={()=>showHeader(sub.index)}
                               className={'ml-2 text-xs font-medium underline '+(chosenSid?'text-teal-700':'text-amber-800')}>
-                              {chosenSid?'看卷头 / 改配':'未配对 · 看卷头选姓名'}
+                              {!chosenSid ? '未配对 · 看卷头选姓名'
+                                : chosenSid === suggestions[sub.index] ? '自动建议 · 待确认' : '看卷头 / 改配'}
                             </button>}
                           </div>
                         </td>
@@ -932,6 +938,17 @@ export function Step3GradingView({
                   onClick={()=>showHeader((unmatched[0] ?? sheets[0]).index)}>
                   {unmatched.length ? '看卷头配姓名 · '+unmatched.length+' 份未配对' : '查看卷头与姓名'}
                 </button>
+                {!pairingDirty && suggestionCount > 0 && (
+                  <button type="button" disabled={pairingLocked}
+                    className="mt-2 shrink-0 rounded-lg border border-teal-600 px-2 py-2 text-xs font-semibold text-teal-800 disabled:opacity-50"
+                    onClick={() => {
+                      if (window.confirm(`已核对本批次全部 ${suggestionCount} 份自动建议？确认后将用于实名成绩单和学情归档。`)) {
+                        void handleSavePairing(suggestions);
+                      }
+                    }}>
+                    确认本批全部自动建议（{suggestionCount} 份）
+                  </button>
+                )}
                 <div className="mt-4 flex items-center justify-between text-xs text-slate-500">
                   <span>未配对名单（{unassignedStudents.length} 人）</span>
                   <span>勾选标记缺交</span>
@@ -939,7 +956,7 @@ export function Step3GradingView({
 
                 <div className="mt-2 min-h-16 flex-1 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-2">
                   {unassignedStudents.length === 0 ? (
-                    <div className="py-6 text-center text-xs text-emerald-600">全班名单已全部配对</div>
+                    <div className="py-6 text-center text-xs text-emerald-600">{suggestionCount ? '请核对自动建议后再归档' : '全班名单已全部配对'}</div>
                   ) : (
                     unassignedStudents.map((st) => {
                       const absent = absentIds.includes(st.id);
@@ -973,10 +990,10 @@ export function Step3GradingView({
                   <button
                     type="button"
                     disabled={pairingLocked}
-                    onClick={() => void handleSavePairing()}
+                    onClick={() => void handleSavePairing(pairingEdits(sheets, assignments), absentIds)}
                     className="sticky bottom-0 mt-3 w-full shrink-0 rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
                   >
-                    保存名单配对
+                    仅保存名单修改
                   </button>
                 )}
               </>

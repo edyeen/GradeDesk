@@ -200,6 +200,11 @@ class BatchPairingBody(BaseModel):
     absent_student_ids: list[str] = Field(default_factory=list)
 
 
+class PairingChangesBody(BaseModel):
+    assignments: dict[str, str]
+    absent_student_ids: list[str] | None = None
+
+
 class AutoPairBody(BaseModel):
     online: bool = False
     refresh_unlocked: bool = False
@@ -850,6 +855,14 @@ def create_app(
     def batches_pairing(batch_id: str, body: BatchPairingBody):
         return _run(lambda: wf.save_batch_pairing(
             session, batch_id,
+            assignments=body.assignments,
+            absent_student_ids=body.absent_student_ids,
+        ))
+
+    @app.patch('/api/batches/{batch_id}/pairing')
+    def change_pairing(batch_id: str, body: PairingChangesBody):
+        return _run(lambda: wf.save_batch_pairing(
+            session, batch_id, partial=True,
             assignments=body.assignments,
             absent_student_ids=body.absent_student_ids,
         ))

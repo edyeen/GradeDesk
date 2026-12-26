@@ -384,7 +384,20 @@ class LocalBackendTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertTrue(resp.headers.get_content_type().startswith('image/'))
 
-        # Save manual pairing
+        # 两份都有自动建议，单独确认第一份不能锁定或清除第二份。
+        for sub, sid in zip(self.app.state.session.project['submissions'], (s1_id, s2_id)):
+            sub.update(student_id=sid, student_match_status='matched', student_binding_locked=False)
+        status, single = _http_json(
+            self.base_url, f'/api/batches/{bid}/pairing', method='PATCH', token=self.token,
+            body={'assignments': {'0': s1_id}},
+        )
+        self.assertEqual(status, 200)
+        first, second = single['batches']['batches'][0]['submissions']
+        self.assertTrue(first['student_binding_locked'])
+        self.assertEqual((second['student_id'], second['student_match_status'], second['student_binding_locked']),
+                         (s2_id, 'matched', False))
+
+        # 旧版整批保存仍能主动解除第二份并标记缺交。
         status, paired = _http_json(
             self.base_url, f'/api/batches/{bid}/pairing', method='POST', token=self.token,
             body={'assignments': {'0': s1_id}, 'absent_student_ids': [s2_id]},
@@ -392,6 +405,7 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(status, 200)
         sub0 = paired['batches']['batches'][0]['submissions'][0]
         self.assertEqual(sub0['student_name'], '王小明')
+        self.assertEqual(paired['batches']['batches'][0]['submissions'][1]['student_match_status'], 'skipped')
 
         # Run mocked grading task via SSE
         fake_conn = ({'provider': 'mock', 'url': 'https://mock.local/v1', 'model': 'mock-flash', 'key': 'k',

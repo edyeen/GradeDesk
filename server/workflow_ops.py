@@ -1098,7 +1098,7 @@ def get_batches_state(session):
                     'student_id': sub.get('student_id') or '',
                     'student_name': sub.get('student_name') or '',
                     'student_match_status': sub.get('student_match_status') or '',
-                    'student_binding_locked': bool(sub.get('student_binding_locked', False)),
+                    'student_binding_locked': bool(pairing_locked(sub)),
                     'graded': bool(run and results),
                     'run_index': run_index_map.get(id(run)) if run else None,
                     'issue_count': issues,
@@ -1429,7 +1429,8 @@ def toggle_submission_excluded(session, batch_id: str, sub_index: int, excluded:
         return {'batches': get_batches_state(session), 'state': session.state_summary()}
 
 
-def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str], absent_student_ids: list[str]):
+def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str],
+                       absent_student_ids: list[str] | None, partial: bool = False):
     with session._lock:
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1443,20 +1444,27 @@ def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str], a
         students = {s['id']: s for s in classroom['students']}
         entries = [(i, s) for i, s in enumerate(session.project.get('submissions', []))
                    if s.get('batch_id') == batch_id and not s.get('excluded')]
-        chosen = {int(k): str(v) for k, v in assignments.items() if str(v)}
-        if not chosen.keys() <= {i for i, _ in entries}:
+        # PATCH 只修改指定卷，空值表示主动解除。旧版 POST 仍按整批替换。
+        chosen = {int(k): str(v) for k, v in assignments.items() if partial or str(v)}
+        if not chosen.keys() <= {i for i, _ in entries} or (partial and len(chosen) != len(assignments)):
             raise ValueError('本批次的作业已变化，请刷新后重新核对名单。')
-        missing = set(absent_student_ids)
-        assigned_ids = [chosen[i] for i, _ in entries if i in chosen]
+        if partial and absent_student_ids is None:
+            missing = set(batch.get('absent_student_ids') or []) - set(chosen.values())
+        else:
+            missing = set(absent_student_ids or [])
+        # 先用保存后的完整名单校验重复，再只写入教师选择的卷。
+        assigned_ids = [sid for i, sub in entries
+                        if (sid := chosen.get(i, sub.get('student_id') if partial else None))]
         if (len(assigned_ids) != len(set(assigned_ids))
                 or not set(assigned_ids).issubset(students)
                 or not missing.issubset(students)
                 or set(assigned_ids).intersection(missing)):
             raise ValueError('有重复配对或配到了缺交学生，请核对。')
 
-        before = [(sub, {k: sub[k] for k in PAIR_FIELDS if k in sub}) for _, sub in entries]
+        targets = [(i, sub) for i, sub in entries if not partial or i in chosen]
+        before = [(sub, {k: sub[k] for k in PAIR_FIELDS if k in sub}) for _, sub in targets]
         old_absent = batch.get('absent_student_ids')
-        for i, sub in entries:
+        for i, sub in targets:
             sid = chosen.get(i)
             # Saving one header must not mark other unread papers as manually skipped.
             if not sid and not sub.get('student_id'):

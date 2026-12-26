@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from copy import deepcopy
 from threading import Event
 from unittest.mock import patch
 
@@ -35,6 +36,58 @@ class PairingDuringGrading(unittest.TestCase):
         ):
             mock.start()
             self.addCleanup(mock.stop)
+
+    def test_confirm_one_header_preserves_suggestions_and_previous_confirmations(self):
+        self.students.extend([dict(id='c', name='测试丙'), dict(id='d', name='测试丁')])
+        batch = self.session.project['batches'][0]
+        batch['absent_student_ids'] = ['d']
+        self.sub.update(student_id='a', student_match_status='matched', student_binding_locked=False)
+        second = dict(self.sub, id='s2', student_id='b', student_candidates=['b'])
+        confirmed = dict(self.sub, id='s3', student_id='c', student_name='测试丙',
+                         student_binding_locked=True, student_match_status='confirmed')
+        self.session.project['submissions'].extend([second, confirmed])
+        before = deepcopy([second, confirmed])
+
+        wf.save_batch_pairing(self.session, 'batch', assignments={'0': 'a'}, absent_student_ids=None, partial=True)
+        self.assertTrue(wf.pairing_locked(self.sub))
+        self.assertEqual([second, confirmed], before)
+        self.assertFalse(wf.pairing_locked(second))
+        self.assertEqual(batch['absent_student_ids'], ['d'])
+
+        # 只调整缺交也不能确认建议。显式整批确认仍可生效。
+        wf.save_batch_pairing(self.session, 'batch', assignments={}, absent_student_ids=[], partial=True)
+        self.assertEqual([second, confirmed], before)
+        wf.save_batch_pairing(self.session, 'batch', assignments={'0': 'a', '1': 'b', '2': 'c'},
+                              absent_student_ids=[])
+        self.assertTrue(wf.pairing_locked(second))
+        self.assertNotIn('student_candidates', second)
+
+    def test_partial_pairing_checks_untouched_sheets_and_rolls_back(self):
+        batch = self.session.project['batches'][0]
+        batch['absent_student_ids'] = ['a']
+        other = dict(self.sub, id='s2', student_id='b', student_binding_locked=True)
+        self.session.project['submissions'].append(other)
+
+        def save(changes, absent=None):
+            wf.save_batch_pairing(self.session, 'batch', assignments=changes,
+                                  absent_student_ids=absent, partial=True)
+
+        with self.assertRaises(ValueError):
+            save({'0': 'b'})
+        with self.assertRaises(ValueError):
+            save({}, ['b'])
+        with self.assertRaises(ValueError):
+            save({'9': ''})
+        with patch.object(wf, '_checkpoint', side_effect=OSError('模拟保存失败')):
+            with self.assertRaises(OSError):
+                save({'0': 'a'})
+        self.assertNotIn('student_id', self.sub)
+        self.assertEqual(batch['absent_student_ids'], ['a'])
+        save({'0': 'a'})
+        self.assertEqual(batch['absent_student_ids'], [])
+        save({'0': ''})
+        self.assertEqual(self.sub['student_match_status'], 'skipped')
+        self.assertEqual(other['student_id'], 'b')
 
     def test_manual_pairing_persists_when_background_grade_finishes(self):
         tasks = TaskManager()

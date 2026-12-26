@@ -363,6 +363,34 @@ def _spelling_pair(first,new,q,review_model,initial_model=None):
     return None
 
 
+def _boundary_spelling_pair(first,second,q,initial_model,review_model):
+    """Return None outside the single-word comma/period case; never infer a letter."""
+    from core.spelling import clear_spelling_read, spelling_spec, spelling_verdict
+    a,b=((row.get('transcription') or '').strip() for row in (first,second))
+    if (a.casefold()==b.casefold() or a.strip('.,').casefold()!=b.strip('.,').casefold()
+            or not all(re.fullmatch(r'[.,]?[A-Za-z]+[.,]?',s) for s in (a,b))):
+        return None
+    spec=spelling_spec(q)
+    if not spec or len(spec[0])!=1 or not re.fullmatch('[A-Za-z]+',spec[0][0]):
+        return None
+    instruction=' '.join(q.get(field) or '' for field in ('type','prompt','rubric'))
+    if re.search(r'拼音|音标|标点|句号|逗号|句点|\b(?:punctuation|comma|period|full stop)\b',instruction,re.I):
+        return False
+    from core.model_registry import canonical_model_key
+    models=set()
+    for row,model in ((first,initial_model),(second,review_model)):
+        models.add(canonical_model_key(row.get('fallback_model') or row.get('read_model') or model))
+        if (row.get('id')!=q.get('id') or row.get('verdict')!='correct' or row.get('spelling_checked') is not True
+                or row.get('score_ratio',1)!=1
+                or row.get('uncertain') is not False or row.get('is_blank') is not False
+                or not clear_spelling_read(row) or not _ready(row)
+                or any(row.get(k) for k in ('teacher_verdict','teacher_transcription','manual_mark',
+                                             'rejected_read','ink_review_reason','possible_reading'))
+                or spelling_verdict(q,row,spec,isolated=True)['verdict']!='correct'):
+            return False
+    return len(models)==2 and all(models) and _same_retained_region(first,second)
+
+
 def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,precise=False):
     r=deepcopy(first)
     if not new:return r,'missing'
@@ -398,6 +426,13 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
             return hold('两遍定位到不同笔迹，请确认本题实际保留的作答')
         if first.get('verdict') in DECIDED and first['verdict']!=new['verdict']:
             return hold(f'初判{VERDICTS[first["verdict"]]}，复判{VERDICTS[new["verdict"]]}，请核对原卷与评分规则','conflict')
+        if new['verdict']=='correct' and not recovery:
+            boundary=_boundary_spelling_pair(first,new,q,initial_model,review_model)
+            if boundary is True:
+                r['reason']='两遍逐字核对同一处单词均正确，仅首尾句点或逗号不同'
+                return r,'agreed'
+            if boundary is False:
+                return hold('单词首尾标点读数不同，尚不能确认两遍拼写和位置，请核对原卷','conflict')
     agreement=both_wrong(first,new,q)
     if agreement:return agreement,'resolved'
     if first.get('other_choice_box') or new.get('other_choice_box'):

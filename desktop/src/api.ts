@@ -481,9 +481,9 @@ export const api = {
       `/api/batches/${batchId}/submissions/${subIndex}/exclude`,
       { method: 'POST', body: JSON.stringify({ excluded }) },
     ),
-  saveBatchPairing: (batchId: string, assignments: Record<string, string>, absent_student_ids: string[]) =>
+  saveBatchPairing: (batchId: string, assignments: Record<string, string>, absent_student_ids?: string[]) =>
     request<{ batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/pairing`, {
-      method: 'POST',
+      method: 'PATCH',
       body: JSON.stringify({ assignments, absent_student_ids }),
     }),
   startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>

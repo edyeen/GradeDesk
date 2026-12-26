@@ -12,7 +12,8 @@ import {
 import { scanHint } from '../hanvon';
 import { api, mediaUrl, pickOpenFiles, pickSaveFile, singleScanSources, subscribeTask, type ScanMode } from '../api';
 import {
-  answerOptions, canAppend, hasExistingWork, importOptions, pageLabel, paperSource, paperSources, type PaperSource,
+  answerOptions, canAppend, expectedCopies, hasExistingWork, importOptions, pageLabel, paperSource, paperSources,
+  stackWarning, type PaperSource,
 } from '../paperSource';
 import type { BackendConfig, SetupState, SubjectSettings, SystemInfo, TaskSnapshot, WorkspaceState } from '../types';
 
@@ -75,6 +76,13 @@ export function Step1SetupView({
   const [subjects,setSubjects] = useState<SubjectSettings | null>(null);
   const [duplex,setDuplex] = useState(true);
   const [stackMode,setStackMode] = useState(false);
+  const [expectedText, setExpectedText] = useState('');
+  const [stackNotice, setStackNotice] = useState('');
+  const expected = expectedCopies(expectedText);
+  useEffect(() => {
+    setExpectedText('');
+    setStackNotice('');
+  }, [state.project.id]);
   const [mobileMode,setMobileMode] = useState<'stack'|'template'|'demo'|null>(null);
   const [mobile,setMobile] = useState<Awaited<ReturnType<typeof api.mobileStart>> | null>(null);
   useEffect(() => {
@@ -185,8 +193,10 @@ export function Step1SetupView({
         setSetup(res.setup);
         onStateChange(res.state);
         setActiveTab('blank');
-        onNotify('已导入 ' + res.count + ' 份学生卷，请识别题目并核对答案。');
-        if (res.feed_warnings.length) setError('疑似多张一起进纸，请在第 3 步检查第 ' + res.feed_warnings.join('、') + ' 份。');
+        const warning = stackWarning(expected ?? undefined, res);
+        setStackNotice(warning);
+        setExpectedText('');
+        onNotify(warning ? '已导入学生卷，请先核对份数和进纸情况。' : '已导入 ' + res.count + ' 份学生卷，请识别题目并核对答案。');
       }
       setSelectedIndex(0);
       setImgVersion(v => v + 1);
@@ -479,6 +489,12 @@ export function Step1SetupView({
             onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
         </div>
       )}
+      {stackNotice && (
+        <div role="alert" className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <span>{stackNotice}</span>
+          <button className="ml-auto shrink-0 underline" onClick={() => setStackNotice('')}>知道了</button>
+        </div>
+      )}
       {error && (
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
@@ -566,11 +582,17 @@ export function Step1SetupView({
                 <select aria-label="整叠每份面数" value={duplex?'2':'1'} onChange={e=>setDuplex(e.target.value==='2')} className="rounded-lg bg-white p-2">
                   <option value="2">每份双面，正背交替</option><option value="1">每份单面</option>
                 </select>
-                <div className="flex flex-wrap gap-2 [&_button]:rounded-lg [&_button]:bg-white [&_button]:p-2">
+                <label className="flex flex-wrap items-center gap-2">
+                  预计学生卷份数（选填）
+                  <input inputMode="numeric" value={expectedText} onChange={e=>setExpectedText(e.target.value)}
+                    aria-invalid={expected === null} placeholder="按份计" className="w-24 rounded-lg bg-white p-2" />
+                </label>
+                {expected === null && <p role="alert" className="text-red-700">请填正整数，或留空跳过核数。</p>}
+                <fieldset disabled={expected === null} className="flex min-w-0 flex-wrap gap-2 [&_button]:rounded-lg [&_button]:bg-white [&_button]:p-2 [&_button:disabled]:opacity-50">
                   <button onClick={()=>void importGroup('files')}>整叠 PDF / 照片</button>
                   <button onClick={()=>void importGroup('scan')}>输稿器整叠扫描</button>
                   <button onClick={()=>setMobileMode('stack')}>手机上传整叠</button>
-                </div>
+                </fieldset>
               </fieldset>
             </div>}
             {allowAppend && <div className="mt-3 flex flex-wrap gap-3 text-sm font-medium text-teal-700">
