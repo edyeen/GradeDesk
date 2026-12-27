@@ -1,17 +1,18 @@
 name: 使用说明自动合并
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, ready_for_review, synchronize]
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 jobs:
   docs:
     if: >-
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       # 仅查询 GitHub 元数据，绝不检出、执行或插入提交者提供的内容。
       - uses: actions/github-script@v8
@@ -31,6 +32,11 @@ jobs:
               ...context.repo,username:pr.user.login
             })
             if (!['admin','write'].includes(data.permission)) return
+            if (pr.mergeable_state === 'clean') {
+              // 全部检查早已完成时，GitHub 不再接受排队请求。仍由主分支规则决定能否合并。
+              await github.rest.pulls.merge({...key,sha:pr.head.sha,merge_method:'squash'})
+              return
+            }
             await github.graphql(`mutation($id:ID!, $sha:GitObjectID!) {
               enablePullRequestAutoMerge(input:{pullRequestId:$id, expectedHeadOid:$sha, mergeMethod:SQUASH}) {
                 pullRequest { number }
