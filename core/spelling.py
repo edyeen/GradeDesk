@@ -19,15 +19,26 @@ def _clean(text):
     return ' '.join(unicodedata.normalize('NFKC',text or '').replace('’',"'").split())
 
 
+# Mask only the negated instruction, so a separate requirement still applies.
+_OPTIONAL_FULL_WORD = re.compile(
+    r'(?:不需要|不要求|不强制|无需|无须|不需|不用|不必|不要)(?:再|重新|重复)?'
+    r'(?:(?:写出|填写|填入|写|填)?完整(?:的?单词|拼写|写出)?|写全)|'
+    r"(?:no need to|do not|don't) (?:write|spell) (?:the )?(?:full|whole) words?",
+    re.I,
+)
+_INITIAL_REQUIRED = r'首字母(?:也|同样|仍|仍然)?(?:须|需要|需|要|必须)'
+# Preserve shorthand in saved rubrics. In question text, require a writing
+# instruction so that e.g. “不允许省略标点” doesn't override a printed initial.
+_RUBRIC_SHORTHAND = re.compile(
+    rf'{_INITIAL_REQUIRED}|大小写必须|(?:不允许|不得|不能|禁止|不可|不许)(?:省略|省去|只写)'
+)
 _INITIAL_FULL_ONLY = re.compile(
-    r'完整(?:的)?单词|完整拼写|必须写全|不得省略|不能省略|大小写必须|'
-    r'完整写出|写出完整|'
-    r'首字母(?:也|同样|仍|仍然)?(?:须|需要|需|要|必须)|'
-    r'首字母(?:不得|不能|不可|不允许|不许|禁止)(?:省略|省去|漏掉|漏写|漏|缺写|缺|少写|不写|删去)|'
-    r'(?:不允许|不得|不能|禁止|不可|不许|切勿|勿)(?:省略|省去|只写|漏掉|漏写|缺写|少写|不写|删去)'
+    r'完整(?:的)?单词|完整拼写|必须写全|完整写出|写出完整|'
+    rf'{_INITIAL_REQUIRED}(?:再|重新|重复|一并|一起)?(?:写|填|抄|保留|包含)|首字母必[写填]|'
+    r'首字母(?:不得|不能|不可|不允许|不许|禁止)(?:省略|省去|遗漏|漏掉|漏写|漏|缺写|缺|少写|不写|删去)|'
+    r'(?:不允许|不得|不能|禁止|不可|不许|切勿|勿)(?:省略|省去|只写|遗漏|漏掉|漏写|缺写|少写|不写|删去)'
     r'(?:打印的|印刷的|给定的|所给的)?(?:首字母|后半|剩余|部分)|'
-    r'(?:不允许|不得|不能|禁止|不可|不许)(?:省略|省去|只写)|'
-    r'(?:full|whole) word',
+    r'(?<![a-z])(?:full|whole) words?(?![a-z])',
     re.I,
 )
 _INITIAL_GAP = re.compile(r'(?<![a-zA-Z])([A-Za-z])([ \t\u00a0]*)[_＿]+')
@@ -63,10 +74,12 @@ def printed_initial_suffix(q, key):
     if not re.fullmatch(r'[A-Za-z]{3,}', key):
         return None
     rubric = q.get('rubric') or ''
-    cue_text = ' '.join(str(q.get(field) or '') for field in ('type', 'rubric', 'group', 'prompt'))
-    if '首字母' not in cue_text:
+    cues = [str(q.get(field) or '') for field in ('type', 'rubric', 'group', 'prompt')]
+    if not any('首字母' in text for text in cues):
         return None
-    if _INITIAL_FULL_ONLY.search(rubric):
+    if _RUBRIC_SHORTHAND.search(rubric):
+        return None
+    if any(_INITIAL_FULL_ONLY.search(_OPTIONAL_FULL_WORD.sub(' ', text)) for text in cues):
         return None
     # A standalone article or pronoun before a blank ("A ___", "I ___")
     # is not part of the answer. A second blank makes attribution ambiguous.

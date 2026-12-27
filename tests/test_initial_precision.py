@@ -109,6 +109,46 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
         row.update(extra)
         return spelling_verdict(q, row, spelling_spec(q), True)
 
+    def test_required_initial_in_question_fields(self):
+        for fields in (
+            dict(rubric='不允许遗漏首字母'),
+            dict(rubric='首字母不允许遗漏'),
+            dict(type='单词填空', group='', prompt='首字母也必须写出。He took a t____.'),
+            dict(type='单词填空', group='根据首字母提示，必须写出完整单词'),
+            dict(type='首字母填空（要求完整单词）'),
+            dict(type='单词填空（首字母必写）'),
+            dict(rubric='必须写出full word'),
+            dict(rubric='不需要写出完整单词的释义，但首字母也必须写出'),
+            dict(group='根据首字母提示，首字母也要重新填写'),
+            dict(group='首字母不得遗漏', rubric='不需要写出完整单词'),
+        ):
+            with self.subTest(fields=fields):
+                q = self._q(**fields)
+                self.assertEqual(spelling_spec(q)[0], ['trip'])
+                self.assertEqual(self._grade(q, 'rip')['verdict'], 'incorrect')
+                self.assertEqual(self._grade(q, 't rip')['verdict'], 'partial')
+                self.assertEqual(self._grade(q, 'trip')['verdict'], 'correct')
+                for text in ('rip', 't rip'):
+                    self.assertNotEqual(_text({'transcription': text}, q), 'trip')
+
+    def test_optional_full_word_in_question_fields(self):
+        for fields in (
+            dict(rubric='不需要写出完整单词'),
+            dict(type='单词填空', group='根据首字母提示，无需填写完整的单词'),
+            dict(type='单词填空', group='', prompt='首字母已给出，不要求完整拼写。He took a t____.'),
+            dict(type='首字母填空（不用写完整单词）'),
+            dict(rubric='只写后半词，不允许给半对'),
+            dict(group='根据首字母提示，只填后半词，不允许省略标点'),
+            dict(group='首字母要求大写，已印好，只写剩余字母'),
+            dict(prompt='Do not write the full word. He took a t____.'),
+        ):
+            with self.subTest(fields=fields):
+                q = self._q(**fields)
+                for text in ('rip', 't rip', 'trip'):
+                    self.assertEqual(self._grade(q, text)['verdict'], 'correct')
+                    self.assertEqual(_text({'transcription': text}, q), 'trip')
+                self.assertEqual(self._grade(q, 'ri')['verdict'], 'incorrect')
+
     def test_suffix_full_word_and_printed_initial_space_split(self):
         # 1. Suffix only, full word, and '<printed initial> <suffix>' with non-omission '不允许' rubric
         q = self._q()
