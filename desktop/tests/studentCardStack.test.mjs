@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canAppend, canStartCardStack, paperSource, stackImportOptions, stackWarning } from '../src/paperSource.ts';
+import { canAppend, canStartCardStack, cardScanWarning, paperSource, stackImportOptions, stackWarning } from '../src/paperSource.ts';
 
 const empty = { card_mode: true, blank: [], context: [], has_questions: false, has_batches: false, has_submissions: false };
 
@@ -37,6 +37,37 @@ test('PDF 和图片保持文件顺序，首份学生卡参与份数核对', () =
   }
   assert.equal(stackWarning(3, { count: 3, teacher_pages: 2, feed_warnings: [] }), '');
   assert.match(stackWarning(3, { count: 2, feed_warnings: ['002'] }), /少 1 份.*002/);
+});
+
+test('仅显式选择自动选面的单面学生整叠卡扫描启用双面采集，仍按每张一份传参', () => {
+  assert.deepEqual(stackImportOptions('scan', [], false, 'student_card', 'auto'), {
+    source: 'scan', paths: [], duplex: false, scan_mode: 'feeder',
+    answer_source: 'student_card', hanvon_batch_driver: false, auto_card_side: true,
+  });
+  for (const [method, paths, duplex, source] of [
+    ['scan', [], true, 'student_card'], ['files', ['1.png'], false, 'student_card'],
+    ['files', ['卷.pdf'], false, 'student_card'], ['mobile', [], false, 'student_card'],
+    ...['blank', 'teacher', 'student'].map(kind => ['scan', [], false, kind]),
+  ]) {
+    const request = stackImportOptions(method, paths, duplex, source, 'auto');
+    assert.equal('auto_card_side' in request, false);
+    assert.deepEqual(request, stackImportOptions(method, paths, duplex, source));
+  }
+  assert.equal('auto_card_side' in stackImportOptions('scan', [], false, 'student_card', true), false);
+});
+
+test('扫描警告从当前学生卡读取，重开仍保留，普通零题卡不误报警', () => {
+  const zero = { ...empty, student_card_template: true, card_question_count: 0, blank: [{}] };
+  const faint = { ...zero, card_scan_warning: '  卡面过浅，请检查进纸方向。 ' };
+  assert.equal(cardScanWarning(faint), '卡面过浅，请检查进纸方向。');
+  assert.equal(cardScanWarning(structuredClone(faint)), cardScanWarning(faint));
+  const notice = stackWarning(3, { setup: faint, count: 2, feed_warnings: ['002'] });
+  assert.doesNotMatch(notice, /已导入/);
+  assert.match(notice, /本次计数 2 份，少 1 份.*002/);
+  assert.equal(cardScanWarning({ ...faint, card_question_count: 2 }), cardScanWarning(faint));
+  for (const other of [null, zero, { ...zero, card_scan_warning: ' ' }, { ...faint, student_card_template: false }]) {
+    assert.equal(cardScanWarning(other), '');
+  }
 });
 
 test('普通练习首份来源不变，手机整叠保持原入口', () => {

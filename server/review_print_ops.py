@@ -772,7 +772,8 @@ def first_sheet_proof(session, batch_id, side, numbers, reverse):
             edges = frame.get('crop_mm') if item['student_scan'] else None
         png = proof_png(item, side, paper, xy, correction, edges or (0, 0, 0, 0))
         return {'sheet_no': item['sheet_no'], 'image': base64.b64encode(png).decode('ascii'),
-                'crop_mm': edges, 'calibrated': correction is not None}
+                'crop_mm': edges, 'calibrated': correction is not None,
+                'offset': [round(value, 2) for value in xy]}
 
 
 def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str | None = None,

@@ -142,13 +142,21 @@ def print_artifact(plan, side, paper, offset, folder, calibration=None):
 
 
 def proof_png(item, side, paper, offset, calibration, crop_mm):
-    """Render the actual output strokes over the raw scan, only in memory."""
+    """预览实纸上的预期落点。保留教师微调，机械反向补偿只用于检查打印边界。"""
     from core.image_store import pdf_image_bytes
     left, top, right, bottom = crop_mm
     mm = 72 / 25.4
-    with fitz.open() as doc:
+
+    def draw(doc, correction):
         draw_overlay_pages(doc, deepcopy(item['rows']), [side], *paper, *offset,
-                           calibration=calibration, projection=item.get('projection'), marks=item.get('marks'))
+                           calibration=correction, projection=item.get('projection'), marks=item.get('marks'))
+
+    # 补偿后的打印指令仍可能越界。沿用输出端的检查，但不把指令坐标叠到扫描图。
+    if calibration is not None and any(calibration):
+        with fitz.open() as commands:
+            draw(commands, calibration)
+    with fitz.open() as doc:
+        draw(doc, None)
         page = doc[0]
         area = fitz.Rect(left*mm, top*mm, (paper[0]-right)*mm, (paper[1]-bottom)*mm)
         if item.get('aligned') and item.get('projection') is not None:

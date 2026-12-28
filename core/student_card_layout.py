@@ -12,6 +12,8 @@ from core.marks import valid_box
 from core.scan_size import scan_problem
 from core.student_card_numbers import bind_bubbles, bind_sections, number_candidates, recover_headings
 from core.student_card_grid import clear_fills, merge_rows, restore_rows
+from core.student_card_fill import recover_fill_rows
+from core.card_side import print_quality
 
 
 _SAMPLES = 5
@@ -21,6 +23,21 @@ _MEASUREMENTS = ('pdf_mm', 'scan_px', 'scan_dpi', 'scan_mm', 'scan_policy')
 def _pixels(box, shape):
     h, w = shape[:2]
     return tuple(round(v * dim) for v, dim in zip(box, (w, h, w, h)))
+
+
+def _looks_like_writing(gray, cells):
+    """Two handwritten loops on a long answer line can look like tiny A/B cells."""
+    if len(cells) != 2:
+        return False
+    x, top, r, b = cells[0][0], min(c[1] for c in cells), cells[-1][2], max(c[3] for c in cells)
+    if r-x >= .036 or b-top >= .012:
+        return False
+    h,w = gray.shape
+    strip = gray[round(b*h):round((b+.012)*h), round(max(0,x-.009)*w):round((r+.095)*w)]
+    if strip.shape[1] < .10*w or not strip.size:
+        return False
+    ink = cv2.dilate((strip < 170).astype('uint8'),np.ones((max(3,round(.0025*h)),1),np.uint8))
+    return bool(ink.mean(axis=1).max() > .97)
 
 
 def _layout(gray):
@@ -40,7 +57,8 @@ def _layout(gray):
     groups = []
     for row in rows:
         cells = row.get('omr_boxes') or []
-        if not valid_box(row.get('write_box')) or not 2 <= len(cells) <= 8 or not all(valid_box(b) for b in cells):
+        if (not valid_box(row.get('write_box')) or not 2 <= len(cells) <= 8
+                or not all(valid_box(b) for b in cells) or _looks_like_writing(gray, cells)):
             continue
         # 每格必须有印迹，且至少有一格能看到留白，排除整排实心定位块。
         ratios = []
@@ -132,6 +150,8 @@ def _printed_rows(gray, bubbles):
     """仅在本机已有模型时读取印刷题号。临时 OCR 行（可能包含学生信息）不存入项目。"""
     from core.auto_layout import ocr_rows
     from core.ocr_setup import find_local_models
+    from core.student_card_fill import bubble_owns_number
+    from core.student_card_numbers import _same_line
     for q in bubbles:
         number = _number_box(gray, q)
         if number:
@@ -153,7 +173,8 @@ def _printed_rows(gray, bubbles):
             q['type'] = '涂卡多选'
     try:
         numbers = [w for w in words if w['score'] >= .90 and valid_box(w['box'])
-                   and re.fullmatch(r'\s*\d{1,3}[.．、)）]?\s*', w['text'])]
+                   and re.fullmatch(r'\s*\d{1,3}[.．、)）]?\s*', w['text'])
+                   and not bubble_owns_number(w['box'], bubbles)]
         if not numbers:
             return []
         # 只补有明确印刷题号的书写区，不把答题区内的学生笔迹当作题号。
@@ -166,37 +187,81 @@ def _printed_rows(gray, bubbles):
         if not q.get('omr_boxes') and (box[1] < .14 or any(
                 _overlap_box(box, other['write_box']) > .10 for other in bubbles + written)):
             continue
-        num, nbox = _match_printed_number(box, numbers)
+        # 断开的外框顶边也可能像下划线。单行填空只能用紧邻本行左侧的印刷号。
+        nearby = [w for w in numbers if _same_line(box, w['box'])] if q['type'] == '填空题' else numbers
+        num, nbox = _match_printed_number(box, nearby)
         if not num or nbox[2] > box[0]+.003 or nbox[3]-nbox[1] > .045:
             continue
         q['_printed_number'] = num
-        q.setdefault('number_bbox', nbox)
+        q['number_bbox'] = nbox
         written.append(q)
     bind_sections(written, words)
+    recover_fill_rows(gray, written, bubbles, words)
     return written
 
 
-def _clean(rgb, gray, questions):
-    """遮住页眉个人信息，保留四角定位块。只弱化有证据的格内涂痕，不补画字母。"""
+def _mask_header(rgb, cut):
+    """Clear the name band but retain the solid corner bars even if one extends into it."""
     h, w = rgb.shape[:2]
+    limit = min(cut, round(.12*h))
+    if not limit:
+        return
+    band = rgb[:limit]
+    bars = []
+    width = round(.18*w)
+    for x0 in (0, w-width):
+        mask = (cv2.cvtColor(band[:, x0:x0+width], cv2.COLOR_RGB2GRAY) < 110).astype('uint8')
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        for k,(x,y,a,b,area) in enumerate(stats[1:], 1):
+            if (0 < x and x+a < width and 0 < y and y+b < limit
+                    and .007*w <= a <= .10*w and .003*h <= b <= .04*h
+                    and .60 <= a/b <= 6.6 and area >= .78*a*b):
+                bars.append((x0+x, y, labels[y:y+b,x:x+a] == k))
+    rgb[:cut, round(.08*w):round(.92*w)] = 255
+    rgb[limit:cut] = 255
+    for x,y,solid in bars:
+        b,a = solid.shape
+        band[y:y+b,x:x+a][solid] = 0
+
+
+def _clean(rgb, gray, questions, count=1):
+    """只修改派生模板，不将模板用作学生判空的依据。"""
+    from core.student_card_clean import clean_writing
+    h = rgb.shape[0]
     top = min((q['write_box'][1] for q in questions), default=.15)
     cut = max(0, round(min(.28, top - .01) * h))
-    rgb[:cut, round(.08*w):round(.92*w)] = 255
-    rgb[round(.12*h):cut] = 255
+    _mask_header(rgb, cut)
     clear_fills(rgb, gray, questions)
+    clean_writing(rgb, gray, questions, count)
 
 
-def _side(pages, side, progress):
-    usable = [p for p in pages if not scan_problem([p], teacher=True)]
-    pool = usable or pages
-    candidates = []
-    for i in np.linspace(0, len(pool)-1, min(_SAMPLES, len(pool)), dtype=int):
+def _samples(pool):
+    # 先按原顺序均匀取样。仅遇到近空白页时才补抽，不让透印参与提亮。
+    first = np.linspace(0, len(pool)-1, min(_SAMPLES, len(pool)), dtype=int).tolist()
+    fallback = None
+    count = 0
+    for i in first + [j for j in range(len(pool)) if j not in first]:
         page = pool[i]
         gray = cv2.cvtColor(decode(page), cv2.COLOR_RGB2GRAY)
         scale = min(1., 2000 / max(gray.shape))
         if scale < 1:
             gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        candidates.append((page, gray, _layout(gray)))
+        if print_quality(gray) == 'faint':
+            if fallback is None:
+                fallback = page, gray
+            continue
+        yield page, gray
+        count += 1
+        if count >= _SAMPLES:
+            return
+    if not count and fallback is not None:
+        yield fallback
+
+
+def _side(pages, side, progress):
+    visible = [p for p in pages if not p.get('card_scan_faint')]
+    usable = [p for p in visible if not scan_problem([p], teacher=True)]
+    candidates = [(page, gray, _layout(gray)) for page, gray in _samples(usable or visible or pages[:1])]
     # 优先选多份一致的版面，避免被少量混入的其他试卷、密集表格误导。
     def score(item):
         groups = item[2]
@@ -226,7 +291,7 @@ def _side(pages, side, progress):
         progress(f'正在核对第 {side} 面的印刷题号')
         rows.extend(_printed_rows(light, rows))
     rgb = decode(page)
-    _clean(rgb, light, rows)
+    _clean(rgb, light, rows, count)
     template = encode(rgb, f'学生卡定位模板第 {side} 面')
     template.update({k:deepcopy(page[k]) for k in _MEASUREMENTS if k in page})
     template['student_card_template'] = True

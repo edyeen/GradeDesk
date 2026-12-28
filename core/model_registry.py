@@ -646,6 +646,11 @@ def normalize_hub_config(raw_hub: dict | None, fields: dict | None = None) -> di
         if isinstance(raw_hub.get('secondary_vendor'), str):
             sec = raw_hub['secondary_vendor']
             hub['secondary_vendor'] = sec if sec in CATALOG_BY_ID else ''
+        override = raw_hub.get('analyze_override')
+        if hub['enabled'] and isinstance(override, dict):
+            vid, mid = override.get('vendor'), override.get('model')
+            if isinstance(vid, str) and vid in CATALOG_BY_ID and isinstance(mid, str) and mid.strip():
+                hub['analyze_override'] = {'vendor': vid, 'model': mid.strip()}
         raw_vendors = raw_hub.get('vendors')
         if isinstance(raw_vendors, dict):
             for vid, vcfg in raw_vendors.items():
@@ -729,6 +734,35 @@ def vendor_credentials_ready(hub: dict, vendor_id: str) -> bool:
     if not spec.get('requires_key', True) and loopback and bool(vcfg.get('enabled', False)):
         return True
     return False
+
+
+def analyze_choices(hub: dict) -> list[dict]:
+    """仅列出已启用连接上的视觉模型，不探测网络、不返回连接信息。"""
+    if not hub.get('enabled'):
+        return []
+    choices = []
+    for spec in PROVIDER_CATALOG:
+        vid = spec['id']
+        if not vendor_credentials_ready(hub, vid):
+            continue
+        cfg = hub['vendors'][vid]
+        if cfg.get('vision') == 'no':
+            continue
+        # 包括教师已保存的自定义模型和各阶段的模型 ID。相同 ID 跨厂商不可合并。
+        models = [cfg.get('model')]
+        for stage in hub['stages'].values():
+            vendor = stage['vendor'] if stage['vendor'] != 'inherit' else hub['active_vendor']
+            if vendor == vid and stage.get('vision') != 'no':
+                models.append(stage.get('model'))
+        catalog = {m['id']: m for m in spec.get('models', [])}
+        models.extend(catalog)
+        for mid in dict.fromkeys(models):
+            if not mid or not model_supports_vision(vid, mid) or model_lifecycle_notice(mid):
+                continue
+            if mid in catalog and catalog[mid].get('status', 'active') != 'active':
+                continue
+            choices.append({'vendor': vid, 'model': mid, 'label': f"{spec['short_name']} · {mid}"})
+    return choices
 
 
 def vendor_is_ready(hub: dict, vendor_id: str) -> bool:
@@ -911,7 +945,16 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
         review_p = _make_endpoint_profile(base, hub, active_vid, rev_m, thinking='off', timeout_cap=90)
         judge_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
 
+    # 第 1 步的单独选择不改变预设、各阶段设置或供应商默认模型。
+    default_analyze = analyze_p
+    override = hub.get('analyze_override')
+    if override:
+        analyze_p = _make_endpoint_profile(
+            base, hub, override['vendor'], override['model'],
+            thinking=default_analyze['thinking_mode'], timeout_cap=120,
+        )
     return {
+        'default_analyze': default_analyze,
         'analyze': analyze_p,
         'primary': primary_p,
         'review': review_p,
@@ -1065,7 +1108,6 @@ def summarize_hub_routes(hub: dict, base: dict | None = None) -> dict:
         return left['url'].rstrip('/') == right['url'].rstrip('/') and left['model'] == right['model']
 
     if _is_dashscope_official_default_smart_tier(hub):
-        analyze_label = '百炼 Qwen · qwen3.8-max'
         fast_label = '百炼 Qwen · qwen3.8-flash → qwen3.7-plus'
         precise_label = '百炼 Qwen · qwen3.8-flash → qwen3.7-plus → qwen3.8-max'
     else:
@@ -1102,7 +1144,6 @@ def summarize_hub_routes(hub: dict, base: dict | None = None) -> dict:
             if j and not same_target(j, p):
                 precise_chain.append(f'判分 {tag(j)}')
 
-        analyze_label = tag(a)
         fast_label = ' → '.join(filter(None, fast_chain))
         precise_label = ' → '.join(filter(None, precise_chain))
 
@@ -1173,7 +1214,8 @@ def summarize_hub_routes(hub: dict, base: dict | None = None) -> dict:
         'active_vendor': hub.get('active_vendor', 'dashscope'),
         'active_vendor_name': CATALOG_BY_ID.get(hub.get('active_vendor', 'dashscope'), {}).get('short_name', ''),
         'preset': hub.get('preset', 'smart_tier'),
-        'analyze_label': analyze_label,
+        'analyze_label': tag(a),
+        'analyze_default_label': tag(resolved['default_analyze']),
         'fast_label': fast_label,
         'precise_label': precise_label,
         'heterogeneous': heterogeneous,

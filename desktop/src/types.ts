@@ -64,7 +64,13 @@ export interface HubStageConfig {
   vision?: VisionPref;
 }
 
+export interface AnalyzeModel {
+  vendor: string;
+  model: string;
+}
+
 export interface ModelHubConfig {
+  analyze_override?: AnalyzeModel;
   version: number;
   enabled: boolean;
   preset: RoutingPresetId;
@@ -91,6 +97,9 @@ export interface RouteSummary {
   active_vendor_name: string;
   preset: string;
   analyze_label: string;
+  analyze_default_label?: string;
+  analyze_override?: AnalyzeModel | null;
+  analyze_choices?: (AnalyzeModel & { label: string })[];
   fast_label: string;
   precise_label: string;
   heterogeneous: boolean;
@@ -408,7 +417,10 @@ export interface SubjectSettings {
 
 export interface SetupState { card_mode?:boolean;
   student_card_template?: boolean;
+  card_scan_warning?: string;
   card_question_count?: number;
+  can_redetect_card?: boolean;
+  retry_answers?: number;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
   teacher_answers: boolean;

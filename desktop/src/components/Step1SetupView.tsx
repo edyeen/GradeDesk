@@ -1,4 +1,6 @@
 import { useScanProgress } from '../useScanProgress';
+import { AnalyzeModelPicker } from './AnalyzeModelPicker';
+import { analyzeMenu } from '../analyzeModel';
 import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
@@ -10,12 +12,12 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { scanHint } from '../hanvon';
-import { cardNumberSummary, numberAction, redetectRequest } from '../cardNumbers';
+import { scanHint, usesWebScan } from '../hanvon';
+import { cardNumberSummary, numberAction, redetectRequest, cardRetryAction, type CardRetry } from '../cardNumbers';
 import { cardAction, cardAnswerFile, cardLabels, cardPaperImport, isCardPaper, type CardChoice } from '../cardAnswerSource';
 import { api, mediaUrl, pickOpenFiles, pickSaveFile, singleScanSources, subscribeTask, type ScanMode } from '../api';
 import {
-  answerOptions, canAppend, canStartCardStack, expectedCopies, hasExistingWork, importOptions, pageLabel,
+  answerOptions, canAppend, canStartCardStack, cardScanWarning, expectedCopies, hasExistingWork, importOptions, pageLabel,
   paperSource, paperSources, stackImportOptions, stackWarning, type PaperSource,
 } from '../paperSource';
 import type { BackendConfig, CardPaper, SetupState, SubjectSettings, SystemInfo, TaskSnapshot, WorkspaceState } from '../types';
@@ -56,6 +58,8 @@ export function Step1SetupView({
   const studentCard = !!setup?.student_card_template;
   const questionCount = setup?.card_question_count ?? state.project.counts.questions;
   const needsBoxes = studentCard && (!questionCount || !setup?.has_questions);
+  const scanWarning = cardScanWarning(setup);
+  const checkScanFirst = !!scanWarning && needsBoxes;
   const [numberCheck, setNumberCheck] = useState<{
     setup: SetupState; summary: ReturnType<typeof cardNumberSummary> | null; token?: string;
   } | null>(null);
@@ -64,7 +68,7 @@ export function Step1SetupView({
   const requireFullCheck = studentCard && summary?.pending !== 0;
   const waitForNumbers = numberMode === 'blocked' || numberMode === 'loading';
   useEffect(() => {
-    if (!setup || !studentCard || needsBoxes) return;
+    if (!setup || !studentCard) return;
     let active = true;
     void api.getQuestions().then(questions => {
       if (active) setNumberCheck({ setup, summary: cardNumberSummary(questions.items), token: questions.layout_token });
@@ -72,7 +76,7 @@ export function Step1SetupView({
       if (active) setNumberCheck({ setup, summary: null });
     });
     return () => { active = false; };
-  }, [setup, studentCard, needsBoxes]);
+  }, [setup, studentCard]);
   const action = cardAction(selected, file, !!setup?.has_questions);
   const paperSelected = isCardPaper(selected);
   const hasPaper = setup?.context.some(page => !!page.card_paper);
@@ -86,7 +90,11 @@ export function Step1SetupView({
   const source = paperSource(setup);
   const sourceLabel = setup?.card_mode ? '空白卡' : paperSources.find((item) => item.id === source)!.label;
   const unavailable = !setup || busy || !!task || savingSource;
-  const redetect = redetectRequest(summary, numberCheck?.token, state.project.counts.runs, unavailable);
+  const token = numberCheck?.setup === setup ? numberCheck?.token : undefined;
+  const redetect = redetectRequest(summary, token, state.project.counts.runs, unavailable, setup?.can_redetect_card);
+  const retries = studentCard && paperSelected && selected === file?.source && token && !state.project.counts.runs
+    ? cardRetryAction(numberMode, !!setup?.can_redetect_card, setup?.retry_answers ?? 0, needsBoxes, summary?.ready ?? 0)
+    : undefined;
   const templateCount = setup?.blank.length ?? 0;
   const allowAppend = canAppend(setup);
 
@@ -112,6 +120,7 @@ export function Step1SetupView({
 
   const [subjects,setSubjects] = useState<SubjectSettings | null>(null);
   const [duplex,setDuplex] = useState(true);
+  const [autoCardSide, setAutoCardSide] = useState(false);
   const [stackMode,setStackMode] = useState(false);
   const [expectedText, setExpectedText] = useState('');
   const [stackNotice, setStackNotice] = useState('');
@@ -182,6 +191,10 @@ export function Step1SetupView({
   const showStack = canStartStack && stackMode && !setup.card_mode;
   const showCardStack = cardStack && canStartCardStack(setup);
   const cardFlow = studentCard || showCardStack;
+  const canPickSide = showCardStack && !duplex && info.scan_capabilities?.feeder_duplex === true
+    && usesWebScan(info.platform, state.devices);
+  const pickSide = canPickSide && autoCardSide;
+  useEffect(() => { setAutoCardSide(false); }, [canPickSide, state.project.id]);
 
   async function importGroup(method:'scan'|'files'|'mobile') {
     if (!setup || unavailable) return;
@@ -218,7 +231,8 @@ export function Step1SetupView({
         setSelectedIndex(demo ? cardAnswerFile(res.setup.context)?.index ?? 0 : 0);
         onNotify('已导入手机照片，请核对页序。');
       } else {
-        const options = stackImportOptions(method, paths, duplex, showCardStack ? 'student_card' : source);
+        const options = stackImportOptions(method, paths, duplex, showCardStack ? 'student_card' : source,
+          pickSide ? 'auto' : undefined);
         const importId = options.source === 'pdf' ? crypto.getRandomValues(new Uint32Array(4)).join('-') : undefined;
         if (importId) {
           setPdfStatus({ message: '正在打开整叠 PDF…', cancellable: false });
@@ -234,7 +248,9 @@ export function Step1SetupView({
         setExpectedText('');
         if (showCardStack) {
           setCardStack(false);
-          onNotify(`已导入 ${res.count} 份学生卡，含第一份。${warning ? '请核对份数和进纸情况。' : ''}`);
+          if (!cardScanWarning(res.setup)) {
+            onNotify(`已导入 ${res.count} 份学生卡，含第一份。${warning ? '请核对份数和进纸情况。' : ''}`);
+          }
         } else {
           onNotify(warning ? '已导入学生卷，请先核对份数和进纸情况。' : '已导入 ' + res.count + ' 份学生卷，请识别题目并核对答案。');
         }
@@ -426,7 +442,7 @@ export function Step1SetupView({
   }
 
   async function handleRedetect() {
-    if (!redetect || !window.confirm('用已导入的原卡重新识别题号和题框？会替换自动定位结果，保留原卡和试题。')) return;
+    if (!redetect || !window.confirm('在本机重新定位题框？保留原卡和试题，仅沿用题组、题号和题型都能对应的答案。')) return;
     setBusy(true);
     setError(null);
     try {
@@ -445,40 +461,48 @@ export function Step1SetupView({
     }
   }
 
-  async function handleAnalyze() {
-    if (unavailable || needsBoxes || waitForNumbers || (studentCard && !setup?.card_mode) || (setup?.card_mode && !action.enabled)) return;
+  async function handleAnalyze(retry?: CardRetry) {
+    if (unavailable || checkScanFirst || waitForNumbers || (studentCard && !setup?.card_mode)) return;
+    if (retry ? !retries || !token || (retry === 'locate_solve' && !redetect)
+      : needsBoxes || (setup?.card_mode && !action.enabled)) return;
     if (!setup || setup.blank.length === 0) {
       setError(`请先导入${sourceLabel}。`);
       return;
     }
-    if (numberMode === 'legacy' && redetect) {
+    if (!retry && numberMode === 'legacy' && redetect) {
       await handleRedetect();
       return;
     }
-    if (numberMode === 'review' || numberMode === 'legacy') {
+    if (!retry && (numberMode === 'review' || numberMode === 'legacy')) {
       onNotify(summary ? '剩余题目请先核号。' : '请先检查题号。');
       onGoStep(1);
       return;
     }
-    if (!state.model_configured) {
+    if (!analyzeMenu(state).ready) {
       onOpenModels();
       return;
     }
     const solve = setup.card_mode && paperSelected;
-    if (solve && selected === 'student' && !window.confirm('将把试题页发送给已配置的模型。请确认已遮住学生姓名、学号等信息，再开始解题。')) return;
+    if (retry) {
+      const what = retry === 'locate_solve' ? '在本机重新定位题框，并用所选模型解题？' : '保留题框，用所选模型重新解题？';
+      const privacy = selected === 'student' ? '请先遮住试题上的姓名、学号。' : '';
+      if (!window.confirm(what + '\n只发送对应试题，可能产生费用。' + privacy + '\n未确认的自动答案可能更新，待核号题跳过。')) return;
+    } else if (solve && selected === 'student' && !window.confirm('将把试题页发送给已配置的模型。请确认已遮住学生姓名、学号等信息，再开始解题。')) return;
     setBusy(true);
     setError(null);
     try {
-      const started = await api.startAnalyze(solve ? { instructions } : { instructions, ...answerOptions(source) });
+      const started = await api.startAnalyze(retry ? { instructions, card_retry: retry, layout_token: token }
+        : solve ? { instructions } : { instructions, ...answerOptions(source) });
       setTask(started);
       const finalSnap = await subscribeTask<{ question_count?: number; matched_count?: number; pending_count?: number }>(started.id, (snap) => setTask(snap));
       if (finalSnap.status === 'done') {
         const fresh = await api.projectState();
         onStateChange(fresh);
+        if (retry === 'locate_solve') setImgVersion(v => v + 1);
         await load();
         const result = finalSnap.result;
         onNotify(result?.matched_count != null
-          ? `已匹配 ${result.matched_count} 题${result.pending_count ? ' · 待核号 ' + result.pending_count + ' 题' : ''}`
+          ? `${retry === 'locate_solve' ? '定位 ' + result.question_count + ' 题 · ' : ''}已匹配 ${result.matched_count} 题${result.pending_count ? ' · 待核号 ' + result.pending_count + ' 题' : ''}`
           : numberMode === 'partial' ? '已跳过待核号题，核号后可继续匹配。'
           : solve ? '匹配完成，请核对答案。'
           : `识别完成，共提取 ${finalSnap.result?.question_count ?? fresh.project.counts.questions} 道题`);
@@ -513,7 +537,14 @@ export function Step1SetupView({
         </label>
       </div>
       {expected === null && <p role="alert" className="text-red-700">请填正整数，或留空跳过核数。</p>}
-      {showCardStack && <p>{duplex ? '每人正面、背面依次交替，保留空白背面，关闭跳过空白页。' : '每人一面，请统一朝向。'}图片按页序编号。</p>}
+      {canPickSide && <label className="flex cursor-pointer items-center gap-1.5 font-medium">
+        <input type="checkbox" checked={pickSide} className="shrink-0 accent-teal-700"
+          onChange={e => setAutoCardSide(e.target.checked)} />
+        双面采集，自动选正面
+      </label>}
+      {showCardStack && <p>{duplex ? '每人正面、背面依次交替，保留空白背面，关闭跳过空白页。'
+        : pickSide ? '每张只取印刷面，最多 100 张。请关闭跳过空白页。'
+        : '每人一面，请统一朝向。'}图片按页序编号。</p>}
       <fieldset disabled={expected === null} className="flex min-w-0 flex-wrap gap-2 [&_button]:rounded-lg [&_button]:bg-white [&_button]:p-2 [&_button:disabled]:opacity-50">
         <button onClick={()=>void importGroup('files')}>{showCardStack ? '整叠 PDF / 图片' : '整叠 PDF / 照片'}</button>
         <button onClick={()=>void importGroup('scan')}>输稿器整叠扫描</button>
@@ -549,19 +580,8 @@ export function Step1SetupView({
           <div className="flex rounded-lg bg-slate-100 p-1 text-sm">
             {['普通练习','答题卡'].map((v,i)=><button key={v} disabled={unavailable || studentCard} className={'rounded-md px-3 py-1.5 '+(!!setup?.card_mode===!!i?'bg-teal-700 text-white':'text-slate-600')} onClick={()=>void handleSaveOptions({card_mode:!!i})}>{v}</button>)}
           </div>
-          <button
-            type="button"
-            onClick={onOpenModels}
-            title="点击切换拆题模型或配置路由"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-teal-300 hover:bg-teal-50/50"
-          >
-            <span className="text-slate-400">拆题模型：</span>
-            <span className="max-w-[220px] truncate text-slate-800">
-              {state.model_configured
-                ? state.route_summary?.analyze_label || '已就绪'
-                : '未配置（点击设置）'}
-            </span>
-          </button>
+          <AnalyzeModelPicker state={state} disabled={unavailable} setBusy={setBusy} setError={setError}
+            onStateChange={onStateChange} onOpenModels={onOpenModels} />
           {!studentCard && state.project.counts.questions > 0 && (
             <button
               type="button"
@@ -572,14 +592,16 @@ export function Step1SetupView({
               <ArrowRight className="h-4 w-4" />
             </button>
           )}
-          {(!setup?.card_mode || selected !== 'paste') && <button
+          {!checkScanFirst && (!setup?.card_mode || selected !== 'paste') && <button
             type="button"
-            disabled={unavailable || !setup?.blank.length || needsBoxes || waitForNumbers || (setup.card_mode && !action.enabled)}
-            onClick={() => void handleAnalyze()}
+            disabled={unavailable || !setup?.blank.length || waitForNumbers || (!retries?.primary && (needsBoxes || (setup.card_mode && !action.enabled)))}
+            onClick={() => void handleAnalyze(retries?.primary)}
             className="inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-[#0F766E] disabled:opacity-50"
           >
             {task ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
             {task ? '正在处理…' : numberMode === 'loading' ? '正在检查题号…'
+              : retries?.primary === 'locate_solve' ? '重新定位并解题'
+              : retries?.primary === 'solve' ? 'AI 重新解题'
               : numberMode === 'legacy' && redetect ? '先重新定位'
               : numberMode === 'legacy' || numberMode === 'review' ? '去核号'
               : setup?.card_mode ? action.label : source === 'student' ? 'AI 忽略学生笔迹并解题' : 'AI 识别题目与答案'}
@@ -625,6 +647,11 @@ export function Step1SetupView({
           <span role="status">{scanMessage || '正在连接扫描仪…'}</span>
           <button type="button" className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-red-700"
             disabled={stopping} onClick={stopScan}>停止扫描</button>
+        </div>
+      )}
+      {scanWarning && (
+        <div role="alert" className="max-h-28 shrink-0 overflow-y-auto break-words rounded-xl border border-red-300 bg-red-50 px-4 py-2 text-sm leading-5 text-red-900">
+          <strong className="mr-2">请先检查学生卡</strong>{scanWarning}
         </div>
       )}
       {stackNotice && (
@@ -675,9 +702,9 @@ export function Step1SetupView({
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="mr-auto">{needsBoxes ? '未找到题框' : summary === undefined ? '正在检查题号…' : !summary ? '请检查题号'
                       : `${questionCount} 题${summary.pending ? ' · 待核号 ' + summary.pending : ''}`}</span>
-                    {!!summary?.pending && <button className="!border-0 !px-0 underline underline-offset-2"
-                      disabled={!redetect} onClick={() => void handleRedetect()}>重新定位</button>}
-                    <button onClick={() => onGoStep(1)}>{needsBoxes ? '去第 2 步补框' : requireFullCheck ? '去核号' : '第 2 步核对'}</button>
+                    <button type="button" disabled={!redetect} onClick={() => void handleRedetect()}
+                      title={setup.can_redetect_card === false ? '保留手动编辑、确认或已批改的题框' : '在本机重新识别，不调用模型'}>重新定位</button>
+                    {!checkScanFirst && <button onClick={() => onGoStep(1)}>{needsBoxes ? '去第 2 步补框' : requireFullCheck ? '去核号' : '第 2 步核对'}</button>}
                   </div>
                   {cardPrivacy}
                 </> : <>
@@ -700,7 +727,7 @@ export function Step1SetupView({
                   </>}
                 </>}
               </fieldset>
-              <fieldset disabled={!templateCount || unavailable} className="min-w-0 space-y-2 border-t border-slate-100 pt-2">
+              {!checkScanFirst && <fieldset disabled={!templateCount || unavailable} className="min-w-0 space-y-2 border-t border-slate-100 pt-2">
                 <legend className="font-semibold">② 提供答案</legend>
                 <div className="grid grid-cols-2 gap-1.5 text-xs">
                   {(['demo', 'key', 'paste', 'paper'] as const).map(option => (
@@ -745,6 +772,11 @@ export function Step1SetupView({
                     ))}
                   </div>
                   {selected === 'student' && <p className="text-xs text-amber-800">请遮住姓名、学号。原图保留笔迹。</p>}
+                  {(retries?.combined || retries?.solve) && <div className="flex flex-wrap gap-1.5 text-xs">
+                    {retries.combined && <button type="button" disabled={!redetect}
+                      onClick={() => void handleAnalyze('locate_solve')}>重新定位并解题</button>}
+                    {retries.solve && <button type="button" onClick={() => void handleAnalyze('solve')}>AI 重新解题</button>}
+                  </div>}
                   <div className="flex flex-wrap gap-1.5 text-xs">
                     <button onClick={() => void handleImport('context', { cardPaper: selected })}>导入试题 PDF / 图片</button>
                     {(['feeder', 'feeder_duplex'] as const).map(scanMode =>
@@ -764,7 +796,7 @@ export function Step1SetupView({
                     空白卡尚无题框，请先到第 2 步新增题目、校对题号与题框，再返回此处。
                     <button onClick={() => onGoStep(1)}>去校对题框</button>
                   </div>}
-              </fieldset>
+              </fieldset>}
               {!cardFlow && <>
                 <button disabled={busy||!setup.has_questions} onClick={async()=>{try{const path=await pickSaveFile('保存已确认的模板','答题卡模板.gradedesk.json',['json']);if(path){await api.saveCardTemplate(path);onNotify('答题卡模板已保存')}}catch(e){setError((e as Error).message)}}}>保存已确认模板</button>
               </>}

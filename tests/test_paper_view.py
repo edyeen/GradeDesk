@@ -116,6 +116,37 @@ class PaperViewTest(TestCase):
         self.assertEqual(self.p['runs'],before['runs'])
         self.assertEqual(self.p['submissions'],before['submissions'])
 
+    def test_proof_shows_paper_target_but_pdf_keeps_printer_compensation(self):
+        from core.print_calibration import command_point
+
+        expected = centre(ops.get_review_run(self.s,1)['items'][0]['symbol']['box'])*PAPER
+        plan = ops._face_plan_for_batch(self.s,'b',1,numbers='2')
+        with patch.object(ops,'print_pdf',side_effect=AssertionError('禁止调用打印机')):
+            for profile,global_xy,local_xy in (
+                    ([0,3,0,3],[0,0],[0,0]),
+                    ([.5,3,1,4,.008,.006],[.25,-.5],[1,-.25])):
+                with self.subTest(profile=profile):
+                    self.p['settings'].update(printer_offset=global_xy,batch_offsets={'b':{'1':local_xy}})
+                    offset = np.add(global_xy,local_xy).tolist()
+                    target = expected+offset
+                    with patch.object(ops,'saved_calibration',return_value=profile):
+                        proof = ops.first_sheet_proof(self.s,'b',1,'2',False)
+                    with patch.object(ops,'saved_calibration',return_value=None):
+                        plain = ops.first_sheet_proof(self.s,'b',1,'2',False)
+                    self.assertTrue(proof['calibrated'])
+                    self.assertFalse(plain['calibrated'])
+                    self.assertEqual(proof['offset'],offset)
+                    self.assertTrue(proof['image'] == plain['image'], '机械校准不应改变纸面叠图')
+                    img = cv2.imdecode(np.frombuffer(base64.b64decode(proof['image']),np.uint8),1)
+                    ys,xs = np.where((img[:,:,2]>210)&(img[:,:,1]<90))
+                    actual = np.array([xs.mean(),ys.mean()])/img.shape[1::-1]*PAPER
+                    np.testing.assert_allclose(actual,target,atol=.3)
+                    pdf,_,_ = write_face_pdf(plan,1,PAPER,offset,self.folder,calibration=profile)
+                    with fitz.open(pdf) as doc:
+                        sent = centre(list(doc[0].get_drawings()[0]['rect']))*25.4/72
+                        np.testing.assert_allclose(sent,command_point(*target,PAPER,profile),atol=.05)
+                        self.assertLess(sent[1],target[1]-2)
+
     def test_teacher_drag_round_trip_undo_and_stale_projection(self):
         before = deepcopy(self.p['runs'][1]['results'][0])
         shown = ops.get_review_run(self.s,1)['items'][0]

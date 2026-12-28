@@ -121,6 +121,7 @@ class SetupImportBody(BaseModel):
 
 class StackImportBody(BaseModel):
     hanvon_batch_driver: StrictBool = False
+    auto_card_side: StrictBool = False
     source: str = 'scan'
     import_id: str | None = None
     paths: list[str] | None = None
@@ -141,6 +142,8 @@ class SetupOptionsBody(BaseModel):
 
 
 class AnalyzeBody(BaseModel):
+    card_retry: str | None = None
+    layout_token: str | None = None
     instructions: str | None = None
     teacher_answers: bool | None = None
     student_answer_source: bool | None = None
@@ -596,6 +599,10 @@ def create_app(
     def clear_model_settings():
         return _run(lambda: session.clear_model_settings())
 
+    @app.put('/api/settings/models/analyze')
+    def select_analyze_model(payload: dict[str, Any]):
+        return _run(lambda: session.select_analyze_model(payload))
+
     @app.post('/api/settings/models/preview')
     def preview_model_settings(payload: dict[str, Any]):
         return _run(lambda: session.preview_model_settings(payload))
@@ -747,6 +754,7 @@ def create_app(
             session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
             duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
             import_id=body.import_id, hanvon_batch_driver=body.hanvon_batch_driver,
+            auto_card_side=body.auto_card_side,
         ))
 
     @app.get('/api/setup/import-stack/{import_id}')
@@ -778,6 +786,7 @@ def create_app(
     def setup_analyze(body: AnalyzeBody):
         return _run(lambda: wf.start_analyze_task(
             session, tasks,
+            card_retry=body.card_retry, layout_token=body.layout_token,
             instructions=body.instructions,
             teacher_answers=body.teacher_answers, student_answer_source=body.student_answer_source,
         ))

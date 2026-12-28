@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cardNumberSummary, numberAction, numberConfirmation, numberReason, pendingNumbers, questionTitle, redetectRequest } from '../src/cardNumbers.ts';
+import { cardNumberSummary, numberAction, numberConfirmation, numberReason, pendingNumbers, questionTitle, redetectRequest, cardRetryAction } from '../src/cardNumbers.ts';
 
 const old = { id: 'old', label: '1', page: 1, confirmed: false };
 const pending = { id: 'second', label: '2', page: 2, confirmed: true, card_number_pending: true,
@@ -59,7 +59,7 @@ test('无分组的旧卡交由服务端提示，混合卡不把无分组题计�
   }
 });
 
-test('仅未答未批且待核号的卡能用当前版面重新定位，进行中禁用', () => {
+test('旧服务端没有候选来源时仅允许未答未批的待核号卡重新定位', () => {
   const summary = cardNumberSummary(cards);
   assert.deepEqual(redetectRequest(summary, 'current', 0, false), { layout_token: 'current' });
   assert.equal(redetectRequest(summary, 'current', 1, false), null);
@@ -69,6 +69,21 @@ test('仅未答未批且待核号的卡能用当前版面重新定位，进行�
   for (const items of [[old], [...cards, { answer: 'A' }], [...cards, { confirmed: true }]]) {
     assert.equal(redetectRequest(cardNumberSummary(items), 'current', 0, false), null);
   }
+});
+
+test('已填12题、待核7题时可以重新定位并解题，也可单独换模型重解', () => {
+  const qs = cards.slice(0,19).map((q,i) => ({...q, answer:i<12?'A':'', card_number_pending:i>=12}));
+  const summary = cardNumberSummary(qs);
+  const mode = numberAction('blank',summary);
+  assert.equal(mode,'review');
+  assert.deepEqual(redetectRequest(summary,'current',0,false,true),{layout_token:'current'});
+  assert.equal(redetectRequest(summary,'current',0,false,false),null);
+  assert.equal(redetectRequest(summary,'current',1,false,true),null);
+  assert.deepEqual(cardRetryAction(mode,true,12,false,0),{primary:'locate_solve',solve:true,combined:false});
+  assert.equal(cardRetryAction('match',true,0,true,0).primary,'locate_solve');
+  assert.equal(cardRetryAction('match',true,22,false,0).primary,'solve');
+  assert.equal(cardRetryAction('review',false,12,false,0).primary,'solve');
+  assert.equal(cardRetryAction('partial',true,12,false,3).primary,undefined);
 });
 
 test('待核号跨页统计，独立于答案确认状态，显示服务端原因或核对提示', () => {

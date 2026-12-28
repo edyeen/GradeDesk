@@ -112,3 +112,127 @@ class MixedCardWorkflow(unittest.TestCase):
                 wf.redetect_card(self.s,token)
             self.rows[0] = before['questions'][0]
         self.request.assert_not_called()
+
+    def incomplete(self):
+        # 二·任务二仅有 3、4、6。其余组的小题号可重复。
+        self.rows[:] = [q for q in self.rows if q['group'] != '二·任务二' or q['label'] in ('3','4','6')]
+        for i in (9,11,12,13,16,17,18):
+            self.rows[i]['card_number_pending'] = True
+        outcome = wf.start_analyze_task(self.s,InlineTasks())
+        self.assertEqual((outcome['question_count'],outcome['matched_count'],outcome['pending_count']),(19,12,7))
+        self.p['drafts'][-1].pop('generated_ids')  # 兼容上一版的原试题解题草稿
+        self.request.reset_mock()
+        self.assertTrue(wf.get_setup_state(self.s)['can_redetect_card'])
+        self.assertEqual(wf.get_setup_state(self.s)['retry_answers'],12)
+        return wf.get_questions_state(self.s)['layout_token']
+
+    def retry(self, token, mode='locate_solve'):
+        return wf.start_analyze_task(self.s,InlineTasks(),card_retry=mode,layout_token=token)
+
+    def test_retry_from_legacy_draft_locates_and_solves_atomically(self):
+        token = self.incomplete()
+        before = deepcopy(self.p)
+        rows = layout()[0]
+        for i,q in enumerate(rows):
+            q['id'] = f'new-{i}'
+        with patch('core.student_card_layout.build_student_card_layout',
+                   return_value=(deepcopy(self.p['blank']),rows)), patch.object(
+                       wf,'_answer_config',return_value=dict(model='new-model', url='https://example.invalid',key='fake')):
+            result = self.retry(token)
+        self.assertEqual(result,dict(question_count=22,matched_count=22,pending_count=0))
+        self.assertEqual([q['answer'] for q in self.p['questions']],[item['answer'] for item in self.items])
+        self.assertEqual(self.p['submissions'],before['submissions'])
+        self.assertEqual(self.p['context'],before['context'])
+        self.assertEqual(self.request.call_count,1)
+        config,_,pages = self.request.call_args.args
+        self.assertEqual(config['model'],'new-model')
+        self.assertEqual(len(pages),1)
+        self.assertEqual(pages[0]['tag'],'原试题第1页')
+        self.assertEqual(wf.get_setup_state(self.s)['retry_answers'],22)
+        with self.assertRaisesRegex(ValueError,'刷新'):
+            self.retry(token)
+
+    def test_redetect_reuses_only_unique_draft_answers_without_call(self):
+        token = self.incomplete()
+        rows = layout()[0]
+        for i,q in enumerate(rows):
+            q['id'] = f'new-{i}'
+        with patch('core.student_card_layout.build_student_card_layout',return_value=(deepcopy(self.p['blank']),rows)):
+            wf.redetect_card(self.s,token)
+        self.assertEqual(len(self.p['questions']),22)
+        self.assertEqual(wf.get_setup_state(self.s)['retry_answers'],12)
+        for q,item in zip(self.p['questions'],self.items):
+            if q['answer']:
+                self.assertEqual(q['answer'],item['answer'])
+        self.request.assert_not_called()
+
+    def test_retry_does_not_erase_answers_on_error_cancel_or_stale_card(self):
+        token = self.incomplete()
+        original = deepcopy(self.p)
+        def cancel(config, *_):
+            config['_cancel_event'].set()
+            return '',{}
+        with patch('core.student_card_layout.build_student_card_layout',
+                   return_value=(deepcopy(self.p['blank']),layout()[0])):
+            self.request.side_effect=ValueError('模型不可用')
+            with self.assertRaisesRegex(ValueError,'模型不可用'):
+                self.retry(token)
+            self.request.side_effect=cancel
+            self.assertIsNone(self.retry(token))
+            self.assertEqual(self.p,original)
+            self.request.side_effect=None
+            with patch.object(wf,'_checkpoint',side_effect=OSError('disk')):
+                with self.assertRaises(OSError):
+                    self.retry(token)
+            self.assertEqual(self.p,original)
+
+    def test_solve_again_skips_edits_missing_response_and_pending_groups(self):
+        self.incomplete()
+        questions = self.p['questions']
+        questions[0].update(confirmed=True,answer='teacher')
+        questions[1].update(answer='manual',card_layout_edited=True)
+        self.assertFalse(wf.get_setup_state(self.s)['can_redetect_card'])
+        token=wf.get_questions_state(self.s)['layout_token']
+        with self.assertRaisesRegex(ValueError,'保留'):
+            self.retry(token)
+        self.request.assert_not_called()
+        before = deepcopy(questions)
+        self.request.return_value=(json.dumps(dict(items=[dict(self.items[3],answer='new')])),{})
+        result = self.retry(token,'solve')
+        self.assertEqual(result['matched_count'],1)
+        for i,q in enumerate(self.p['questions']):
+            if i == 3:
+                self.assertEqual(q['answer'],'new')
+            else:
+                self.assertEqual(q,before[i])
+
+    def test_retry_never_sends_student_card_on_wrong_source(self):
+        token = self.incomplete()
+        self.p['context'][0].pop('card_paper')
+        with self.assertRaisesRegex(ValueError,'对应试题'):
+            self.retry(token)
+        self.request.assert_not_called()
+
+    def test_weaker_redetection_is_not_committed_or_sent(self):
+        token = self.incomplete()
+        before = deepcopy(self.p)
+        for rebuild in (layout()[0][:1], layout()[0]):
+            rebuild[0]['label']='99'
+            with patch('core.student_card_layout.build_student_card_layout', return_value=(self.p['blank'],rebuild)):
+                with self.assertRaisesRegex(ValueError,'保留'):
+                    wf.redetect_card(self.s,token)
+                with self.assertRaisesRegex(ValueError,'保留'):
+                    self.retry(token)
+                self.assertEqual(before,self.p)
+        self.request.assert_not_called()
+
+    def test_electronic_keys_are_never_independent_solve_candidates(self):
+        from server.card_groups import generated_ids
+        self.incomplete()
+        draft = deepcopy(self.p['drafts'][0])
+        draft['data']['notes']='按电子答案生成 1 道候选答案，请逐题核对后确认。'
+        draft['data']['questions']=draft['data']['questions'][:1]
+        self.p['drafts'].insert(0,draft)
+        self.assertEqual(len(generated_ids(self.p)),11)
+        self.assertNotIn(self.p['questions'][0]['id'], generated_ids(self.p))
+        self.assertFalse(wf.get_setup_state(self.s)['can_redetect_card'])

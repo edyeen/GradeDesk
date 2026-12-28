@@ -28,9 +28,21 @@ export function numberAction(source: CardChoice, summary: ReturnType<typeof card
 }
 
 export function redetectRequest(summary: ReturnType<typeof cardNumberSummary> | null | undefined,
-  token: string | undefined, runs: number, busy: boolean) {
-  if (busy || !token || !summary?.pending || summary.answered || runs !== 0) return null;
+  token: string | undefined, runs: number, busy: boolean, allowed?: boolean) {
+  // 新服务端可核实未编辑的自动答案来源。旧服务端沿用原有限制。
+  if (busy || !token || !summary || runs !== 0 || !(allowed ?? (!!summary.pending && !summary.answered))) return null;
   return { layout_token: token };
+}
+
+export type CardRetry = 'solve' | 'locate_solve';
+
+export function cardRetryAction(mode: ReturnType<typeof numberAction>, canLocate: boolean,
+  retryAnswers: number, needsBoxes: boolean, ready: number) {
+  const blocked = mode === 'review' || mode === 'legacy' || needsBoxes;
+  const canSolve = retryAnswers > 0 && !needsBoxes;
+  const primary: CardRetry | undefined = blocked && canLocate ? 'locate_solve'
+    : (blocked || !ready) && canSolve ? 'solve' : undefined;
+  return { primary, combined: canLocate && primary !== 'locate_solve', solve: canSolve && primary !== 'solve' };
 }
 
 export function pendingNumbers(items: QuestionItem[]) {

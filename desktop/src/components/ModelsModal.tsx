@@ -234,6 +234,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
         ...prev,
         enabled: true,
         preset: 'custom_stages',
+        analyze_override: stageId === 'analyze' ? undefined : prev.analyze_override,
         vendors: nextVendors,
         stages: {
           ...prev.stages,
@@ -459,6 +460,12 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
               </button>
             </div>
 
+            {hub.analyze_override && <p className="mt-2 text-xs text-teal-800">
+              第 1 步已单独指定拆题模型。
+              <button type="button" className="underline" onClick={() => setHub({ ...hub, analyze_override: undefined })}>
+                恢复跟随设置
+              </button>
+            </p>}
             <div className="mt-2.5 grid grid-cols-1 gap-1.5 border-t border-slate-200/80 pt-2 text-xs text-slate-600 md:grid-cols-3">
               <div className="truncate" title={preview.analyze_label}>
                 <span className="font-medium text-slate-400">拆题：</span>
@@ -1000,7 +1007,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                         onClick={() => {
                           setHub((prev) =>
                             prev
-                              ? { ...prev, enabled: true, preset: preset.id as RoutingPresetId }
+                              ? { ...prev, enabled: true, preset: preset.id as RoutingPresetId, analyze_override: undefined }
                               : prev,
                           );
                           if (preset.id === 'custom_stages') {

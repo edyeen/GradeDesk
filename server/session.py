@@ -53,6 +53,8 @@ from core.model_registry import (
     PROVIDER_CATALOG,
     ROUTING_PRESETS,
     STAGE_SPECS,
+    analyze_choices,
+    build_hub_answer_config,
     default_hub_config,
     discover_vendor_models,
     is_loopback_url,
@@ -246,7 +248,11 @@ class WorkspaceSession:
         try:
             hub = self.model_profile.get('hub') or default_hub_config()
             if hub.get('enabled'):
-                return summarize_hub_routes(hub)
+                return {
+                    **summarize_hub_routes(hub),
+                    'analyze_choices': analyze_choices(hub),
+                    'analyze_override': copy.deepcopy(hub.get('analyze_override')),
+                }
             return self._legacy_route_summary(self.model_profile['fields'], hub)
         except Exception as exc:
             return {
@@ -925,6 +931,32 @@ class WorkspaceSession:
                 'configured': self.model_is_configured(),
                 'error': self._model_error or cleanup_warn,
             }
+
+    def select_analyze_model(self, payload: dict):
+        with self._lock:
+            self._ensure_no_active_project_task('切换拆题模型')
+            hub = self.model_profile['hub']
+            if not hub.get('enabled'):
+                raise ValueError('请先在模型设置中启用模型中心。')
+            if set(payload) == {'reset'} and payload['reset'] is True:
+                choice = None
+            elif set(payload) == {'vendor', 'model'} and any(
+                (c['vendor'], c['model']) == (payload['vendor'], payload['model']) for c in analyze_choices(hub)
+            ):
+                choice = dict(payload)
+            else:
+                raise ValueError('该拆题模型不可用，请刷新后重选或检查模型设置。')
+            if choice == hub.get('analyze_override'):
+                return self.state_summary()
+            profile = copy.deepcopy(self.model_profile)
+            if choice:
+                profile['hub']['analyze_override'] = choice
+                build_hub_answer_config(profile['hub'], {})
+            else:
+                profile['hub'].pop('analyze_override', None)
+            self.local_preferences.save_models(profile)
+            self.model_profile = profile
+            return self.state_summary()
 
     def clear_model_settings(self):
         with self._lock:

@@ -246,6 +246,8 @@ def confirm_card_numbers(session, token):
 
 
 def get_setup_state(session):
+    from server.card_groups import retry_options
+    from core.card_side import scan_warning
     with session._lock:
         settings = session.project.setdefault('settings', {})
         blank = session.project.get('blank', [])
@@ -253,6 +255,8 @@ def get_setup_state(session):
         return {
             'card_mode': bool(session.project.get('card_mode')),
             'student_card_template': _student_card(session.project),
+            'card_scan_warning': scan_warning(session.project) if _student_card(session.project) else '',
+            **retry_options(session.project),
             'card_question_count': len(session.project.get('questions', [])) if session.project.get('card_mode') else 0,
             'blank': [_page_meta(p, i) for i, p in enumerate(blank)],
             'context': [_page_meta(p, i) for i, p in enumerate(context)],
@@ -482,7 +486,7 @@ def update_setup_options(session, *, teacher_answers: bool | None = None, studen
         return {'setup': get_setup_state(session), 'state': session.state_summary()}
 
 
-def _start_card_source_task(session, tasks, instructions):
+def _start_card_source_task(session, tasks, instructions, retry=None, token=None):
     """Keep student-derived templates local. Only explicit answer sources can leave the device."""
     from threading import Event
     from core.card_paper import solve_paper
@@ -507,15 +511,30 @@ def _start_card_source_task(session, tasks, instructions):
         raise ValueError('示范卡页数不完整，请重新导入。')
     if project.get('runs'):
         raise ValueError('已有批改结果，请另建作业后再生成答案。')
-    if not project.get('questions'):
+    from server import card_groups as cards
+    if retry:
+        if retry not in ('solve', 'locate_solve') or mode not in ('student', 'blank') or not _student_card(project):
+            raise ValueError('重新解题仅用于已导入对应试题的学生答题卡。')
+        if not token or layout_token(session) != token:
+            raise ValueError('当前题单已变化，请刷新后重试。')
+    locate = retry == 'locate_solve'
+    if not project.get('questions') and not locate:
         raise ValueError('尚未识别到答题卡题框，请先到第 2 步核对题号、补画题框。')
-    from server.card_groups import answer_targets, pending, restore_order
     questions = copy.deepcopy(project['questions'])
-    targets = answer_targets(questions,mode)
-    if all(q.get('confirmed') for q in project['questions']):
+    auto_ids = cards.generated_ids(project)
+    original = copy.deepcopy(cards.original_pages(project)) if locate else None
+    faces = len(project['blank'])
+    if questions and all(q.get('confirmed') for q in questions):
         raise ValueError('所有答案均已确认。AI 只补充空题，如需重新生成，请先清空相应题目的答案。')
+    if not locate:
+        staged, targets = cards.prepare_retry(questions, auto_ids if retry else set(), mode)
 
     config = _answer_config(session)
+    if retry:
+        # Explicit retry must not replay the previous incomplete model response.
+        import uuid
+        config['_cache_namespace'] = 'card-retry-' + uuid.uuid4().hex
+        config.pop('_legacy_cache_namespace', None)
     validate_connection(config, '试题识别模型')
     generation, pid = session.project_generation, project_id(project)
     pages = copy.deepcopy(sources)
@@ -528,16 +547,38 @@ def _start_card_source_task(session, tasks, instructions):
             return None
         config['_cancel_event'] = cancel
         records = []
+        templates = None
+        generated = set(auto_ids)
+        matched = None
         try:
+            if locate:
+                report('正在本机重新定位题框', .04)
+                templates, baseline, generated = cards.rebuild(original, faces, questions,
+                                                               lambda msg: report(msg, .1))
+                if cancel.is_set():
+                    return None
+                with session._lock:
+                    if (not _same_project_target(session, project, generation, pid)
+                            or token != layout_token(session) or cards.original_pages(project) != original
+                            or [p for p in project['context'] if p.get('answer_key') or p.get('card_paper')] != pages):
+                        raise ValueError('原卡或试题已变化，未发送试题。')
+                requested, selected = cards.prepare_retry(baseline, generated, mode)
+            else:
+                baseline, requested, selected = questions, staged, targets
             if mode == 'demo':
                 from core.demo_answers import read_demo
                 obj = read_demo(config, questions, pages, records.append, report, cancel, note)
             else:
                 options = {'electronic_key': True} if mode == 'key' else {'student': mode == 'student'}
-                obj = solve_paper(config, copy.deepcopy(targets), pages, records.append,
+                obj = solve_paper(config, copy.deepcopy(selected), pages, records.append,
                                   report, cancel, guide, **options)
                 if obj is not None:
-                    obj = restore_order(obj, targets, questions)
+                    obj = cards.restore_order(obj, selected, requested)
+                    if retry:
+                        matched = cards.finish_retry(obj, baseline, requested, generated)
+                    elif mode in ('student','blank'):
+                        generated.update(b['id'] for a,b in zip(questions,obj['questions'])
+                                         if b.get('answer') and not a.get('answer') and b.get('id') == a.get('id'))
         except Exception:
             if cancel.is_set():
                 return None
@@ -553,12 +594,17 @@ def _start_card_source_task(session, tasks, instructions):
                 cancel.set()
                 return {'discarded': True, 'reason': '项目已切换，未写入原试题答案。'}
             if (not project.get('card_mode') or project.get('runs') or project['questions'] != questions
+                    or (retry and token != layout_token(session))
+                    or (locate and cards.original_pages(project) != original)
                     or [p for p in project['context'] if p.get('answer_key') or p.get('card_paper')] != pages):
                 raise ValueError('答题卡或试题已变更，未写入本次答案，请重新核对。')
             previous, dirty = project.copy(), session.dirty
             try:
                 project['records'] = [*project.get('records', []), *records]
-                project['drafts'] = [*project.get('drafts', []), {'model': config['model'], 'data': copy.deepcopy(obj)}]
+                project['drafts'] = [*project.get('drafts', []), {'model': config['model'], 'data': copy.deepcopy(obj),
+                                                                 'generated_ids': sorted(generated)}]
+                if templates is not None:
+                    project['blank'] = templates
                 project.update(questions=obj['questions'], notes=obj['notes'], teacher_instructions=note)
                 _invalidate(session)
                 _checkpoint(session)
@@ -567,20 +613,23 @@ def _start_card_source_task(session, tasks, instructions):
                 project.update(previous)
                 session.dirty = dirty
                 raise
-            return {'question_count': len(questions),
-                    'matched_count': sum(bool(b.get('answer')) and not a.get('answer')
+            if locate:
+                session._question_undo = None
+            return {'question_count': len(obj['questions']),
+                    'matched_count': matched if matched is not None else sum(bool(b.get('answer')) and not a.get('answer')
                                          for a,b in zip(questions,obj['questions'])),
-                    'pending_count': sum(bool(pending(q)) for q in questions)}
+                    'pending_count': sum(bool(cards.pending(q)) for q in obj['questions'])}
 
     return _submit_project_task(session, tasks, 'analyze', work)
 
 
-def start_analyze_task(session, tasks, *, instructions: str | None = None, teacher_answers: bool | None = None, student_answer_source: bool | None = None):
+def start_analyze_task(session, tasks, *, instructions: str | None = None, teacher_answers: bool | None = None,
+                       student_answer_source: bool | None = None, card_retry=None, layout_token=None):
     with session._lock:
         if not session.project.get('blank'):
             raise ValueError('请先导入空白试卷或教师参考卷。')
-        if _student_card(session.project) or any(p.get('card_paper') for p in session.project.get('context', [])):
-            return _start_card_source_task(session, tasks, instructions)
+        if card_retry or _student_card(session.project) or any(p.get('card_paper') for p in session.project.get('context', [])):
+            return _start_card_source_task(session, tasks, instructions, card_retry, layout_token)
         if instructions is not None:
             session.project['teacher_instructions'] = str(instructions)
         _set_source(session.project, teacher_answers, student_answer_source)
@@ -1122,7 +1171,7 @@ def _pdf_staging(session, token):
 
 
 def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
-                  hanvon_batch_driver=False,
+                  hanvon_batch_driver=False, auto_card_side=False,
                   duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
                   class_id: str | None = None, progress=None, import_id: str | None = None):
     """Import a stack atomically. Student-only stacks keep every original, including the first."""
@@ -1139,6 +1188,8 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
     if source == 'scan' and scan_mode == 'flatbed':
         raise ValueError('稿台请使用单份扫描，整叠扫描需要输稿器。')
     card_stack = answer_source == 'student_card'
+    if auto_card_side and (not card_stack or source != 'scan' or duplex or scan_mode != 'feeder'):
+        raise ValueError('自动选正面仅适用于输稿器扫描的单面学生答题卡。')
     if not card_stack and answer_source not in ('teacher', 'student', 'blank'):
         raise ValueError('请选择第一份是教师卷、空白卷还是学生卷。')
     progress = progress or (lambda msg: None)
@@ -1160,7 +1211,14 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
             if card_stack and cid and not any(c['id'] == cid for c in session.class_register.list(include_archived=False)):
                 raise ValueError('所选班级不存在或已归档，请重新选择班级。')
         if source == 'scan':
-            pages = capture(session, paper, duplex, scan_mode=scan_mode, hanvon_batch_driver=hanvon_batch_driver)
+            if auto_card_side:
+                # 物理采集两面，配对、制版、保存和套印仍是一人一面。
+                pages = capture(session, paper, True, scan_mode='feeder_duplex', auto_card_side=True)
+            elif card_stack and not duplex:
+                pages = capture(session, paper, False, scan_mode=scan_mode,
+                                hanvon_batch_driver=hanvon_batch_driver, check_card_faces=True)
+            else:
+                pages = capture(session, paper, duplex, scan_mode=scan_mode, hanvon_batch_driver=hanvon_batch_driver)
         elif source == 'pdf':
             job, staging = resources.enter_context(_pdf_staging(session, import_id or op_token))
 
@@ -1413,7 +1471,8 @@ def run_scan_request(scan_id,fn):
         _scan_request.reset(token)
 
 
-def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None):
+def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_card_side=False,
+            check_card_faces=False):
     import sys
     import threading
     from core.scan_capture import capture_scan, normalize_scan_mode
@@ -1428,6 +1487,11 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None):
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
         settings=dict(session.local_preferences.devices)
+        if auto_card_side:
+            from core.hanvon_webscan import DRIVER_UI, PROFILE
+            if (sys.platform != 'win32' or (settings.get('scanner_profile') or PROFILE) not in (PROFILE, DRIVER_UI)
+                    or not duplex or mode != 'feeder_duplex'):
+                raise ValueError('自动选正面仅支持 Windows 汉王 WebScan 双面采集。')
         event=session.scan_stop=threading.Event()
         event.scan_id=job.scan_id if job else None
         event.defer_webscan_cleanup=True
@@ -1448,6 +1512,12 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None):
             if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
             # 接受旧版 hanvon_batch_driver 参数，始终使用免窗口 WebScan。
             pages=capture_scan(settings,paper,progress,duplex,event,scan_mode=mode)
+            if auto_card_side:
+                from core.card_side import select_printed_sides
+                pages=select_printed_sides(pages,progress,event)
+        if check_card_faces:
+            from core.card_side import check_single_sides
+            pages=check_single_sides(pages,progress,event)
     except Exception as exc:
         failure=ScanStopped() if event.is_set() and not isinstance(exc,ScanStopped) else exc
         if folder:=getattr(event,'webscan_folder',None):

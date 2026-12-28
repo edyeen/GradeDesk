@@ -90,6 +90,24 @@ class StudentLayoutTests(unittest.TestCase):
         self.assertGreater(int(clean[273,249,0]), 235)
         self.assertLess(int(decode(pages[0])[273,249,0]), 20)
 
+    def test_mask_does_not_split_a_wide_inset_registration_block(self):
+        rgb = decode(card())
+        rgb[30:70,920:990] = 255
+        rgb[40:60,886:956] = 0
+        layout._mask_header(rgb, 218)
+        self.assertTrue((rgb[40:60,886:956] == 0).all())
+        self.assertTrue((rgb[150:185,280:500] == 255).all())
+
+    def test_small_loops_above_a_long_underline_are_not_ab_boxes(self):
+        cells = [[.187,.573,.197,.581],[.199,.573,.209,.581]]
+        gray = np.full((2000,1444),255,np.uint8)
+        for x in (278,294):
+            cv2.ellipse(gray,(x,1154),(7,8),0,0,360,30,2)
+        self.assertFalse(layout._looks_like_writing(gray,cells))
+        cv2.line(gray,(233,1171),(743,1172),0,2)
+        self.assertTrue(layout._looks_like_writing(gray,cells))
+        self.assertFalse(layout._looks_like_writing(gray,[[.18,.568,.204,.581],[.204,.568,.228,.581]]))
+
     def test_touching_boxes_identical_middle_fill_skew_and_missing_answer(self):
         pages = [card(contiguous=True), card(contiguous=True, tilt=1.5),
                  card(contiguous=True, tilt=-.9, skip=2)]

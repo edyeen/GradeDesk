@@ -91,7 +91,9 @@ export function Step5PrintView({
   const [fixedOrigin, setFixedOrigin] = useState(false);
   const [cropSide, setCropSide] = useState<number | null>(null);
   const [edges, setEdges] = useState(['', '', '', '']);
-  const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {label: string}) | null>(null);
+  const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {
+    label: string; offset?: [number, number];
+  }) | null>(null);
   const [zoom, setZoom] = useState(false);
 
 
@@ -996,14 +998,15 @@ export function Step5PrintView({
       </Modal>
       <Modal open={!!proof} widthClass="max-w-5xl" onClose={() => setProof(null)}
         title={`首张叠图校版 · 原纸 ${proof?.sheet_no} · ${proof?.label}`}
-        subtitle="检查红色笔画是否压住邻题，尤其注意两侧和页脚。叠图无法验证裁边方向或走纸偏差，仍需用复印件按 100% 试印。">
+        subtitle="红色笔画显示预计印在原纸上的位置。请检查两侧和页脚是否压住邻题，再用复印件按 100% 试印，核对裁边方向和走纸偏差。">
         {proof && <>
           <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
             <button className="rounded border px-3 py-1 text-teal-800" onClick={() => setZoom(!zoom)}>{zoom ? '适应宽度' : '放大查看'}</button>
-            <span>{proof.calibrated ? '红色笔画含打印机校准偏移' : '未应用打印机校准'}</span>
+            {proof.offset?.some(v => v !== 0) && <span>已计入本面微调 X {proof.offset[0]} / Y {proof.offset[1]} mm</span>}
+            <span>{proof.calibrated ? '打印机校准补偿仅用于套印 PDF 和打印' : '未应用打印机校准'}</span>
             {proof.crop_mm && <span>左 / 上 / 右 / 下补偿 {proof.crop_mm.map(v => +v.toFixed(2)).join(' / ')} mm</span>}
           </div>
-          <div className="overflow-x-auto border"><img alt="本面实际输出笔画叠加扫描原卷"
+          <div className="overflow-x-auto border"><img alt="原卷上预期的批注位置"
             className={zoom ? 'w-[200%] max-w-none' : 'w-full'} src={'data:image/png;base64,' + proof.image} /></div>
         </>}
       </Modal>

@@ -4,6 +4,7 @@ import type {
   BackendConfig,
   BatchImportClassesResponse,
   BatchImportPreviewResponse,
+  AnalyzeModel,
   BatchesState,
   CardPaper,
   ClassLearningSummary,
@@ -301,6 +302,8 @@ export const api = {
     }),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),
+  selectAnalyzeModel: (choice: AnalyzeModel | { reset: true }) =>
+    request<WorkspaceState>('/api/settings/models/analyze', { method: 'PUT', body: JSON.stringify(choice) }),
   saveModelSettings: (fields: Partial<ModelFields>, hub?: ModelHubConfig) =>
     request<ModelSettings>('/api/settings/models', {
       method: 'PUT',
@@ -383,6 +386,7 @@ export const api = {
     ),
   importStack: (body: {
     hanvon_batch_driver?: false;
+    auto_card_side?: true;
     import_id?: string;
     source: 'scan' | 'pdf' | 'photos' | 'mobile';
     paths?: string[];
@@ -398,7 +402,8 @@ export const api = {
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}/rotate`, { method: 'POST' }),
   updateSetupOptions: (body: { card_mode?:boolean; pasted?:string; teacher_answers?: boolean; student_answer_source?: boolean; instructions?: string; paper?: [number, number] | string }) =>
     request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/options', { method: 'PUT', body: JSON.stringify(body) }),
-  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean; student_answer_source?: boolean }) =>
+  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean; student_answer_source?: boolean;
+    card_retry?: 'solve' | 'locate_solve'; layout_token?: string }) =>
     request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 2

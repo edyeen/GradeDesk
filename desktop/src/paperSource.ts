@@ -38,12 +38,19 @@ export function canStartCardStack(setup: SetupState | null) {
     && !hasExistingWork(setup);
 }
 
+export function cardScanWarning(setup: SetupState | null) {
+  return setup?.student_card_template ? setup.card_scan_warning?.trim() || '' : '';
+}
+
 export function stackImportOptions(method: 'scan' | 'files' | 'mobile', paths: string[], duplex: boolean,
-  answerSource: PaperSource | 'student_card') {
+  answerSource: PaperSource | 'student_card', cardSide?: 'auto') {
   const source = method === 'files' ? (paths.some(path => /\.pdf$/i.test(path)) ? 'pdf' : 'photos') : method;
   return {
     source, paths, duplex, scan_mode: duplex ? 'feeder_duplex' : 'feeder',
     answer_source: answerSource, hanvon_batch_driver: false,
+    // 采集两面但每张只入批一面，不能改变逻辑页数或影响文件导入。
+    ...(method === 'scan' && answerSource === 'student_card' && !duplex && cardSide === 'auto'
+      ? { auto_card_side: true as const } : {}),
   } as const;
 }
 
@@ -55,13 +62,14 @@ export function expectedCopies(input: string): number | undefined | null {
   return /^\d+$/.test(text) && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-export function stackWarning(expected: number | undefined, result: { count: number; feed_warnings: string[] }) {
+export function stackWarning(expected: number | undefined, result: { count: number; feed_warnings: string[]; setup?: SetupState }) {
   // 直接使用入批后的学生卷份数，后端已按来源处理首份并配好正背面。
   const { count, feed_warnings } = result;
   const warnings: string[] = [];
   if (expected !== undefined && count !== expected) {
     const difference = count < expected ? '少' : '多';
-    warnings.push(`预计学生卷 ${expected} 份，已导入 ${count} 份，${difference} ${Math.abs(count - expected)} 份。请先核对原卷和导入顺序，检查是否漏扫或重复。`);
+    const countLabel = cardScanWarning(result.setup ?? null) ? '本次计数' : '已导入';
+    warnings.push(`预计学生卷 ${expected} 份，${countLabel} ${count} 份，${difference} ${Math.abs(count - expected)} 份。请先核对原卷和导入顺序，检查是否漏扫或重复。`);
   }
   if (feed_warnings.length) warnings.push('疑似多张一起进纸，请在第 3 步检查第 ' + feed_warnings.join('、') + ' 份。');
   return warnings.join(' ');
