@@ -363,7 +363,7 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
     if not templates:raise ValueError('当前项目没有试题底图。')
     answer_color,rate_color,summary_color=rgb(opts.answer_color),rgb(opts.rate_color),rgb(opts.summary_color)
     fonts=fitz.Font('china-s')
-    missing_choices=[]
+    missing_choices=set()
     overflow=[];total_inline=0;sizes=[];extra={}
     summaries={opts.corner:[stats]} if summaries is None else summaries
     with fitz.open() as pdf:
@@ -426,18 +426,17 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                 from core.choice_stats import locate_options,shared_picture_bank
                 previous=[i for i in stats['items'] if i['question']['page']==side-1]
                 bank,shared=shared_picture_bank(source,previous,samples)
-                notes=[]
                 if bank and draw_picture_counts(c,bank,shared,rate_color):
-                    ids={i['question']['id'] for i in bank}
-                    missing_choices[:]=[i for i in missing_choices if i['question']['id'] not in ids]
-                    notes.extend((i,shared) for i in bank)
+                    missing_choices.difference_update(i['question']['id'] for i in bank)
                 positions=locate_options(source,samples)
+                # Print only counts attached to actual choices. Blank / ambiguous
+                # responses are still in the statistics, never another printed page.
+                avoid=numbers+[c.rect(b) for boxes in positions.values() for b in boxes.values()]
                 for item in samples:
                     if not item.get('choice_counts'):continue
-                    boxes=positions.get(item['question']['id'],{})
-                    if draw_counts(c,item,boxes,rate_color):notes.append((item,boxes))
-                    else:missing_choices.append(item)
-                draw_choice_notes(c,notes,missing_choices)
+                    qid=item['question']['id']
+                    if not draw_counts(c,item,positions.get(qid,{}),rate_color,avoid):
+                        missing_choices.add(qid)
             footer=f'第 {side}/{len(templates)} 页'
             if opts.rates and (stats.get('name','全部批次')!='全部批次' or (opts.summary and any(
                     group.get('name','全部批次')!='全部批次' for groups in summaries.values() for group in groups))):
@@ -465,10 +464,8 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                     for row,group in enumerate(groups[first:first+rows]):
                         summary_card(c,summary_box(corner,bounds,row),group,summary_color)
                 c.finish()
-        if opts.choices:
-            if missing_choices:render_choices(pdf,fonts,sizes[0],dict(items=missing_choices),summary_color)
-            elif not any(i.get('choice_counts') for i in stats['items']):
-                raise ValueError('未找到选择题，请取消「在每个选项前打印选择人数」后导出。')
+        if opts.choices and not any(i.get('choice_counts') for i in stats['items']):
+            raise ValueError('未找到选择题，请取消「在每个选项前打印选择人数」后导出。')
         same=all(max(abs(a-b) for a,b in zip(sizes[0],size))<.05 for size in sizes)
         if same:prepare_print_pdf(pdf,sizes[0])
         else:pdf.xref_set_key(pdf.pdf_catalog(),'ViewerPreferences','<< /PrintScaling /None >>')
@@ -478,7 +475,7 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
             pdf.subset_fonts()
         except (fitz.mupdf.FzErrorBase, RuntimeError, ValueError):
             pass
-        return pdf.tobytes(deflate=True,garbage=3),dict(pages=len(pdf),choice_fallback=len(missing_choices),appendix=len(overflow),inline=total_inline,
+        return pdf.tobytes(deflate=True,garbage=3),dict(pages=len(pdf),choice_fallback=0,choice_skipped=len(missing_choices),appendix=len(overflow),inline=total_inline,
                                                          paper=sizes[0] if same else None)
 
 
@@ -506,47 +503,30 @@ def draw_picture_counts(c,bank,boxes,color):
     return True
 
 
-def draw_choice_notes(c,notes,missing):
-    # Keep blank, ambiguous and out-of-range responses visible even on three-option sheets.
-    rows=[]
-    for item,boxes in notes:
-        other=[f'{key} {v}人' for key,v in item['choice_counts'].items() if v and key not in boxes]
-        if other:rows.append((item,item_name(item['question'])+'    '+'    '.join(other)))
-    if not rows:return
-    height=len(rows)*11+4
-    width=max(c.font.text_length(t,8) for _,t in rows)+6
-    for bottom in range(int(c.bounds.y1)-12,int(c.height*.5),-5):
-        r=fitz.Rect(c.bounds.x0,bottom-height,c.bounds.x0+width,bottom)
-        if c.open(r):
-            for n,(_,t) in enumerate(rows):
-                c.text(r.x0+2,r.y0+10+11*n,t,8,MUTED)
-            c.reserved.append(r)
-            return
-    missing.extend(i for i,_ in rows)
-
-
-def draw_counts(c,item,boxes,color):
+def draw_counts(c,item,boxes,color,avoid=()):
     from core.marks import valid_box
     if not boxes or not all(valid_box(b) for b in boxes.values()):return False
     rects={k:c.rect(b) for k,b in boxes.items()}
     labels=[]
+    obstacles=[*avoid,*rects.values()]
     for k,r in rects.items():
         text=f"{item['choice_counts'][k]}人"
-        size=8
-        width=c.font.text_length(text,size)
-        x=r.x0-width-2
-        y=(r.y0+r.y1)/2+size*.34
-        area=fitz.Rect(x,y-size,x+width,y+2)
-        if x<5 or any(area.intersects(b) for b in rects.values()) or item['question'].get('omr_boxes'):
-            size=min(7,max(5,r.width/c.font.text_length(text,1)))
-            x=r.x0
-            y=r.y0-2
-            area=fitz.Rect(x,y-size,x+c.font.text_length(text,size),y+1)
-        if (area.x0<2 or area.y0<2 or area.x1>c.width-2 or area.y1>c.height-2
-                or any(area.intersects(b) for b in rects.values())
-                or any(area.intersects(b) for b in c.reserved)
-                or any(area.intersects(label[0]) for label in labels)):return False
-        labels.append((area,x,y,text,size))
+        # Card cells are usually contiguous. Keep each number centered over
+        # its own cell. Ordinary choices prefer the space before the letter.
+        above=min(7,max(5,r.width/c.font.text_length(text,1)))
+        trials=[(True,above),(True,5),(False,6)] if item['question'].get('omr_boxes') else [
+            (False,8),(True,7),(False,6),(True,6),(True,5)]
+        for top,size in trials:
+            width=c.font.text_length(text,size)
+            x=(r.x0+r.x1-width)/2 if top else r.x0-width-2
+            y=(r.y0-1+size*c.font.descender if top else
+               (r.y0+r.y1+size*(c.font.ascender-c.font.descender))/2)
+            area=fitz.Rect(x,y-size*c.font.ascender,x+width,y-size*c.font.descender)
+            if not c.fits(area,obstacles):continue
+            labels.append((area,x,y,text,size))
+            obstacles.append(area)
+            break
+        else:return False
     for area,x,y,text,size in labels:
         c.text(x,y,text,size,color)
         c.reserved.append(area)
@@ -554,6 +534,7 @@ def draw_counts(c,item,boxes,color):
 
 
 def render_choices(pdf,font,paper,stats,color):
+    """Standalone distribution table, never appended to a worksheet."""
     items=[i for i in stats['items'] if i.get('choice_counts')]
     if not items:raise ValueError('未找到选择题，请取消「在每个选项前打印选择人数」后导出。')
     w,h=(v*MM for v in paper)

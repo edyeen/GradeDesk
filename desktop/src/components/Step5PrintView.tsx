@@ -16,7 +16,7 @@ import { api, pickFolder, pickOpenFile, pickSaveFile } from '../api';
 import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
 import { ReportPreviewModal } from './ReportPreviewModal';
-import { readReportPage, type ReportPage } from '../reportPreview';
+import { choiceNotice, readReportPage, type ReportPage } from '../reportPreview';
 
 interface Step5PrintViewProps {
   activeBatchId: string;
@@ -318,7 +318,8 @@ export function Step5PrintView({
         setReportPage({ ...readReportPage(res.detail), source: reportSource });
         return;
       }
-      onNotify(action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`);
+      const message = action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`;
+      onNotify([message, choiceNotice(res.detail)].filter(Boolean).join(' · '));
     });
   }
 
@@ -725,7 +726,7 @@ export function Step5PrintView({
               印逐题正确率
             </label>
             <label className="flex items-center gap-1.5">
-              <input type="checkbox" checked={repChoices} onChange={e=>setRepChoices(e.target.checked)} className="accent-teal-600"/>在每个选项前印选择人数
+              <input type="checkbox" checked={repChoices} onChange={e=>setRepChoices(e.target.checked)} className="accent-teal-600"/>在选项前或上方印人数
             </label>
             <label className="flex items-center gap-1.5">
               <input type="checkbox" checked={repAttendance} onChange={e=>setRepAttendance(e.target.checked)} className="accent-teal-600"/>印未交名单

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activePlacement, markStatus, placementBox, previewCrop } from '../src/reviewMarks.ts';
+import { fastFocusAfterSave, markStatus, placementBox, previewCrop } from '../src/reviewMarks.ts';
 
 const mark = [.21, .32, .25, .35];
 const symbol = { box: mark, paths: [], paper: [195, 270], circle: true };
@@ -68,15 +68,41 @@ test('整卷与局部共用落点，保留原大小，未定位不套用不可�
   assert.ok(Math.abs(fallback[2]-fallback[0]-.03) < 1e-8);
 });
 
-test('快刷定位后可保留已解决题预览，换批、换卷、重批或撤销后不复用', () => {
-  const run = { run_index: 2, submission: 3, run_version: 'v1', batch_id: 'batch' };
-  const placed = { item, version: 'v1', marksKey: 'circle' };
-  assert.equal(activePlacement(placed, run, 'batch'), item);
-  assert.equal(activePlacement(placed, run, '*'), item);
-  assert.equal(activePlacement(null, run, '*'), null);
-  assert.equal(activePlacement(placed, undefined, '*'), null);
-  assert.equal(activePlacement(placed, run, 'other'), null);
-  for (const change of [{ run_version: 'v2' }, { run_index: 5 }, { submission: 8 }]) {
-    assert.equal(activePlacement(placed, { ...run, ...change }, '*'), null);
+const current = { ...item, issue: true, reviewed: false, position_pending: true };
+const next = { ...current, id: 'q2' };
+const other = { ...current, run_index: 4, submission: 7 };
+const saved = { ...item, reviewed: true, output_issue: false };
+const run = { run_index: 2, submission: 3, revision_mismatch: false, items: [saved] };
+
+test('保存定位后仅前进一步，按原队列的下一题定位，跨卷同号也不混淆', () => {
+  for (const verdict of ['correct', 'partial', 'incorrect']) {
+    const result = { ...run, items: [{ ...saved, verdict }] };
+    assert.equal(fastFocusAfterSave(current, next, result, { issues: [other, next] }), '2:q2');
+    assert.equal(fastFocusAfterSave(current, other, result, { issues: [next, other] }), '4:q1');
   }
+});
+
+test('定位成功但判分、转录或几何仍有疑点时保留当前题，补判后才进入下一题', () => {
+  for (const verdict of ['needs_review', 'incorrect']) {
+    const pending = { ...saved, verdict, issue: true, reviewed: false };
+    const result = { ...run, items: [pending] };
+    assert.equal(fastFocusAfterSave(current, next, result, { issues: [next, pending] }), '2:q1');
+    assert.equal(fastFocusAfterSave(pending, next, run, { issues: [next] }), '2:q2');
+  }
+  assert.equal(fastFocusAfterSave(current, next, run, { issues: [current, next] }), '2:q1');
+});
+
+test('最后一题直接收尾，其他批次仍有同号题时不跨批，后台移除下一题时不套用旧下标', () => {
+  assert.equal(fastFocusAfterSave(current, undefined, run, { issues: [] }), '');
+  assert.equal(fastFocusAfterSave(current, undefined, run, { issues: [other] }), '');
+  assert.equal(fastFocusAfterSave(current, next, run, { issues: [other] }), '');
+});
+
+test('拒绝串卷、旧版本、缺项或仍有判分和位置风险的矛盾回执', () => {
+  const review = { issues: [next] };
+  for (const change of [{ run_index: 5 }, { submission: 8 }, { revision_mismatch: true }, { items: [next] }])
+    assert.equal(fastFocusAfterSave(current, next, { ...run, ...change }, review), null);
+  for (const change of [{ reviewed: false }, { verdict: 'needs_review' }, { issue: true }, { output_issue: true },
+    { position_pending: true }, { geometry_review: true }, { mark_box: null }, { mark_box: [-.1, .2, .4, .5] }])
+    assert.equal(fastFocusAfterSave(current, next, { ...run, items: [{ ...saved, ...change }] }, review), null);
 });

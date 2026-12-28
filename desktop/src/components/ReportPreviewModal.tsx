@@ -26,6 +26,7 @@ export function ReportPreviewModal({ page, busy, printerReady, attendance, onClo
         '合成页已遮盖卷头区域，仍可能留下相似笔迹或遮住题目。发现问题请另选同版空白稿。'}
       onClose={() => { if (!busy) onClose(); }}
       footer={<div className="w-full space-y-2 text-xs text-slate-800">
+        {page.choiceNotice && <p className="font-medium text-amber-800">{page.choiceNotice}</p>}
         {attendance && <p className="font-medium text-amber-800">已勾选印未交名单，可能含姓名。公开讲评前请返回取消该选项。</p>}
         <label className="flex items-center gap-2 font-medium">
           <input type="checkbox" className="accent-teal-600" disabled={busy || status !== 'ready'}

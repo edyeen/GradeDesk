@@ -28,7 +28,7 @@ import type {
   WorkspaceState,
 } from '../types';
 import { Modal } from './Modal';
-import { activePlacement, markStatus, placementBox, previewCrop, type PlacedItem } from '../reviewMarks';
+import { fastFocusAfterSave, issueKey, markStatus, placementBox, previewCrop } from '../reviewMarks';
 import { MarkStyleEditor } from './MarkStyleEditor';
 
 interface Step4ReviewViewProps {
@@ -46,10 +46,6 @@ interface UndoEntry {
   runIndex: number;
   questionId: string;
   before: Record<string, unknown>;
-}
-
-function issueKey(issue: ReviewIssueItem) {
-  return `${issue.run_index}:${issue.id}`;
 }
 
 function renderMarkSvg(item: ReviewItem, box: NormBox | null, selected: boolean, hideCorrect: boolean) {
@@ -94,7 +90,7 @@ export function Step4ReviewView({
   const [selectedQid, setSelectedQid] = useState('');
   const [batch, setBatch] = useState<string | null>(null);
   const [fastFocus, setFastFocus] = useState('');
-  const [placed, setPlaced] = useState<PlacedItem | null>(null);
+  const fastToken = useRef<string | undefined>(undefined);
   const [stylesOpen, setStylesOpen] = useState(false);
   const [imageReady, setImageReady] = useState(false);
   const editing = useRef(false);
@@ -204,36 +200,20 @@ export function Step4ReviewView({
   const issues = (review?.issues ?? []).filter(it => activeBatch === '*' || byRun.get(it.run_index)?.batch_id === activeBatch);
   const checkPaper = runs.filter(r => r.paper_warning && (activeBatch === '*' || r.batch_id === activeBatch));
   const fastIdx = Math.max(0, issues.findIndex(it => issueKey(it) === fastFocus));
-  const placement = activePlacement(placed, byRun.get(placed?.item.run_index ?? -1), activeBatch);
-  const inspecting = placement && !placement.issue ? placement : null;
-  // 已解决的题不在 review.issues 中，改样式时仍须取回这道题的最终符号。
-  const marksKey = JSON.stringify(state.marks);
-  useEffect(() => {
-    if (!inspecting || placed?.marksKey === marksKey) return;
-    let active = true;
-    api.getReviewRun(inspecting.run_index).then(run => {
-      if (!active) return;
-      const item = run.items.find(it => it.review_token === inspecting.review_token);
-      setPlaced(prev => {
-        if (!prev || prev.item.review_token !== inspecting.review_token) return prev;
-        return item ? { ...prev, marksKey, item: { ...prev.item, ...item } } : null;
-      });
-    }).catch(e => {
-      if (active) { setPlaced(null); setError(e.message); }
-    });
-    return () => { active = false; };
-  }, [inspecting?.review_token, placed?.marksKey, marksKey]);
-  const currentFastIssue = inspecting ?? issues[fastIdx];
+  const currentFastIssue = issues[fastIdx];
+  useLayoutEffect(() => {
+    fastToken.current = mode === 'fast' ? currentFastIssue?.review_token : undefined;
+    return () => { fastToken.current = undefined; };
+  }, [mode, currentFastIssue?.review_token]);
   const fastMark = currentFastIssue && markStatus(currentFastIssue, state.marks.hide_correct);
   const wholeMark = selectedItem && markStatus(selectedItem, state.marks.hide_correct);
-  const nextFastIssue = issues[(fastIdx + 1) % Math.max(issues.length, 1)];
-  const nextFastKey = nextFastIssue ? issueKey(nextFastIssue) : '';
-  const shownFastKey = issues[fastIdx] ? issueKey(issues[fastIdx]) : '';
+  const nextFastIssue = issues.length > 1 ? issues[(fastIdx + 1) % issues.length] : undefined;
+  const shownFastKey = currentFastIssue ? issueKey(currentFastIssue) : '';
   useEffect(() => { setFastFocus(shownFastKey); }, [shownFastKey]);
   const advanceFast = useCallback(() => {
-    setPlaced(null);
-    if (!inspecting) setFastFocus(nextFastKey);
-  }, [inspecting, nextFastKey]);
+    if (!editing.current && nextFastIssue && fastToken.current === currentFastIssue?.review_token)
+      setFastFocus(issueKey(nextFastIssue));
+  }, [currentFastIssue, nextFastIssue]);
   const imageKey = mode === 'fast'
     ? `${currentFastIssue?.run_index}:${currentFastIssue?.page}:${byRun.get(currentFastIssue?.run_index ?? -1)?.run_version}:${refresh}`
     : `${runIndex}:${side}:${runVersion}:${refresh}`;
@@ -250,6 +230,8 @@ export function Step4ReviewView({
       if (editing.current || !imageReady) return;
       const item = mode === 'fast' ? currentFastIssue : selectedItem;
       if (!item || item.id !== qid || (mode === 'whole' && item.page !== side)) return;
+      if (mode === 'fast' && (targetRunIdx !== currentFastIssue.run_index ||
+          !item.review_token || fastToken.current !== item.review_token)) return;
       if (mode === 'whole' && patch.verdict && !patch.is_blank && transDraft !== item.transcription) {
         patch = { ...patch, transcription: transDraft };
       }
@@ -259,25 +241,26 @@ export function Step4ReviewView({
       setError(null);
       try {
         const res = await api.updateReviewItem(targetRunIdx, qid, { ...patch, review_token: item.review_token });
+        if (mode === 'fast') {
+          if (fastToken.current !== item.review_token) return;
+          const focus = fastFocusAfterSave(currentFastIssue, nextFastIssue, res.run, res.review);
+          if (focus === null) {
+            setError('保存回执与疑点队列不一致，请重新加载复核结果。');
+            return;
+          }
+          if (focus !== issueKey(currentFastIssue)) fastToken.current = undefined;
+          setFastFocus(focus);
+        }
         setUndoStack((stack) => [...stack.slice(-39), { runIndex: targetRunIdx, questionId: qid, before: res.before }]);
         setReview(res.review);
         if (targetRunIdx === runIndex) setRunDetail(res.run);
         onStateChange(res.state);
         const updated = res.run.items.find(it => it.id === qid);
-        const run = res.review.runs.find(r => r.run_index === targetRunIdx);
-        if (mode === 'fast' && updated && run && (patch.mark_box ||
-            (placement && issueKey(placement) === issueKey(currentFastIssue)))) {
-          setPlaced({ version: run.run_version, marksKey, item: { ...currentFastIssue, ...updated } });
-          if (!updated.issue && !inspecting) setFastFocus(nextFastKey);
-        } else if (advanceAfter && !updated?.issue) {
-          if (mode === 'whole') {
-            const nextIssue = res.run.items.find((it) => it.issue && it.id !== qid);
-            if (nextIssue) {
-              setSelectedQid(nextIssue.id);
-              setSide(nextIssue.page);
-            }
-          } else {
-            setFastFocus(nextFastKey);
+        if (mode === 'whole' && advanceAfter && updated && !updated.issue) {
+          const nextIssue = res.run.items.find((it) => it.issue && it.id !== qid);
+          if (nextIssue) {
+            setSelectedQid(nextIssue.id);
+            setSide(nextIssue.page);
           }
         }
       } catch (e) {
@@ -287,7 +270,7 @@ export function Step4ReviewView({
         setSaving(false);
       }
     },
-    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastKey, placement, inspecting, marksKey],
+    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastIssue],
   );
 
   const handleUndo = useCallback(async () => {
@@ -299,7 +282,6 @@ export function Step4ReviewView({
     setError(null);
     try {
       const res = await api.restoreReviewItem(last.runIndex, last.questionId, last.before);
-      setPlaced(null);
       setUndoStack((stack) => stack.slice(0, -1));
       setReview(res.review);
       setRunIndex(last.runIndex);
@@ -470,7 +452,6 @@ export function Step4ReviewView({
                   setSelectedQid(currentFastIssue.id);
                   setSide(currentFastIssue.page);
                 } else if (mode === 'fast' && first) setRunIndex(first.run_index);
-                setPlaced(null);
                 setMode('whole');
               }}
               className={`rounded-md px-3 py-1 font-medium transition ${
@@ -498,7 +479,7 @@ export function Step4ReviewView({
           {mode === 'fast' && batchNames.size > 1 && (
             <select aria-label="快刷批次" value={activeBatch} disabled={saving}
               className="max-w-52 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs"
-              onChange={e => { setPlaced(null); setBatch(e.target.value); setFastFocus(''); }}>
+              onChange={e => { setBatch(e.target.value); setFastFocus(''); }}>
               <option value="*">全部批次（{review?.total_issues}）</option>
               {Array.from(batchNames, ([id, name]) => <option key={id} value={id}>{name}</option>)}
             </select>
@@ -628,7 +609,8 @@ export function Step4ReviewView({
               </div>
             </div>
           ) : (
-            <div className="mx-auto grid w-full max-w-6xl grid-cols-12 gap-2 overflow-hidden lg:gap-4">
+            <div className="mx-auto grid w-full max-w-6xl grid-cols-12 gap-2 overflow-hidden lg:gap-4"
+              onClickCapture={(e) => { if (e.detail > 1) e.stopPropagation(); }}>
               {/* Left: Focused Local Crop Preview */}
               <div className="col-span-7 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
                 <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-xs">
@@ -641,7 +623,6 @@ export function Step4ReviewView({
                       setRunIndex(currentFastIssue.run_index);
                       setSide(currentFastIssue.page);
                       setSelectedQid(currentFastIssue.id);
-                      setPlaced(null);
                       setMode('whole');
                     }}
                     className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-slate-600 hover:bg-slate-50"
@@ -668,11 +649,11 @@ export function Step4ReviewView({
                 <div className="min-h-24 space-y-3 overflow-y-auto">
                   <div className="sticky top-0 flex flex-wrap items-center justify-between gap-1 bg-white pb-1">
                     <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
-                      {inspecting ? '已定位 · ' : ''}剩余 {issues.length} 道疑点
+                      剩余 {issues.length} 道疑点
                     </span>
-                    <button type="button" disabled={saving || (!inspecting && issues.length < 2)}
+                    <button type="button" disabled={saving || !nextFastIssue}
                       onClick={advanceFast}
-                      className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 disabled:opacity-40">{inspecting ? issues.length ? '下一题' : '完成' : '跳过'}（空格）</button>
+                      className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 disabled:opacity-40">跳过（空格）</button>
                   </div>
 
                   <div>

@@ -1,4 +1,4 @@
-import type { NormBox, ReviewItem, ReviewIssueItem, ReviewRunSummary } from './types';
+import type { NormBox, ReviewItem, ReviewIssueItem, ReviewRunDetail, ReviewState } from './types';
 
 function boxValid(box?: NormBox | null): box is NormBox {
   return !!box && box.length === 4 && box.every(Number.isFinite) && box[2] > box[0] && box[3] > box[1];
@@ -50,15 +50,23 @@ export function placementBox(item: ReviewItem, x: number, y: number): NormBox {
   return [left, top, left + w, top + h];
 }
 
-export interface PlacedItem {
-  version: string;
-  marksKey: string;
-  item: ReviewIssueItem;
+export function issueKey(issue: ReviewIssueItem) {
+  return `${issue.run_index}:${issue.id}`;
 }
 
-// 定位后即便已从疑点队列移除，也暂留结果供核对。替换整份结果时不能沿用。
-export function activePlacement(placed: PlacedItem | null, run: ReviewRunSummary | undefined, batch: string) {
-  if (!placed || !run || run.run_index !== placed.item.run_index || run.run_version !== placed.version ||
-      run.submission !== placed.item.submission || (batch !== '*' && run.batch_id !== batch)) return null;
-  return placed.item;
+// 保存前记住同批下一题的身份。当前题出队后不能再按旧下标加一。
+export function fastFocusAfterSave(current: ReviewIssueItem, next: ReviewIssueItem | undefined,
+  run: ReviewRunDetail, review: ReviewState) {
+  if (run.run_index !== current.run_index || run.submission !== current.submission || run.revision_mismatch)
+    return null;
+  const saved = run.items.find(item => item.id === current.id);
+  if (!saved) return null;
+  const key = issueKey(current);
+  const pending = review.issues.find(item => issueKey(item) === key);
+  if (pending) return pending.submission === current.submission ? key : null;
+  // 仅移位不能代替教师判分。若回执与队列不一致，保留当前画面等待重新加载。
+  if (!saved.reviewed || saved.issue || saved.output_issue || saved.position_pending || saved.geometry_review ||
+      !['correct', 'incorrect', 'partial'].includes(saved.verdict) || !onPaper(saved.mark_box)) return null;
+  return next && review.issues.some(item => issueKey(item) === issueKey(next) && item.submission === next.submission)
+    ? issueKey(next) : '';
 }

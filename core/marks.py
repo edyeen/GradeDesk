@@ -76,7 +76,13 @@ def _ordinary_box(row,question,options,paper,*,run=None):
     box=display_mark_box(original,verdict,opts,paper,manual_size=row.get('manual_cross_size'))
     position=opts.get('placement','') if not (row.get('manual_mark') or row.get('teacher_position')) else ''
     sizing=opts.get('sizing')
-    if not sizing and not position:return box
+    # 错叉和放大的勾原以右下角缩放。自动居中时沿用样式尺寸，再按原中心对齐。
+    centered=row.get('template_mark_fallback') and not (row.get('manual_mark') or row.get('teacher_position'))
+    if not sizing and not position:
+        if not centered or box == original:return box
+        cx,cy=(original[0]+original[2])/2,(original[1]+original[3])/2
+        dx,dy=min((box[2]-box[0])/2,cx,1-cx),min((box[3]-box[1])/2,cy,1-cy)
+        return [cx-dx,cy-dy,cx+dx,cy+dy]
     q,ink=paper_mark_inputs(row,question,run)
     writing=q.get('write_box') if valid_box((question or {}).get('write_box')) else ink
     areas={'write':writing,'question':q.get('bbox')}

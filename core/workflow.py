@@ -2238,7 +2238,7 @@ class Workflow:
         for var,label in zip(show,('打印标准答案','打印每题正确率','打印平均分与成绩分布')):
             ttk.Checkbutton(checks,text=label,variable=var).pack(side='left',padx=(0,14))
         ttk.Checkbutton(checks,text='附未交名单',variable=show_attendance).pack(side='left')
-        ttk.Checkbutton(body,text='在每个选项前打印选择人数（例如 3人 A）',variable=show_choices).pack(anchor='w')
+        ttk.Checkbutton(body,text='在选项前或上方印人数',variable=show_choices).pack(anchor='w')
         colors=ttk.Frame(body);colors.pack(fill='x',pady=8)
         def pick(var,swatch):
             _,value=colorchooser.askcolor(color=var.get(),parent=win,title='选择打印颜色')
@@ -2308,7 +2308,7 @@ class Workflow:
                 def ready(detail):
                     if not win.winfo_exists():return
                     summary=f'{detail["pages"]} 页 · '+(f'{detail["appendix"]} 道题的部分内容在附表。' if detail['appendix'] else '没有附表。')
-                    if detail.get('choice_fallback'):summary+=f" {detail['choice_fallback']} 道题无可靠选项位置，人数见附表。"
+                    if detail.get('choice_skipped'):summary+=f" {detail['choice_skipped']} 道题没有合适的选项标注位置，已略过人数。"
                     if detail['paper']:summary+=f' 原卷纸型：{detail["paper"][0]:g} × {detail["paper"][1]:g} mm。'
                     result.set(('已提交到打印机。' if mode=='print' else '已生成。')+summary)
                     if mode=='preview':

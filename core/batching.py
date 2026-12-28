@@ -189,11 +189,16 @@ def corner_marks(project,run,rows=None):
         if frame:
             box=physical_box(box,frame)
             if not valid_box(box):continue
+        if row.get('template_mark_fallback') and not (row.get('manual_mark') or row.get('teacher_position')):
+            from core.layout import center_write_mark
+            if not output_issue(row) and center_write_mark(row,box,[width,height]):
+                row['corner_target']=row['mark_box'][:]
+            continue
         x,y,u,v=box
         target=[max(x,u-5.2/width),max(y,v-4.2/height),u,v]
         ellipse=row.get('verdict')=='incorrect' and row['page'] not in project.get('legacy_corner_pages',[])
         if ellipse:target=list(box)
-        if row.get('manual_mark') and valid_box(row.get('mark_box')):
+        if (row.get('manual_mark') or row.get('teacher_position')) and valid_box(row.get('mark_box')):
             if row.get('corner_target') is None or row.get('corner_target') == target:
                 row['corner_target'] = target[:]
                 continue

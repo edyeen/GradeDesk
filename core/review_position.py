@@ -1,5 +1,6 @@
-"""复用已落在本题作答上的批注，不重定位，也不重判。"""
-from core.layout import answer_needs_review, review_issue, row_incomplete_review_reason
+"""优先复用可靠落点，只为已判分的手写题补答题框中心，不重判。"""
+from core.layout import (answer_needs_review, center_mark_allowed, center_write_mark,
+                         review_issue, row_incomplete_review_reason)
 from core.marks import DECIDED, paper_mark_inputs, valid_box
 
 
@@ -29,12 +30,14 @@ def reliable_position(run, row, question, *, interactive=False, paper=None, ques
             or any(row[k] != question.get('region_version', 0)
                    for k in ('region_version', 'mark_region_version', 'verdict_region_version') if k in row)
             or any(row.get(k) for k in ('region_stale', 'answer_stale', 'source_location_conflict',
-                                        'final_source_conflict', 'other_choice_box', 'crop_suspect'))
+                                        'final_source_conflict', 'other_choice_box', 'crop_suspect', 'comparison_hold'))
             or any(question.get(k) for k in ('native_multi_review', 'native_binding_conflict',
-                                             'auto_layout_note', 'needs_context'))):
+                                             'auto_layout_note', 'needs_context', 'card_number_pending'))):
         return False
     registration = (run.get('registrations') or {}).get(str(row['page'])) or {}
-    if any(registration.get(k) is False for k in ('alignment_checked', 'ok', 'accepted')):
+    if (any(registration.get(k) is False for k in ('alignment_checked', 'ok', 'accepted'))
+            or registration.get('mode') == 'ai_local' or registration.get('paper_frame_warning')
+            or (registration.get('print_frame') and not isinstance(registration['print_frame'],dict))):
         return False
     if (box in ([.48, .48, .52, .52], [.45, .45, .55, .55])
             or row.get('revision_state') in ('ambiguous', 'cancelled')
@@ -45,7 +48,10 @@ def reliable_position(run, row, question, *, interactive=False, paper=None, ques
         # 涂卡勾在格外，需单独核验实涂格与确定的标记图形。
         return _verified_fill(run, row, question, registration, paper, questions)
     # 题框和差分墨迹可能来自模板，answer_bbox 与最终补写框已经是纸面坐标。
-    q, ink = paper_mark_inputs(row, question, run)
+    try:
+        q, ink = paper_mark_inputs(row, question, run)
+    except (KeyError, ValueError, TypeError, ArithmeticError, IndexError):
+        return False
     center = _center(box)
     area = q.get('write_box')
     if row.get('manual_mark') or row.get('teacher_position'):
@@ -100,6 +106,40 @@ def accept_position(row):
     row.update(position_pending=False, geometry_review=False, geometry_note='沿用本题已有批注位置')
 
 
+def center_missing_position(run, row, question, paper, *, unlocated=False):
+    """复判通过或教师已判分，且本面配准可靠时才用 write_box。只改批注字段。"""
+    if (not question or question.get('id') != row.get('id') or not row.get('page')
+            or question.get('page') != row['page'] or run.get('coordinate_space') != 'template'
+            or run.get('comparison_only') or not center_mark_allowed(row, question)
+            or not (row.get('teacher_verdict') or row.get('uncertain') is False)
+            or not can_keep_grade(run, row)
+            or any(row[k] != question.get('region_version', 0)
+                   for k in ('region_version', 'mark_region_version', 'verdict_region_version') if k in row)):
+        return False
+    reg = (run.get('registrations') or {}).get(str(row['page'])) or {}
+    if (not reg.get('alignment_checked') or not reg.get('accepted') or reg.get('ok') is False
+            or reg.get('mode') == 'ai_local' or reg.get('paper_frame_warning')):
+        return False
+    if (not unlocated and valid_box(row.get('mark_box')) and not row.get('position_pending')
+            and not row.get('geometry_review') and not row.get('template_mark_fallback')):
+        return False
+    # 分数比较符号已有圈内作答且上下没有留白，不能回到正中盖住符号。
+    from core.fraction_symbols import is_comparison
+    if is_comparison(question):
+        return False
+    area = question['write_box']
+    if reg.get('print_frame'):
+        from core.print_geometry import physical_box
+        frame = reg['print_frame']
+        if not isinstance(frame,dict) or (frame.get('paper_mm') and paper and frame['paper_mm'] != list(paper)):
+            return False
+        try:
+            area = physical_box(area, frame)
+        except (KeyError, ValueError, TypeError, ArithmeticError, IndexError):
+            return False
+    return center_write_mark(row, area, paper or [195,270])
+
+
 def _verified_fill(run, row, q, reg, paper, questions):
     from core.omr_marks import mark_boxes
     cells = q.get('omr_boxes')
@@ -125,14 +165,25 @@ def restore_reliable_positions(run, questions, paper=None):
         if not isinstance(row, dict):
             continue
         q = by_id.get(row.get('id'))
-        if (q and not q.get('omr_boxes') and run.get('coordinate_space') == 'template'
-                and not valid_box(row.get('mark_box')) and not row.get('position_pending')):
-            row['position_pending'] = True
-            changed = True
-        elif (reliable_position(run, row, q, paper=paper, questions=questions)
+        missing = not valid_box(row.get('mark_box'))
+        if not (missing or row.get('position_pending') or row.get('geometry_review')
+                or row.get('template_mark_fallback')):
+            continue
+        if (reliable_position(run, row, q, paper=paper, questions=questions)
                 and (row.get('teacher_verdict') or row.get('uncertain') is False)
                 and can_keep_grade(run, row)):
             accept_position(row)
+            changed = True
+        elif center_missing_position(run, row, q, paper):
+            changed = True
+        elif (row.get('template_mark_fallback') and not row.get('manual_mark') and not row.get('teacher_position')
+                and not row.get('geometry_review') and not row.get('position_pending')):
+            # 初判可能已给了中心落点，复判未完成、有争议或纸面不安全时不能借它放行。
+            row['geometry_review'] = True
+            changed = True
+        elif (missing and q and not q.get('omr_boxes') and run.get('coordinate_space') == 'template'
+                and not row.get('position_pending')):
+            row['position_pending'] = True
             changed = True
     if changed and isinstance(run.get('auto_review_summary'), dict):
         run['auto_review_summary']['remaining'] = sum(review_issue(r) for r in run['results'])

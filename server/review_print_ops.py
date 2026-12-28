@@ -36,7 +36,7 @@ from core.project_stats import ALL_BATCHES, project_statistics
 from core.regrade import reconcile_teacher_transcription, reshape_mark_for_verdict
 from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
-from core.review_position import accept_position, can_keep_grade, reliable_position
+from core.review_position import accept_position, can_keep_grade, center_missing_position, reliable_position
 from core.scorecard import render as render_scorecard
 from core.stat_sheet import ReportOptions, blank_overrides, report_pdf, write_report
 from core.report_background import aligned_candidates, requires_review, report_templates
@@ -365,13 +365,22 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 and row.get('verdict') in DECIDED and not can_keep_grade(run, row)):
             raise ValueError('本题仍有判分疑点，请先核对原卷并判分。')
         # 作答内容由教师决定；仅保留原判时仍需检查该判分本身是否可靠。
-        if ('mark_box' not in payload and not transcription_only_edit
+        no_ink_box = not any(valid_box(row.get(k)) for k in ('answer_bbox', 'ink_bbox', 'final_answer_bbox'))
+        if (teacher_decided and 'mark_box' not in payload and not row.get('is_blank') and no_ink_box
+                and center_missing_position(run, row, q, paper, unlocated=old_verdict not in DECIDED)):
+            # 待判题的可见占位框不等于可靠落点。判分后直接居中，不能再按旧错圈重塑。
+            keep_visible_box = True
+        elif ('mark_box' not in payload and not transcription_only_edit
                 and (teacher_decided or payload.get('reviewed') is True or payload.get('confirm_position'))
                 and reliable_position(run, row, q, interactive=True)
                 and (teacher_decided or can_keep_grade(run, row))):
             accept_position(row)
             # 老卷可能没有笔迹框，改圈为勾时也不能把教师正在看的原框移到题框角落。
-            keep_visible_box = not any(valid_box(row.get(k)) for k in ('answer_bbox', 'ink_bbox', 'final_answer_bbox'))
+            keep_visible_box = no_ink_box
+        elif ('mark_box' not in payload and not transcription_only_edit and not row.get('is_blank')
+              and (teacher_decided or payload.get('reviewed') is True)
+              and center_missing_position(run, row, q, paper)):
+            keep_visible_box = True
         if payload.get('confirm_position') and row.get('position_pending') and 'mark_box' not in payload and not valid_box(row.get('answer_bbox')):
             raise ValueError('请先点击原卷上的实际批注位置。')
         if 'mark_box' in payload:
@@ -380,6 +389,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 raise ValueError('批注坐标框格式无效。')
             row['mark_box'] = [round(float(x), 5) for x in box]
             row['manual_mark'] = True
+            row.pop('template_mark_fallback', None)
             row['mark_region_version'] = q_ver
             row.pop('corner_target', None)
             row['position_pending'] = False
@@ -389,6 +399,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             if not valid_box(row.get('mark_box')):
                 raise ValueError('当前题目没有有效批注位置，请在试卷上点击定位后再确认。')
             row['manual_mark'] = True
+            row.pop('template_mark_fallback', None)
             row['mark_region_version'] = q_ver
             row.pop('corner_target', None)
             row['position_pending'] = False

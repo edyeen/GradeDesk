@@ -92,39 +92,52 @@ def answer_needs_review(r):
 
 def can_use_safe_mark(r,q):
     """An established answer can use a template mark despite local position noise."""
+    return (r.get('uncertain') is False and not r.get('teacher_verdict') and not r.get('reviewed')
+            and center_mark_allowed(r,q))
+
+
+def center_mark_allowed(r,q):
+    """只替代批注位置，不能用一个几何框解决答案、题号或作答归属争议。"""
     from core.answer_location import reliable_question
     if q.get('auto_layout_note') and not reliable_question(q):
         return False
-    return (r.get('verdict') in DECIDED and r.get('uncertain') is False
+    return (r.get('verdict') in DECIDED and not r.get('uncertain')
             and valid_box(q.get('write_box')) and not answer_needs_review(r)
-            and not any(r.get(k) for k in ('manual_mark','teacher_verdict','reviewed','crop_suspect',
-                                           'source_location_conflict','model_request_failed','other_choice_box'))
-            and not any(q.get(k) for k in ('native_multi_review','native_binding_conflict')))
+            and not q.get('omr_boxes') and 'omr_levels' not in r
+            and (r.get('teacher_verdict') or r.get('auto_review') not in ('conflict','unresolved','incomplete'))
+            and r.get('revision_state') not in ('ambiguous','cancelled')
+            and not any(r.get(k) for k in ('manual_mark','teacher_position','crop_suspect',
+                                           'source_location_conflict','final_source_conflict','other_choice_box',
+                                           'model_request_failed','rejected_read','incomplete_review_hold',
+                                           'comparison_hold','region_stale','answer_stale'))
+            and not any(q.get(k) for k in ('native_multi_review','native_binding_conflict',
+                                           'card_number_pending','needs_context')))
 
 
 def place_safe_mark(r,q,paper):
     if not can_use_safe_mark(r,q):return False
-    # If the answer is already clearly decided (not blank with conflicting ink),
-    # place cleanly inside the question's slot without requiring manual position review.
-    if r.get('is_blank') and (r.get('ink_state')=='ink' or valid_box(r.get('ink_bbox'))):
-        return False
+    return center_write_mark(r,q['write_box'],paper)
 
-    core=q['write_box']
-    slot=q.get('choice_slot_box')
-    if not valid_box(slot):slot=core
-    # On a wide answer line, leave room beside the handwriting for the mark.
-    x,y,u,v=slot
-    cx=(x+u)/2 if choice_key(q) or (u-x)*paper[0]<30 else x+.78*(u-x)
-    cy=(y+v)/2
+
+def center_write_mark(r,area,paper):
+    """area 已是纸面坐标。宽答题行与窄格都用实际答题框正中心，不借用其他锚点。"""
+    from math import isfinite
+    if (not valid_box(area) or not isinstance(paper,(tuple,list)) or len(paper)!=2
+            or not all(type(n) in (int,float) and isfinite(n) and n>0 for n in paper)):
+        return False
+    x,y,u,v=area
+    cx,cy=(x+u)/2,(y+v)/2
     if r['verdict'] in CHECK_VERDICTS:
-        size=.94*min(6,(u-x)*paper[0],(v-y)*paper[1]/.72,2*(u-cx)*paper[0])
+        size=.94*min(6,(u-x)*paper[0],(v-y)*paper[1]/.72)
         box=check_box((cx,cy),paper,size)
         r['check_mm']=size
     else:
-        box=choice_mark_box((cx,cy),paper)
-    box=[max(x,box[0]),max(y,box[1]),min(u,box[2]),min(v,box[3])]
+        dx,dy=min(2.8/paper[0],(u-x)/2),min(2.75/paper[1],(v-y)/2)
+        box=[max(x,cx-dx),max(y,cy-dy),min(u,cx+dx),min(v,cy+dy)]
     if not valid_box(box):return False
-    note='判分已确定，批注采用本题答题框内的默认位置，可在套打预览微调'
+    note='判分已确定，批注默认放在本题答题框正中心，可手动调整'
+    r.pop('corner_target',None)
+    r.setdefault('check_style',variant(r['id']))
     r.update(mark_box=box,position_pending=False,geometry_review=False,template_mark_fallback=True,
              geometry_note=note,mapping_note=note)
     return True

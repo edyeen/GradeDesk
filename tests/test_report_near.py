@@ -166,6 +166,51 @@ class NearQuestion(unittest.TestCase):
                 self.assertAlmostEqual(positions[rate].y0+positions[rate].y1,
                                        2*(244+8*(int(answer)-1))*MM, delta=1)
 
+    def test_unanswered_or_unknown_do_not_make_an_extra_statistics_page(self):
+        sheet = english_card()
+        for item in sheet.items:
+            cells = item['question'].get('omr_boxes')
+            if cells:
+                item['choice_counts'] = {**dict(zip('ABCD'[:len(cells)], [20, 10, 6, 0])), '未答': 3, '不明': 1}
+        data, detail = sheet.render(choices=True)
+        self.assertEqual((1, 0, 0), (detail['pages'], detail['choice_fallback'], detail['choice_skipped']))
+        with fitz.open(stream=data, filetype='pdf') as doc:
+            self.assertEqual(1, len(doc))
+            self.check_labels(doc[0], sheet)
+            text = doc[0].get_text()
+            self.assertEqual(30, sum(s.count('人') for s,_ in labels(doc[0])))
+            self.assertNotRegex(text, '未答|不明|选项人数')
+
+    def test_no_option_location_skips_only_this_question_on_original_page(self):
+        from unittest.mock import patch
+        sheet = Sheet((195, 270))
+        sheet.add('I', 1, 18, 40, 10, 'B')
+        sheet.add('I', 2, 19, 80, 14, 'A', 'AB')
+        for item in sheet.items:
+            item['choice_counts'] = {'A': 7, 'B': 0}
+        with patch('core.auto_layout.ocr_rows', return_value=[]):
+            data, detail = sheet.render(choices=True, rates=False, answers=False)
+        self.assertEqual((1, 1), (detail['pages'], detail['choice_skipped']))
+        with fitz.open(stream=data, filetype='pdf') as doc:
+            self.assertEqual(1, len(doc))
+            self.assertEqual(2, doc[0].get_text().count('人'))
+
+    def test_choice_uses_above_when_its_left_is_occupied(self):
+        sheet = Sheet((195, 270))
+        sheet.add('I', 1, 30, 40, 18, 'A')
+        item = sheet.items[0]
+        item['question'].update(option_letters=list('AB'),option_boxes={
+            'A':sheet.box(30,40,5,5),'B':sheet.box(85,40,5,5)})
+        item['choice_counts'] = {'A':38,'B':2}
+        data, detail = sheet.render(choices=True,rates=False,answers=False)
+        self.assertEqual(0, detail['choice_skipped'])
+        with fitz.open(stream=data, filetype='pdf') as doc:
+            left = doc[0].search_for('38人')[0]
+            right = doc[0].search_for('2人')[0]
+            self.assertLess(left.y1,40*MM)
+            self.assertAlmostEqual((left.x0+left.x1)/2,32.5*MM,delta=1)
+            self.assertLess(right.x1,85*MM)
+
     def test_impossible_layout_preserves_digits_and_pending_marker_in_appendix(self):
         sheet = Sheet((195, 270))
         sheet.add('I', 1, 26, 40, 30, '42')
