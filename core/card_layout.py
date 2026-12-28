@@ -116,6 +116,19 @@ def rails(rgb, *, ocr=None):
             grids.append([[a / w, y / h, c / w, t / h] for a, c in zip(xs, xs[1:])])
             break
 
+    # A printed B or D can have a tall vertical stem. On wide spaced cells it
+    # looks like a separator and a tiny false grid can hide the complete row.
+    # Only veto subdivisions of a measured cell in a repeated, spaced group.
+    spaced = [cell for group in detected_groups if len(group) >= 3
+              and all(b[0]-a[2] > .12*(a[2]-a[0]) for a,b in zip(group,group[1:]))
+              for cell in group]
+    def inside_option(grid):
+        box = rect(grid)
+        return any(box[2]-box[0] <= 1.18*(c[2]-c[0]) and box[3]-box[1] <= 1.2*(c[3]-c[1])
+                   and _overlap_box(box,c) > .88 for c in spaced)
+    if spaced:
+        grids = [grid for grid in grids if not inside_option(grid)]
+
     # Merge any spaced/oval/bracket groups from detect_omr that rails() did not cover
     for g in detected_groups:
         gr = rect(g)
@@ -500,34 +513,58 @@ def default_card_rubric(q, answer):
     return f'与标准答案「{ans}」一致得分（注意拼写与词形准确）。'
 
 
+def require_card_numbers(questions):
+    """核号是整卡前置条件，不能因该题已有答案而跳过。"""
+    if any(q.get('card_number_pending') or q.get('card_number_source') == 'pending' for q in questions or ()):
+        raise ValueError('答题卡还有题号待核对，请先到第 2 步核对题号，再匹配答案。')
+
+
+def numbered_stack(questions):
+    return any('card_number_source' in q or 'card_number_pending' in q or q.get('student_card_template')
+               for q in questions)
+
+
+def _answer_label(q):
+    label = str(q.get('label', '')).strip()
+    match = re.fullmatch(r'(?:第\s*)?(\d{1,4})(?:\s*题)?', label)
+    return str(int(match[1])) if match else label
+
+
 def parse_pasted_answers(text, questions):
     """Parse flexible teacher-pasted answer keys into question list:
     Supports '1-5 ECABD', '1~5: E C A B D', '1.E 2.C', '6. town', '13-15 BAB', or plain line/space tokens.
     Returns count of updated questions.
     """
+    require_card_numbers(questions)
     raw = str(text or '').strip()
     if not raw or not questions:
         return 0
 
-    by_label = {str(q.get('label', '')).strip(): q for q in questions}
+    stack = numbered_stack(questions)
+    by_label = {}
+    for q in questions:
+        label = _answer_label(q)
+        by_label[label] = q if label and label not in by_label else None
     updates = {}
 
+    def put(label, value):
+        # 即使不存在对应题框，也要记住这是带号答案，禁止按位置再解释一次。
+        updates[label] = value if label not in updates else None
+
     # 1. Expand range blocks like "1-5: ECABD" or "1~5 E C A B D" or "13-15：BAB"
-    range_pat = re.compile(r'(?<!\d)(\d{1,3})\s*[-~～—至到]\s*(\d{1,3})\s*[:：\.、\s]\s*([A-Ha-h][A-Ha-h\s,，、]*)')
+    range_pat = re.compile(r'(?<!\d)(\d{1,4})\s*[-~～—–至到]\s*(\d{1,4})\s*[:：.．、\s]\s*([A-Ha-h][A-Ha-h\s,，、]*)(?![A-Za-z])')
     consumed_spans = []
     for m in range_pat.finditer(raw):
         start_n, end_n, letters_blob = int(m.group(1)), int(m.group(2)), m.group(3).strip()
-        if start_n <= end_n and end_n - start_n < 100:
-            count = end_n - start_n + 1
-            tokens = [t.upper() for t in re.split(r'[\s,，、]+', letters_blob) if t]
-            if len(tokens) == 1 and len(tokens[0]) == count:
-                tokens = list(tokens[0])
-            if len(tokens) >= count:
-                for offset in range(count):
-                    lbl = str(start_n + offset)
-                    if lbl in by_label:
-                        updates[lbl] = tokens[offset]
-                consumed_spans.append(m.span())
+        count = end_n - start_n + 1
+        tokens = [t.upper() for t in re.split(r'[\s,，、]+', letters_blob) if t]
+        if len(tokens) == 1 and len(tokens[0]) == count:
+            tokens = list(tokens[0])
+        if len(tokens) != count:
+            return 0
+        for offset, token in enumerate(tokens):
+            put(str(start_n + offset), token)
+        consumed_spans.append(m.span())
 
     # Remove consumed range blocks
     rem_chars = list(raw)
@@ -543,48 +580,56 @@ def parse_pasted_answers(text, questions):
         if not line_s:
             continue
         # Check if line has multiple inline items like "1.A  2.B  3.C" or "6.town  7.parks"
-        inline = list(re.finditer(r'(?:^|(?<=\s)|(?<=[,，；;]))[\(（\[]?(\d{1,3})[\)）\]]?\s*[\.、:：．]\s*', line_s))
+        inline = list(re.finditer(r'(?<![^\s,，；;])(?:第\s*|[(（\[])?(\d{1,4})'
+                                  r'(?:[)）\]题]\s*[.、:：．]?|\s*[.、:：．])\s*', line_s))
         if not inline:
             # Also allow "1 A 2 B 3 C" when letter follows number
-            inline = list(re.finditer(r'(?:^|(?<=\s))(\d{1,3})\s+(?=[A-Ha-h](?:\s|$)|[^\d\s])', line_s))
+            inline = list(re.finditer(r'(?<!\S)(\d{1,4})\s+(?=[^\d\s])', line_s))
         if inline:
             for idx, m in enumerate(inline):
                 lbl = str(int(m.group(1)))
                 val_start = m.end()
                 val_end = inline[idx + 1].start() if idx + 1 < len(inline) else len(line_s)
                 val = line_s[val_start:val_end].strip().rstrip(';,，；')
-                if lbl in by_label and val:
-                    updates[lbl] = val
+                put(lbl, val)
 
     # 3. Fallback: if user pasted pure unnumbered lines or pure letter sequence (e.g. "ECABDBAB" or 16 lines)
     if not updates:
+        if re.search(r'(?<!\d)\d+\s*[-~～—–至到]\s*\d+', remaining):
+            return 0
+        if any(q is None for q in by_label.values()):
+            return 0
+        if stack and any(_answer_label(q) != str(i) for i, q in enumerate(questions, 1)):
+            return 0
         pure_letters = re.sub(r'[\s,，、]+', '', raw).upper()
         omr_qs = [q for q in questions if q.get('omr_boxes')]
         if pure_letters and all(c in 'ABCDEFGH' for c in pure_letters):
-            if len(pure_letters) == len(questions):
-                for q, ch in zip(questions, pure_letters):
-                    updates[str(q['label']).strip()] = ch
-            elif len(pure_letters) == len(omr_qs):
-                for q, ch in zip(omr_qs, pure_letters):
-                    updates[str(q['label']).strip()] = ch
+            targets = questions if len(pure_letters) == len(questions) else omr_qs
+            if len(pure_letters) != len(targets) or (stack and any(
+                    _answer_label(q) != str(i) for i, q in enumerate(targets, 1))):
+                return 0
+            for q, ch in zip(targets, pure_letters):
+                put(_answer_label(q), ch)
         else:
             lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
             if len(lines) == len(questions):
                 for q, ln in zip(questions, lines):
-                    updates[str(q['label']).strip()] = ln
+                    put(_answer_label(q), ln)
 
     applied = 0
     for lbl, val in updates.items():
         q = by_label.get(lbl)
-        if not q or not val:
+        if not q or not val or q.get('confirmed'):
             continue
         if q.get('omr_boxes'):
             letters = 'ABCDEFGH'[:len(q['omr_boxes'])]
-            clean = ''.join(sorted({c for c in val.upper() if c in letters}))
-            if not clean:
+            clean = re.sub(r'[\s,，、]+', '', val.upper())
+            multi = '多选' in str(q.get('type', '')) or '多项选择' in str(q.get('type', ''))
+            if (not clean or len(clean) != len(set(clean)) or any(c not in letters for c in clean)
+                    or (stack and len(clean) > 1 and not multi)):
                 continue
-            val = clean
-            q['type'] = '涂卡多选' if len(clean) > 1 else '涂卡单选'
+            val = ''.join(sorted(clean))
+            q['type'] = '涂卡多选' if len(clean) > 1 or multi else '涂卡单选'
         q['answer'] = val
         q['rubric'] = default_card_rubric(q, val)
         if not q.get('context_status_error'):
@@ -665,8 +710,11 @@ def assign(q, box):
 
 
 def merge_answers(previous, incoming):
+    require_card_numbers(previous)
+    require_card_numbers(incoming)
+
     def key(q):
-        return q['page'], str(q['label']).strip()
+        return q['page'], _answer_label(q)
 
     def keep_review(q, inc):
         # 模板复用、更换答案来源或局部配对都不能代替逐题核对。
@@ -676,12 +724,21 @@ def merge_answers(previous, incoming):
         q['confirmed'] = False
 
     updates = {key(q): q for q in incoming}
-    if len(previous) != len(incoming) or len(updates) != len(previous) or set(updates) != {key(q) for q in previous}:
+    original = {key(q): q for q in previous}
+    if (len(original) != len(previous) or len(updates) != len(incoming)
+            or any(not label for _, label in original.keys() | updates.keys())):
+        raise ValueError('答题卡或参考答案有空题号或重号，请先到第 2 步核对题号。')
+    if any(q.get('group') and q['group'] != updates[k].get('group')
+           for k, q in original.items() if k in updates):
+        raise ValueError('参考答案的大题与答题卡不一致，请核对题号。')
+    if original.keys() != updates.keys():
         # Partial match fallback when previous came from local card detection: update any matching labels without throwing away local omr_boxes!
-        matched = 0
+        if not (original.keys() & updates.keys()) or not any(
+                q.get('layout_source') == 'card_print' and not q.get('layout_confirmed') for q in previous):
+            raise ValueError('题号或页数与已确认模板不一致，未覆盖原题框。请核对参考答案。')
         for q in previous:
             inc = updates.get(key(q))
-            if not inc:
+            if not inc or q.get('confirmed'):
                 continue
             for field in ('answer', 'rubric', 'needs_context', 'context_note', 'accepted_answers', 'prompt'):
                 if field in inc and inc[field] != '':
@@ -690,11 +747,10 @@ def merge_answers(previous, incoming):
                 q['rubric'] = default_card_rubric(q, q['answer'])
                 q['needs_context'] = False
             keep_review(q, inc)
-            matched += 1
-        if matched and any(q.get('layout_source') == 'card_print' and not q.get('layout_confirmed') for q in previous):
-            return previous
-        raise ValueError('题号或页数与已确认模板不一致，未覆盖原题框。请核对参考答案。')
+        return previous
     for q in previous:
+        if q.get('confirmed'):
+            continue
         for field in ('answer', 'rubric', 'needs_context', 'context_note', 'accepted_answers'):
             if field in updates[key(q)]:
                 q[field] = updates[key(q)][field]
@@ -715,15 +771,20 @@ def header_region(rgb):
     return None
 
 
-def check_key(rgb, questions, external=False):
+def check_key(rgb, questions, external=False, *, matched_ids=()):
     """Teacher fills are independent evidence. Never infer keys from student sheets."""
     from core.omr import read
+    require_card_numbers(questions)
+    stack = numbered_stack(questions)
+    # 学生整叠卡的框只供定位。外部示范卡也须先按印刷题号唯一匹配，再用涂黑结果交叉核对。
+    if stack and not (external and matched_ids):
+        return []
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb
     groups = rails(rgb)[0] if external else []
     conflicts = []
     for q in questions:
         boxes = q.get('omr_boxes')
-        if not boxes:
+        if not boxes or q.get('confirmed') or (stack and q.get('id') not in matched_ids):
             continue
         if external:
             matches = [

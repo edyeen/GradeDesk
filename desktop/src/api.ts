@@ -403,6 +403,14 @@ export const api = {
 
   // Step 2
   getQuestions: () => request<QuestionsState>('/api/questions'),
+  confirmCardNumbers: (body: { layout_token: string }) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/confirm-card-numbers', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  redetectCard: (body: { layout_token: string }) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/redetect-card', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
   editQuestionBatch: (body: { layout_token: string } & (
     | { action: 'move'; page: number; ids: string[]; dx: number; dy: number; sync_marks_only: boolean }
     | { action: 'delete'; page: number; ids: string[]; confirm_delete: true }

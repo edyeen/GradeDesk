@@ -52,6 +52,19 @@ class OmrMarks(unittest.TestCase):
         np.testing.assert_allclose([x+u,y+v], [a+c,b+d])
         self.assertAlmostEqual(((c-a)/(u-x))**2+((d-b)/(v-y))**2, 1)
 
+    def test_move_single_question_tracks_fill_and_leaves_room_for_next_line(self):
+        from server.workflow_ops import update_question
+        self.read('B')
+        self.q.update(needs_context=False,rubric='选 B')
+        self.s.project['questions'].append(dict(id='next',page=1,write_box=[.2,.345,.46,.37]))
+        update_question(self.s,'q',dict(write_box=[.21,.31,.46,.33],sync_marks_only=True))
+        moved = self.run_data['results'][0]
+        self.assertEqual(moved['verdict'],'correct')
+        x,y,u,v = moved['mark_box']
+        self.assertAlmostEqual((x+u)/2,.3)
+        self.assertGreater(y,.33)
+        self.assertLess(v,.345)
+
     def test_actual_fill_wrong_then_correct_and_teacher_position(self):
         row = self.read('D')
         self.assertEqual(row['verdict'], 'incorrect')

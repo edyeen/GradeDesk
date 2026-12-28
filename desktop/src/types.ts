@@ -427,6 +427,9 @@ export type NormBox = [number, number, number, number];
 
 export interface QuestionItem {
   id: string;
+  card_number_pending?: boolean;
+  card_number_note?: string;
+  card_number_source?: string;
   omr_boxes?: NormBox[];
   group?: string;
   page: number;

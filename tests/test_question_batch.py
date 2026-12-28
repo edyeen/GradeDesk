@@ -136,12 +136,32 @@ class BatchQuestions(unittest.TestCase):
             self.assertEqual(manual['mark_box'], original[0]['results'][0]['mark_box'])
             self.assertTrue(manual['teacher_verdict'] and manual['manual_mark'] and manual['reviewed'])
             self.assertEqual(manual['verdict_region_version'], 1)
-            self.assertEqual(moved['mark_box'], [.22, .29, .62, .39])
+            # 学生选 B，错题外接椭圆只围住移动后的 B 格，不包住整行。
+            x,y,u,v = moved['mark_box']
+            np.testing.assert_allclose([(x+u)/2, (y+v)/2], [.57,.34])
+            np.testing.assert_allclose([u-x,v-y], [.1*2**.5, .1*2**.5])
+            self.assertNotIn('corner_target', moved)
             self.assertEqual((moved['verdict'], moved['transcription'], moved['reviewed']), ('incorrect', 'B', True))
             self.assertEqual(untouched, original[0]['results'][2])
         self.assertEqual([bool(j.get('stale')) for j in self.p['print_jobs']], [True, True, False])
         self.edit(action='undo', undo_id=undo_id)
         self.assertEqual(self.p['runs'], original)
+
+    def test_moved_card_keeps_teacher_position_and_guards_unknown_fill(self):
+        self.grade()
+        first = self.p['runs'][0]['results'][1]
+        first.update(manual_mark=True,mark_box=[.4,.35,.48,.41])
+        other = self.p['runs'][1]['results'][1]
+        other['transcription']='?'
+        before = deepcopy(self.p)
+        with self.assertRaisesRegex(ValueError,'无法映射'):
+            self.edit(sync_marks_only=True)
+        self.assertEqual(self.p,before)
+        other['transcription']='B'
+        self.edit(sync_marks_only=True)
+        row = self.p['runs'][0]['results'][1]
+        self.assertTrue(row['manual_mark'])
+        self.assertEqual(row['mark_box'],[.4,.35,.48,.41])
 
     def test_undo_cannot_replace_new_teacher_decision(self):
         self.grade()

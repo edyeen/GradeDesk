@@ -808,6 +808,14 @@ def create_app(
     def questions_batch_edit(payload: dict[str, Any]):
         return _run(lambda: wf.edit_question_batch(session, payload))
 
+    @app.post('/api/questions/confirm-card-numbers')
+    def questions_confirm_card_numbers(payload: dict[str, Any]):
+        return _run(lambda: wf.confirm_card_numbers(session, payload.get('layout_token')))
+
+    @app.post('/api/questions/redetect-card')
+    def questions_redetect_card(payload: dict[str, Any]):
+        return _run(lambda: wf.redetect_card(session, payload.get('layout_token')))
+
     @app.post('/api/questions/approve-layout')
     def questions_approve_layout():
         return _run(lambda: wf.approve_question_layout(session))

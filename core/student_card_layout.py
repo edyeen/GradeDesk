@@ -10,6 +10,8 @@ from core.geometry import decode, encode
 from core.layout import seed_layout
 from core.marks import valid_box
 from core.scan_size import scan_problem
+from core.student_card_numbers import bind_bubbles, bind_sections, number_candidates, recover_headings
+from core.student_card_grid import clear_fills, merge_rows, restore_rows
 
 
 _SAMPLES = 5
@@ -23,6 +25,9 @@ def _pixels(box, shape):
 
 def _layout(gray):
     """不做 OCR、不读取教师填涂。孤立双格很容易来自学号或页眉文字。"""
+    from core.omr import _is_sample_group
+    from core.student_card_grid import horizontal_pairs
+
     # 连排方格中间一格涂满时会吞掉两条分隔线。仅去掉大块深色内核，
     # 留下外缘供既有检测器定位。后续仍在原图验证，不按相邻行外推。
     probe = gray.copy()
@@ -50,9 +55,11 @@ def _layout(gray):
         x, y, r, b = q['write_box']
         peers = [p for p in groups if p is not q and len(p['omr_boxes']) == len(q['omr_boxes'])
                  and abs(p['write_box'][0] - x) < .025 and abs(p['write_box'][2] - r) < .025]
-        if peers or (len(q['omr_boxes']) >= 3 and y > .21):
+        # 去掉深色内核会把示例左侧的实心块也挖空，孤立行用原图复核一次。
+        if peers or (len(q['omr_boxes']) >= 3 and y > .21 and not _is_sample_group(gray, q['omr_boxes'])):
             out.append(q)
-    return out
+    horizontal_pairs(gray, groups, out)
+    return restore_rows(gray, out)
 
 
 def _support(rows, other):
@@ -94,7 +101,7 @@ def _align(reference, sample):
 
 
 def _number_box(gray, q):
-    """仅采信左边紧邻、确有数字形状和句点的印刷连通块，缺失时不给估算框。"""
+    """提取紧邻选项的数字候选，带点和不带点均交本机 OCR 核实。"""
     h, w = gray.shape
     x, y, r, b = _pixels(q['omr_boxes'][0], gray.shape)
     height = b - y
@@ -104,14 +111,17 @@ def _number_box(gray, q):
     ink = (gray[y:b, left:right] < 165).astype('uint8')
     parts = cv2.connectedComponentsWithStats(ink)[2][1:]
     parts = sorted((int(i), int(j), int(i+a), int(j+d)) for i,j,a,d,n in parts if n >= 3)
-    if not 2 <= len(parts) <= 4:
+    if not 1 <= len(parts) <= 4:
         return None
     dot = parts[-1]
-    if not (dot[1] > height*.48 and max(dot[2]-dot[0], dot[3]-dot[1]) < height*.24):
+    has_dot = dot[1] > height*.48 and max(dot[2]-dot[0], dot[3]-dot[1]) < height*.24
+    digits = parts[:-1] if has_dot else parts
+    if not 1 <= len(digits) <= 3:
         return None
-    for idx, (i,j,u,v) in enumerate(parts[:-1]):
-        if not (.36*height <= v-j <= .9*height and u-i < .61*height
-                and 0 <= parts[idx+1][0]-u < .33*height and abs(v-dot[3]) < .2*height):
+    for idx, (i,j,u,v) in enumerate(digits):
+        if not (.36*height <= v-j <= .96*height and u-i < .68*height
+                and (idx+1 == len(parts) or 0 <= parts[idx+1][0]-u < .33*height)
+                and abs(v-dot[3]) < .2*height):
             return None
     return [round(a / dim, 6) for a, dim in (
         (left + parts[0][0], w), (y + min(p[1] for p in parts), h),
@@ -122,13 +132,26 @@ def _printed_rows(gray, bubbles):
     """仅在本机已有模型时读取印刷题号。临时 OCR 行（可能包含学生信息）不存入项目。"""
     from core.auto_layout import ocr_rows
     from core.ocr_setup import find_local_models
+    for q in bubbles:
+        number = _number_box(gray, q)
+        if number:
+            q['number_bbox'] = number
+    words = []
+    scratch = None
     try:
-        if len(find_local_models()) < 3:
-            return []
-        image = gray.copy()
-        image[:int(len(image)*.10)] = 255
-        scratch = encode(image)
-        words = ocr_rows(scratch)
+        if len(find_local_models()) >= 3:
+            image = gray.copy()
+            image[:int(len(image)*.10)] = 255
+            scratch = encode(image)
+            words = recover_headings(gray, ocr_rows(scratch))
+    except (OSError, ImportError, ValueError, cv2.error):
+        scratch = None
+    bind_bubbles(gray, bubbles, words, read_crops=scratch is not None)
+    bind_sections(bubbles, words)
+    for q in bubbles:
+        if _section_is_multi_choice(q['write_box'][1], words):
+            q['type'] = '涂卡多选'
+    try:
         numbers = [w for w in words if w['score'] >= .90 and valid_box(w['box'])
                    and re.fullmatch(r'\s*\d{1,3}[.．、)）]?\s*', w['text'])]
         if not numbers:
@@ -138,7 +161,7 @@ def _printed_rows(gray, bubbles):
     except (OSError, ImportError, ValueError, cv2.error):
         return []
     written = []
-    for q in bubbles + extra:
+    for q in extra:
         box = q['write_box']
         if not q.get('omr_boxes') and (box[1] < .14 or any(
                 _overlap_box(box, other['write_box']) > .10 for other in bubbles + written)):
@@ -148,10 +171,8 @@ def _printed_rows(gray, bubbles):
             continue
         q['_printed_number'] = num
         q.setdefault('number_bbox', nbox)
-        if not q.get('omr_boxes'):
-            written.append(q)
-        elif _section_is_multi_choice(box[1], words):
-            q['type'] = '涂卡多选'
+        written.append(q)
+    bind_sections(written, words)
     return written
 
 
@@ -162,21 +183,7 @@ def _clean(rgb, gray, questions):
     cut = max(0, round(min(.28, top - .01) * h))
     rgb[:cut, round(.08*w):round(.92*w)] = 255
     rgb[round(.12*h):cut] = 255
-    for q in questions:
-        for cell in q.get('omr_boxes', []):
-            x, y, r, b = _pixels(cell, rgb.shape)
-            i, j, u, v = _pixels(cell, gray.shape)
-            pad = max(1, round(min(r-x, b-y)*.10))
-            inside = rgb[y+pad:b-pad, x+pad:r-pad]
-            if not inside.size:
-                continue
-            # 只在选项内部取对齐样本的亮部。不同卷未涂的同一格可以显露印刷字母。
-            patch = cv2.resize(gray[j:v, i:u], (r-x, b-y))[pad:-pad, pad:-pad]
-            if (patch < 190).mean() > .45:
-                # 单份或全班同涂时无从恢复原字，保留可见边界和空白内区。
-                inside[:] = 255
-            elif (cv2.cvtColor(inside, cv2.COLOR_RGB2GRAY) < 190).mean() > .35:
-                inside[:] = patch[:, :, None]
+    clear_fills(rgb, gray, questions)
 
 
 def _side(pages, side, progress):
@@ -209,9 +216,7 @@ def _side(pages, side, progress):
     incompatible = False
     if count > 1:
         combined = _layout(light)
-        if (len(combined), sum(len(q['omr_boxes']) for q in combined)) > (
-                len(rows), sum(len(q['omr_boxes']) for q in rows)):
-            rows = combined
+        rows = merge_rows(rows, combined)
     elif sum(bool(qs) for _, _, qs in candidates) > 1 and not any(
             _support(rows, other) for _, _, other in candidates if rows is not other):
         # 多张均有格但互相无法定位，宁可让教师手调，也不随意选择一套题框。
@@ -225,12 +230,6 @@ def _side(pages, side, progress):
     template = encode(rgb, f'学生卡定位模板第 {side} 面')
     template.update({k:deepcopy(page[k]) for k in _MEASUREMENTS if k in page})
     template['student_card_template'] = True
-    for q in rows:
-        if not q.get('omr_boxes'):
-            continue
-        number = _number_box(light, q)
-        if number:
-            q['number_bbox'] = number
     progress(f'第 {side} 面采用 {count} 份样本，检出 {len(rows)} 道题。请核对题号和选项，漏检可手动补框。')
     return template, rows
 
@@ -248,17 +247,4 @@ def build_student_card_layout(pages, duplex, progress=lambda message: None):
         for q in rows:
             q['page'] = side
             questions.append(q)
-    # 有重号或缺号时不要把读到的少数题号提前排序，保留整套原位置供老师核对。
-    numbers = [q.pop('_printed_number', None) for q in questions]
-    if all(numbers) and len(set(numbers)) == len(questions):
-        numbered = sorted(zip(numbers, questions), key=lambda pair: pair[0])
-    else:
-        numbered = list(enumerate(questions, 1))
-    questions = []
-    for number, q in numbered:
-        label = str(number)
-        title = '/'.join(q.get('option_letters', [])) or q['type']
-        q.update(id=f"P{q['page']}:P{q['page']}-Q{label}", label=label, prompt=f'第 {label} 题（{title}）',
-                 answer='', rubric='', confirmed=False, needs_context=True, layout_confirmed=False)
-        questions.append(q)
-    return templates, seed_layout(questions)
+    return templates, seed_layout(number_candidates(questions))

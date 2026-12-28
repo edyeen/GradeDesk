@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { scanHint } from '../hanvon';
+import { cardNumberSummary, numberAction, redetectRequest } from '../cardNumbers';
 import { cardAction, cardAnswerFile, cardLabels, cardPaperImport, isCardPaper, type CardChoice } from '../cardAnswerSource';
 import { api, mediaUrl, pickOpenFiles, pickSaveFile, singleScanSources, subscribeTask, type ScanMode } from '../api';
 import {
@@ -55,6 +56,23 @@ export function Step1SetupView({
   const studentCard = !!setup?.student_card_template;
   const questionCount = setup?.card_question_count ?? state.project.counts.questions;
   const needsBoxes = studentCard && (!questionCount || !setup?.has_questions);
+  const [numberCheck, setNumberCheck] = useState<{
+    setup: SetupState; summary: ReturnType<typeof cardNumberSummary> | null; token?: string;
+  } | null>(null);
+  const summary = numberCheck?.setup === setup ? numberCheck.summary : undefined;
+  const numberMode = studentCard && !needsBoxes ? numberAction(selected, summary) : 'match';
+  const requireFullCheck = studentCard && summary?.pending !== 0;
+  const waitForNumbers = numberMode === 'blocked' || numberMode === 'loading';
+  useEffect(() => {
+    if (!setup || !studentCard || needsBoxes) return;
+    let active = true;
+    void api.getQuestions().then(questions => {
+      if (active) setNumberCheck({ setup, summary: cardNumberSummary(questions.items), token: questions.layout_token });
+    }).catch(() => {
+      if (active) setNumberCheck({ setup, summary: null });
+    });
+    return () => { active = false; };
+  }, [setup, studentCard, needsBoxes]);
   const action = cardAction(selected, file, !!setup?.has_questions);
   const paperSelected = isCardPaper(selected);
   const hasPaper = setup?.context.some(page => !!page.card_paper);
@@ -68,6 +86,7 @@ export function Step1SetupView({
   const source = paperSource(setup);
   const sourceLabel = setup?.card_mode ? '空白卡' : paperSources.find((item) => item.id === source)!.label;
   const unavailable = !setup || busy || !!task || savingSource;
+  const redetect = redetectRequest(summary, numberCheck?.token, state.project.counts.runs, unavailable);
   const templateCount = setup?.blank.length ?? 0;
   const allowAppend = canAppend(setup);
 
@@ -215,7 +234,7 @@ export function Step1SetupView({
         setExpectedText('');
         if (showCardStack) {
           setCardStack(false);
-          onNotify(`已导入 ${res.count} 份学生卡，含第一份。${warning ? '请先核对份数和进纸情况。' : '请核对题号与题框，再提供答案。'}`);
+          onNotify(`已导入 ${res.count} 份学生卡，含第一份。${warning ? '请核对份数和进纸情况。' : ''}`);
         } else {
           onNotify(warning ? '已导入学生卷，请先核对份数和进纸情况。' : '已导入 ' + res.count + ' 份学生卷，请识别题目并核对答案。');
         }
@@ -380,7 +399,7 @@ export function Step1SetupView({
   }
 
   async function handleSaveOptions(next: { card_mode?:boolean; pasted?:string; source?: PaperSource; instructions?: string; paper?: [number, number] }) {
-    if (studentCard && (next.card_mode !== undefined || next.source || (needsBoxes && next.pasted))) return;
+    if (studentCard && (next.card_mode !== undefined || next.source || ((needsBoxes || requireFullCheck) && next.pasted))) return;
     if (next.card_mode === false && setup?.card_mode && hasPaper) {
       setError('当前已导入答题卡对应试题。请先移除对应试题页或新建作业，再切换普通练习。');
       return;
@@ -406,10 +425,39 @@ export function Step1SetupView({
     }
   }
 
+  async function handleRedetect() {
+    if (!redetect || !window.confirm('用已导入的原卡重新识别题号和题框？会替换自动定位结果，保留原卡和试题。')) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.redetectCard(redetect);
+      setNumberCheck(null);
+      onStateChange(res.state);
+      setActiveTab('blank');
+      setSelectedIndex(0);
+      setImgVersion(v => v + 1);
+      await load();
+      onNotify(`重新定位完成，共 ${res.questions.items.length} 题。`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleAnalyze() {
-    if (unavailable || needsBoxes || (studentCard && !setup?.card_mode) || (setup?.card_mode && !action.enabled)) return;
+    if (unavailable || needsBoxes || waitForNumbers || (studentCard && !setup?.card_mode) || (setup?.card_mode && !action.enabled)) return;
     if (!setup || setup.blank.length === 0) {
       setError(`请先导入${sourceLabel}。`);
+      return;
+    }
+    if (numberMode === 'legacy' && redetect) {
+      await handleRedetect();
+      return;
+    }
+    if (numberMode === 'review' || numberMode === 'legacy') {
+      onNotify(summary ? '剩余题目请先核号。' : '请先检查题号。');
+      onGoStep(1);
       return;
     }
     if (!state.model_configured) {
@@ -423,12 +471,16 @@ export function Step1SetupView({
     try {
       const started = await api.startAnalyze(solve ? { instructions } : { instructions, ...answerOptions(source) });
       setTask(started);
-      const finalSnap = await subscribeTask<{ question_count?: number }>(started.id, (snap) => setTask(snap));
+      const finalSnap = await subscribeTask<{ question_count?: number; matched_count?: number; pending_count?: number }>(started.id, (snap) => setTask(snap));
       if (finalSnap.status === 'done') {
         const fresh = await api.projectState();
         onStateChange(fresh);
         await load();
-        onNotify(solve ? '已完成匹配，已有答案保持不变。请逐题核对新答案与题框。'
+        const result = finalSnap.result;
+        onNotify(result?.matched_count != null
+          ? `已匹配 ${result.matched_count} 题${result.pending_count ? ' · 待核号 ' + result.pending_count + ' 题' : ''}`
+          : numberMode === 'partial' ? '已跳过待核号题，核号后可继续匹配。'
+          : solve ? '匹配完成，请核对答案。'
           : `识别完成，共提取 ${finalSnap.result?.question_count ?? fresh.project.counts.questions} 道题`);
         onGoStep(1);
       } else if (finalSnap.status === 'error') {
@@ -469,8 +521,8 @@ export function Step1SetupView({
       </fieldset>
     </fieldset>
   );
-  const cardPrivacy = <p className="rounded-lg bg-amber-50 p-2 text-xs leading-5 text-amber-900">
-    底图可能残留姓名或笔迹，请勿公开。第 5 步可用至少 5 份已对齐的卡合成讲评底图，请逐页检查。
+  const cardPrivacy = <p className="text-xs text-amber-900">
+    底图可能含姓名、笔迹，请勿公开。讲评前逐页检查。
   </p>;
   const newProject = <button disabled={unavailable} onClick={async () => {
     setBusy(true);
@@ -488,11 +540,9 @@ export function Step1SetupView({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         <div>
           <h1 className="text-base font-bold text-slate-900">1 · 导入试题与参考答案</h1>
-          <p className="mt-1 text-sm text-slate-500">
-            {cardFlow ? '学生卡用于定位，参考答案另行提供。第一份也参加批改。'
-              : setup?.card_mode ? '可用空白卡或整叠学生卡定位题框，再提供答案。'
-              : showStack ? '先选第一份来源和单双面，再导入全班作业。' : '选择试卷来源，导入后用 AI 识别题目与答案。'}
-          </p>
+          {!setup?.card_mode && <p className="mt-1 text-sm text-slate-500">
+            {showStack ? '先选第一份来源和单双面，再导入全班作业。' : '选择试卷来源，导入后用 AI 识别题目与答案。'}
+          </p>}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -512,7 +562,7 @@ export function Step1SetupView({
                 : '未配置（点击设置）'}
             </span>
           </button>
-          {state.project.counts.questions > 0 && (
+          {!studentCard && state.project.counts.questions > 0 && (
             <button
               type="button"
               onClick={() => onGoStep(1)}
@@ -524,12 +574,15 @@ export function Step1SetupView({
           )}
           {(!setup?.card_mode || selected !== 'paste') && <button
             type="button"
-            disabled={unavailable || !setup?.blank.length || needsBoxes || (setup.card_mode && !action.enabled)}
+            disabled={unavailable || !setup?.blank.length || needsBoxes || waitForNumbers || (setup.card_mode && !action.enabled)}
             onClick={() => void handleAnalyze()}
             className="inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-[#0F766E] disabled:opacity-50"
           >
             {task ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {task ? '正在处理…' : setup?.card_mode ? action.label : source === 'student' ? 'AI 忽略学生笔迹并解题' : 'AI 识别题目与答案'}
+            {task ? '正在处理…' : numberMode === 'loading' ? '正在检查题号…'
+              : numberMode === 'legacy' && redetect ? '先重新定位'
+              : numberMode === 'legacy' || numberMode === 'review' ? '去核号'
+              : setup?.card_mode ? action.label : source === 'student' ? 'AI 忽略学生笔迹并解题' : 'AI 识别题目与答案'}
           </button>}
         </div>
       </div>
@@ -609,21 +662,24 @@ export function Step1SetupView({
               </select></label>
               <button className="text-teal-700" onClick={()=>void changeSubject()}>导入规则包</button>
             </fieldset>}
-            {webScanHint && <p className="mb-3 rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">{webScanHint}</p>}
+            {webScanHint && !studentCard && <p className="mb-3 rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">{webScanHint}</p>}
             {setup?.card_mode ? <div className="space-y-3 text-sm text-slate-700 [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-2 [&_button]:py-1.5 [&_button]:text-teal-800 [&_button:disabled]:opacity-40">
               <fieldset disabled={unavailable} className="min-w-0 space-y-2">
-                <legend className="font-semibold">① {studentCard ? '学生卡定位底图' : '准备答题卡'}{templateCount > 0 && ` · ${templateCount} 页`}</legend>
+                <legend className="w-full">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="font-semibold">① {studentCard ? '学生卡定位底图' : '准备答题卡'}{templateCount > 0 && ` · ${templateCount} 页`}</span>
+                    {studentCard && <span className="text-xs">{newProject}</span>}
+                  </div>
+                </legend>
                 {studentCard ? <>
-                  <p className="text-xs leading-5">学生卡已进入第 3 步，含第一份，无需重复导入。导入时仅定位题框，未读取学生答案。</p>
-                  <div className="rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">
-                    {needsBoxes ? '未定位到题框。请到第 2 步点「新增题目」，填写题号并框选答题区，再回来提供答案。'
-                      : `当前 ${questionCount} 题。印刷题号不完整时会按位置暂编号，请先核对题号、顺序和选项框。`}
-                    <button className="ml-1 bg-white" onClick={() => onGoStep(1)}>{needsBoxes ? '去第 2 步补框' : '核对题号和题框'}</button>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="mr-auto">{needsBoxes ? '未找到题框' : summary === undefined ? '正在检查题号…' : !summary ? '请检查题号'
+                      : `${questionCount} 题${summary.pending ? ' · 待核号 ' + summary.pending : ''}`}</span>
+                    {!!summary?.pending && <button className="!border-0 !px-0 underline underline-offset-2"
+                      disabled={!redetect} onClick={() => void handleRedetect()}>重新定位</button>}
+                    <button onClick={() => onGoStep(1)}>{needsBoxes ? '去第 2 步补框' : requireFullCheck ? '去核号' : '第 2 步核对'}</button>
                   </div>
                   {cardPrivacy}
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
-                    底图已锁定，不能另存为空白模板。{newProject}
-                  </div>
                 </> : <>
                   <div className="flex flex-wrap gap-1.5 text-xs">
                     <button aria-pressed={!showCardStack} className="aria-pressed:bg-teal-100"
@@ -645,7 +701,7 @@ export function Step1SetupView({
                 </>}
               </fieldset>
               <fieldset disabled={!templateCount || unavailable} className="min-w-0 space-y-2 border-t border-slate-100 pt-2">
-                <legend className="font-semibold">② 提供答案 · 四选一</legend>
+                <legend className="font-semibold">② 提供答案</legend>
                 <div className="grid grid-cols-2 gap-1.5 text-xs">
                   {(['demo', 'key', 'paste', 'paper'] as const).map(option => (
                     <button type="button" key={option} aria-pressed={option === 'paper' ? paperSelected : option === selected}
@@ -666,7 +722,7 @@ export function Step1SetupView({
                 {file && file.source !== 'mixed' && file.source !== selected && selected !== 'paste' &&
                   <p className="text-xs text-amber-800">请选择新文件或扫描，确认替换后才能使用此来源。</p>}
                 {selected === 'demo' && <>
-                  <p className="text-xs leading-5">示范卡须填好答案，版式和页序与{studentCard ? '学生卡' : '空白卡'}一致。</p>
+                  <p className="text-xs">请用同版、同页序的已填示范卡。{requireFullCheck && '先核号再识别。'}</p>
                   <div className="flex flex-wrap gap-2">
                     <button onClick={()=>void handleImport('context',{answerKey:true,demo:true})}>导入教师示范卡</button>
                     {scanButtons('demo')}
@@ -676,7 +732,7 @@ export function Step1SetupView({
                 {selected === 'key' && <button onClick={()=>void handleImport('context',{answerKey:true})}>导入电子答案 PDF / 图片</button>}
                 {selected === 'paste' && <>
                   <textarea value={pasted} onChange={e=>setPasted(e.target.value)} placeholder="粘贴答案，例如 1-5 ECABD" className="w-full rounded-lg border border-slate-200 p-2"/>
-                  <button disabled={needsBoxes||!setup.has_questions||!pasted.trim()} onClick={()=>void handleSaveOptions({pasted})}>填入答案并核对</button>
+                  <button disabled={needsBoxes||requireFullCheck||!setup.has_questions||!pasted.trim()} onClick={()=>void handleSaveOptions({pasted})}>{requireFullCheck ? '核号后填入答案' : '填入答案并核对'}</button>
                 </>}
                 {paperSelected && <>
                   <div className="flex flex-wrap gap-x-4 gap-y-1">
@@ -688,9 +744,7 @@ export function Step1SetupView({
                       </label>
                     ))}
                   </div>
-                  <p className="text-xs leading-5">导入一份完整原卷，页数可与卡不同。Word 请先导出 PDF。
-                    {selected === 'student' && <strong className="block text-amber-800">请先遮住姓名、学号等信息。原图会保留学生笔迹。</strong>}
-                  </p>
+                  {selected === 'student' && <p className="text-xs text-amber-800">请遮住姓名、学号。原图保留笔迹。</p>}
                   <div className="flex flex-wrap gap-1.5 text-xs">
                     <button onClick={() => void handleImport('context', { cardPaper: selected })}>导入试题 PDF / 图片</button>
                     {(['feeder', 'feeder_duplex'] as const).map(scanMode =>
@@ -698,22 +752,20 @@ export function Step1SetupView({
                         输稿器{scanMode === 'feeder' ? '单面' : '双面'}扫描
                       </button>)}
                   </div>
-                  <p className="rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">
-                    导入不调用模型。点击上方「AI 解题并匹配答题卡」后，试题图片会发给所选模型，要求它忽略笔迹、独立解题。只补空题，已有答案和已确认题目保持不变。请到第 2 步逐题核对。
-                  </p>
                 </>}
+                {selected !== 'paste' && <p className="text-xs leading-5 text-slate-600">
+                  {paperSelected ? '点击解题才会将试题图片发给所选模型，按印刷题独立解题。' : '点击识别才会将答案图片发给所选模型。'}
+                  {numberMode === 'partial' && '待核号题留空。'}
+                </p>}
+                {studentCard && webScanHint && (paperSelected || selected === 'demo') &&
+                  <details className="text-xs text-slate-600"><summary className="cursor-pointer">扫描纸型 · {paperMatched ?? state.project.paper.join(' × ') + ' mm'}</summary>{webScanHint}</details>}
                 {!studentCard && templateCount > 0 && !setup.has_questions && (paperSelected || selected === 'paste') &&
                   <div className="text-xs leading-5 text-amber-800">
                     空白卡尚无题框，请先到第 2 步新增题目、校对题号与题框，再返回此处。
                     <button onClick={() => onGoStep(1)}>去校对题框</button>
                   </div>}
               </fieldset>
-              {cardFlow ? <>
-                <h2 className="font-semibold">③ 核对后试批</h2>
-                <p className="text-xs leading-5">第 2 步确认题框和答案后，到第 3 步核对份数、页序和配对，先试批一份。</p>
-              </> : <>
-              <h2 className="font-semibold">③ 确认后再导入学生卡</h2>
-              <p className="text-xs leading-5">到第 2 步检查答案、确认全部题框。再到第 3 步按顺序扫描或导入整班学生卡，先试批一份。下次用同版卡可打开已保存的模板。</p>
+              {!cardFlow && <>
                 <button disabled={busy||!setup.has_questions} onClick={async()=>{try{const path=await pickSaveFile('保存已确认的模板','答题卡模板.gradedesk.json',['json']);if(path){await api.saveCardTemplate(path);onNotify('答题卡模板已保存')}}catch(e){setError((e as Error).message)}}}>保存已确认模板</button>
               </>}
             </div> : <>

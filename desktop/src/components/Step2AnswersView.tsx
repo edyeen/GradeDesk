@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api, mediaUrl, subscribeTask } from '../api';
+import { numberConfirmation, numberReason, pendingNumbers, questionTitle } from '../cardNumbers';
 import { boundedOffset, enclosedIds, marquee, origin, pagePoint, toggleId, translated, type Point } from '../questionSelection';
 import { Modal } from './Modal';
 import type { BackendConfig, NormBox, QuestionItem, QuestionsState, WorkspaceState } from '../types';
@@ -31,6 +32,7 @@ interface Step2AnswersViewProps {
 
 type ToolMode = 'select' | 'batch' | 'draw_write' | 'draw_number';
 type BatchAction = 'move' | 'delete' | 'undo';
+type QuestionFilter = 'all' | 'pending' | 'context' | 'numbers';
 
 export function Step2AnswersView({
   backend,
@@ -42,7 +44,8 @@ export function Step2AnswersView({
   const [data, setData] = useState<QuestionsState | null>(null);
   const [selectedId, setSelectedId] = useState<string>('');
   const [page, setPage] = useState(1);
-  const [filter, setFilter] = useState<'all' | 'pending' | 'context'>('all');
+  const [filter, setFilter] = useState<QuestionFilter>('all');
+  const [reviewedNumbers, setReviewedNumbers] = useState(false);
   const [search, setSearch] = useState('');
   const [tool, setTool] = useState<ToolMode>('select');
   const batchMode = tool === 'batch';
@@ -72,6 +75,8 @@ export function Step2AnswersView({
 
   useEffect(() => {
     setPicked([]); setOffset(origin); setArea(null); setUndo(null);
+    setReviewedNumbers(false);
+    setFilter(prev => prev === 'numbers' ? 'all' : prev);
     setConfirmAction(null); setTool('select'); gesture.current = null;
   }, [state.project.id]);
 
@@ -83,7 +88,7 @@ export function Step2AnswersView({
       setSelectedId((prev) => {
         const wanted = keepId ?? prev;
         if (wanted && res.items.some((q) => q.id === wanted)) return wanted;
-        return res.items[0]?.id ?? '';
+        return pendingNumbers(res.items)[0]?.id ?? res.items[0]?.id ?? '';
       });
     } catch (e) {
       setError((e as Error).message);
@@ -99,6 +104,15 @@ export function Step2AnswersView({
     [data, selectedId],
   );
   const dirtyDraft = !!draft && !!selected && draft.id === selected.id && JSON.stringify(draft) !== JSON.stringify(selected);
+  const numberCount = useMemo(() => pendingNumbers(data?.items ?? []).length, [data]);
+  const needsNumbers = numberCount > 0;
+  const canReturnForAnswers = reviewedNumbers || data?.items.some(q => !!q.card_number_source);
+  const editing = saving || dirtyDraft || moved || !!drawStart || !!area || !!confirmAction;
+  const numberRequest = numberConfirmation(data, editing);
+
+  useEffect(() => {
+    if (!needsNumbers && filter === 'numbers') setFilter('all');
+  }, [needsNumbers, filter]);
 
   useEffect(() => {
     if (selected) {
@@ -115,8 +129,9 @@ export function Step2AnswersView({
     return data.items.filter((q) => {
       if (filter === 'pending' && q.confirmed) return false;
       if (filter === 'context' && !q.needs_context) return false;
+      if (filter === 'numbers' && !q.card_number_pending) return false;
       if (kw) {
-        const hay = `${q.label} ${q.id} ${q.prompt ?? ''} ${q.answer ?? ''}`.toLowerCase();
+        const hay = `${questionTitle(q)} ${q.id} ${q.prompt ?? ''} ${q.answer ?? ''}`.toLowerCase();
         if (!hay.includes(kw)) return false;
       }
       return true;
@@ -218,7 +233,7 @@ export function Step2AnswersView({
   }
 
   async function regradeOne(batch: NonNullable<QuestionsState['regrade_batches']>[number], q: QuestionItem) {
-    if(!window.confirm(`只重批「${batch.name}」中答案已改的「${q.label}」？保留教师手动判分。模型调用可能计费。`))return;
+    if(!window.confirm(`只重批「${batch.name}」中答案已改的「${questionTitle(q)}」？保留教师手动判分。模型调用可能计费。`))return;
     setSaving(true);setError(null);
     try {
       const started=await api.startGradeBatch(batch.id,{mode:batch.mode,question_id:q.id,preserve_teacher:true});
@@ -232,7 +247,7 @@ export function Step2AnswersView({
   }
 
   async function handleSaveQuestion(confirmNow: boolean) {
-    if (!draft) return;
+    if (!draft || (confirmNow && needsNumbers)) return;
     setSaving(true);
     setError(null);
     try {
@@ -250,7 +265,7 @@ export function Step2AnswersView({
       });
       setData(res.questions);
       onStateChange(res.state);
-      onNotify(confirmNow ? `已确认题目「${draft.label || draft.id}」` : '已保存题目修改');
+      onNotify(confirmNow ? `已确认题目「${questionTitle(draft)}」` : '已保存题目修改');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -290,7 +305,31 @@ export function Step2AnswersView({
     }
   }
 
+  async function handleConfirmNumbers() {
+    if (!data || !numberRequest || gesture.current) return;
+    if (!window.confirm(`确认整卡 ${data.items.length} 题的分组和题号？含筛选外的题目。\n请排除填涂示例，检查漏题、错号和同组重号。不同组可同号。\n仅确认题号，答案和题框另行确认。`)) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await api.confirmCardNumbers(numberRequest);
+      setData(res.questions);
+      onStateChange(res.state);
+      setUndo(null);
+      if (!pendingNumbers(res.questions.items).length) {
+        setReviewedNumbers(true);
+        setSearch('');
+        setFilter('all');
+        onNotify('题号已核对，可继续匹配。');
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleBulkConfirm() {
+    if (needsNumbers) return;
     setSaving(true);
     setError(null);
     try {
@@ -306,6 +345,7 @@ export function Step2AnswersView({
   }
 
   async function handleApproveLayout() {
+    if (needsNumbers) return;
     setSaving(true);
     setError(null);
     try {
@@ -366,7 +406,7 @@ export function Step2AnswersView({
       const res = await api.updateQuestion(selected.id, { page, [field]: box, sync_marks_only: sync });
       setData(res.questions);
       onStateChange(res.state);
-      onNotify(sync ? `已同步「${selected.label || selected.id}」的批注位置，原判分保留，请重新导出 PDF` : `已更新「${selected.label || selected.id}」的${field === 'write_box' ? '书写框' : '题号框'}`);
+      onNotify(sync ? `已同步「${questionTitle(selected)}」的批注位置，原判分保留，请重新导出 PDF` : `已更新「${questionTitle(selected)}」的${field === 'write_box' ? '书写框' : '题号框'}`);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -421,7 +461,7 @@ export function Step2AnswersView({
           </button>
           <button
             type="button"
-            disabled={saving || dirtyDraft || moved || totalCount === 0}
+            disabled={needsNumbers || saving || dirtyDraft || moved || totalCount === 0}
             onClick={() => void handleBulkConfirm()}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -430,7 +470,7 @@ export function Step2AnswersView({
           </button>
           <button
             type="button"
-            disabled={saving || dirtyDraft || moved || totalCount === 0}
+            disabled={needsNumbers || saving || dirtyDraft || moved || totalCount === 0}
             onClick={() => void handleApproveLayout()}
             className="inline-flex items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
           >
@@ -440,7 +480,7 @@ export function Step2AnswersView({
           <button
             type="button"
             onClick={() => onGoStep(2)}
-            disabled={saving || dirtyDraft || moved}
+            disabled={needsNumbers || saving || dirtyDraft || moved}
             className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
           >
             第 3 步批改
@@ -449,11 +489,26 @@ export function Step2AnswersView({
         </div>
       </div>
 
+      {(needsNumbers || canReturnForAnswers) && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 py-1.5 text-xs">
+          <span className="mr-auto">已填答案 {data?.items.filter(q => q.answer?.trim()).length} / {totalCount}
+            {needsNumbers && <strong className="ml-3 text-amber-800">待核号 {numberCount} 题 · 不同组可同号</strong>}
+          </span>
+          {needsNumbers && <button type="button" disabled={!numberRequest} onClick={() => void handleConfirmNumbers()}
+            className="rounded-lg bg-amber-800 px-3 py-1.5 font-semibold text-white disabled:opacity-40">
+            确认已逐项核对题号
+          </button>}
+          <button type="button" disabled={editing} onClick={() => onGoStep(0)}
+            className="rounded-lg bg-teal-700 px-3 py-1.5 font-medium text-white disabled:opacity-40">
+            回第 1 步匹配答案
+          </button>
+        </div>
+      )}
       {error && (
         <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
       )}
       {dirtyDraft && <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
-        此题有未保存的修改。请先保存草稿再切换题目或调整题框。
+        请先保存草稿。
         <button type="button" className="ml-3 underline" disabled={saving} onClick={() => setDraft(selected)}>放弃本次修改</button>
       </div>}
       <Modal open={!!confirmAction} onClose={() => setConfirmAction(null)}
@@ -469,7 +524,7 @@ export function Step2AnswersView({
           ? '所选题目、参考答案、评分规则和关联题框将一起删除。其余题目保留，删除后请重新确认题框。'
           : '所有批次中这些题目的自动批注将随题框移动。保留判分、教师改判和手动移动的批注，不重新识别作答。请重新确认题框并导出受影响的 PDF。'}</p>
         <ul className="mt-3 space-y-1 text-sm">{targets.map(q => <li key={q.id} className="break-all">
-          第 {q.page} 面 · {q.label}（{q.id}）
+          第 {q.page} 面 · {questionTitle(q)}
         </li>)}</ul>
       </Modal>
 
@@ -482,19 +537,20 @@ export function Step2AnswersView({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索题号或答案…"
+              placeholder="搜索题组、题号或答案"
               className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs outline-none focus:border-teal-500 focus:bg-white"
             />
-            <div className="flex gap-1">
+            <div className={needsNumbers ? 'grid grid-cols-2 gap-1' : 'flex gap-1'}>
               {[
                 ['all', '全部'],
                 ['pending', '未确认'],
                 ['context', '缺资料'],
+                ...(needsNumbers ? [['numbers', '待核号']] : []),
               ].map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
-                  onClick={() => setFilter(key as 'all' | 'pending' | 'context')}
+                  onClick={() => setFilter(key as QuestionFilter)}
                   className={`flex-1 rounded-md py-1 text-[11px] font-medium transition ${
                     filter === key ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
@@ -520,29 +576,30 @@ export function Step2AnswersView({
                     onClick={() => choose(q)}
                     disabled={saving || moved || dirtyDraft || (batchMode && q.page !== page)}
                     aria-pressed={active}
-                    className={`flex w-full flex-col rounded-xl border px-3 py-2 text-left transition disabled:opacity-60 ${
+                    className={`flex w-full flex-col rounded-lg border px-2 py-1.5 text-left transition disabled:opacity-60 ${
                       active
                         ? 'border-teal-500 bg-teal-50/70 shadow-2xs'
                         : 'border-transparent hover:bg-slate-50'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-semibold text-slate-900">
-                        {q.label || q.id}
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <span className="break-all text-xs font-semibold text-slate-900">
+                        {questionTitle(q)}
                       </span>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <span className="font-mono text-[10px] text-slate-400">P{q.page || 1}</span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {(data?.blank_count ?? 0) > 1 && <span className="text-[10px] text-slate-400">P{q.page || 1}</span>}
                         {q.confirmed ? (
                           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                        ) : q.needs_context ? (
+                        ) : q.card_number_pending || (q.card_number_source && !q.answer?.trim()) ? null : q.needs_context ? (
                           <AlertTriangle className="h-3.5 w-3.5 text-red-500" />
                         ) : (
                           <span className="h-2 w-2 rounded-full bg-amber-400" />
                         )}
                       </div>
                     </div>
-                    <div className="mt-1 truncate text-[11px] text-slate-500">
-                      {q.answer || '（未填参考答案）'}
+                    <div className="w-full truncate text-[11px] leading-4 text-slate-500">
+                      {q.card_number_pending && <span className="mr-1 font-medium text-amber-800" title={numberReason(q)}>待核号</span>}
+                      {q.answer || (!q.card_number_pending && '未填答案')}
                     </div>
                   </button>
                 );
@@ -763,6 +820,8 @@ export function Step2AnswersView({
                     return (
                       <button
                         key={`tag-${q.id}`}
+                        title={questionTitle(q)}
+                        aria-label={questionTitle(q)}
                         type="button"
                         data-question={q.id}
                         onClick={e => { if (!batchMode || e.detail === 0) choose(q); }}
@@ -776,7 +835,7 @@ export function Step2AnswersView({
                             : 'z-10 bg-slate-800/75 text-white hover:bg-[#0D9488]'
                         } ${batchMode && isSel ? 'cursor-move' : tool !== 'select' && !batchMode ? 'pointer-events-none' : ''}`}
                       >
-                        {q.label || q.id}
+                        {q.label || '待编号'}
                       </button>
                     );
                   })}
@@ -799,7 +858,7 @@ export function Step2AnswersView({
                 <p className="leading-5">从空白处拖框，覆盖书写框或题号框中心即可选中。点题框或左侧列表可增减选择。拖动已选题框可整体移动。</p>
                 <div className="flex flex-wrap gap-1">
                   {chosen.map(q => <button key={q.id} disabled={saving || moved} onClick={() => choose(q)}
-                    className="rounded bg-teal-50 px-2 py-1 text-teal-800">{q.label || q.id}{!moved && ' ×'}</button>)}
+                    className="rounded bg-teal-50 px-2 py-1 text-teal-800">{questionTitle(q)}{!moved && ' ×'}</button>)}
                 </div>
                 <div className="rounded-lg bg-slate-50 p-3">
                   <p className="mb-2 font-semibold">整体微调 · 每次 0.5 mm</p>
@@ -836,7 +895,7 @@ export function Step2AnswersView({
           ) : (
             <fieldset disabled={saving} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-3 pt-3 space-y-3.5 xl:px-4">
               <div className="flex items-center justify-between">
-                <span className="font-mono text-xs text-slate-400">ID: {draft.id}</span>
+                <span className="break-all text-sm font-semibold text-slate-800">{questionTitle(draft)}</span>
                 <button
                   type="button"
                   disabled={graded || dirtyDraft || saving}
@@ -849,6 +908,11 @@ export function Step2AnswersView({
                 </button>
               </div>
 
+              {draft.card_number_pending && (
+                <p className="break-words text-xs leading-5 text-amber-900">
+                  <strong>待核号 · </strong>{numberReason(draft)}
+                </p>
+              )}
               {(draft.context_note || draft.review_note) && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
                   {draft.context_note && <div>资料提示：{draft.context_note}</div>}
@@ -891,10 +955,11 @@ export function Step2AnswersView({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">所属大题</label>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">大题 · 任务</label>
                   <input
                     type="text"
                     value={draft.group ?? ''}
+                    placeholder="如 二·任务一"
                     onChange={(e) => setDraft({ ...draft, group: e.target.value })}
                     className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-sm outline-none focus:border-teal-500"
                   />
@@ -946,7 +1011,7 @@ export function Step2AnswersView({
               <div className="sticky bottom-0 mt-auto flex shrink-0 flex-col gap-2 border-t border-slate-100 bg-white py-2">
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || needsNumbers}
                   onClick={() => void handleSaveQuestion(true)}
                   className="w-full rounded-lg bg-[#0D9488] py-2 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
                 >
@@ -961,7 +1026,8 @@ export function Step2AnswersView({
                   type="button"
                   disabled={saving}
                   onClick={() => void handleSaveQuestion(false)}
-                  className="w-full rounded-lg border border-slate-200 bg-white py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  className={needsNumbers ? 'w-full rounded-lg bg-teal-700 py-2 text-xs font-medium text-white disabled:opacity-50'
+                    : 'w-full rounded-lg border border-slate-200 bg-white py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50'}
                 >
                   仅保存草稿
                 </button>

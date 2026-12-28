@@ -14,6 +14,7 @@ from core.answers import can_bulk_confirm, confirm_rubric
 from core.app_state import invalidate_print_jobs
 from core.api_pool import batch_budget, concurrency, parse_keys, parse_parallel_limit, route_batch_budget
 from core.auto_review import grade_with_review
+from core.card_layout import require_card_numbers
 from core.batching import (
     append_duplex_pdf,
     append_scan_pages,
@@ -197,6 +198,51 @@ def _has_batch_data(project):
 
 def _student_card(project):
     return any(page.get('student_card_template') for page in project.get('blank', []))
+
+
+def redetect_card(session, token):
+    from server.card_groups import redetect
+    redetect(session, token)
+    with session._lock:
+        return {'questions': get_questions_state(session), 'state': session.state_summary()}
+
+
+def confirm_card_numbers(session, token):
+    """Teacher confirms only the numbering on the currently visible layout."""
+    from core.card_paper import _key
+    with session._lock:
+        session._ensure_no_active_project_task('核对题号')
+        project = session.project
+        qs = project.get('questions', [])
+        if not _student_card(project) or not project.get('card_mode') or project.get('runs'):
+            raise ValueError('仅在未批改的学生整叠答题卡中核对题号。')
+        if not token or token != layout_token(session):
+            raise ValueError('题框或题号已变化，请刷新后重新核对。')
+        if not any(q.get('card_number_pending') for q in qs):
+            raise ValueError('当前没有待核对的题号。')
+        seen = {}
+        for q in qs:
+            key = _key(q)
+            if not key or not int(key[1].split('(')[0]):
+                raise ValueError('请先把待核题号改成卡上实际印刷的题号，或删除多余的示例框。')
+            group, label = key
+            groups = seen.setdefault(label, set())
+            if group in groups or groups and (not group or '' in groups):
+                raise ValueError(f'第 {label} 题重复，请更正编号或补全不同的大题号。')
+            groups.add(group)
+        previous = project['questions']
+        reviewed = copy.deepcopy(previous)
+        for q in reviewed:
+            if q.pop('card_number_pending', False):
+                q.pop('card_number_note', None)
+                q['card_number_source'] = 'teacher'
+        project['questions'] = reviewed
+        try:
+            _checkpoint(session)
+        except Exception:
+            project['questions'] = previous
+            raise
+        return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
 
 def get_setup_state(session):
@@ -409,6 +455,8 @@ def update_setup_options(session, *, teacher_answers: bool | None = None, studen
             raise ValueError('学生整叠卡仅用于答题卡定位，切换模式请新建作业。')
         if card_mode is not None or pasted is not None:
             session._ensure_no_active_project_task('设置题型')
+            if pasted is not None:
+                require_card_numbers(session.project.get('questions', []))
             if session.project.get('runs'):raise ValueError('已有批改结果，请另建作业后修改模式或答案。')
             if card_mode is not None:
                 if not card_mode and any(p.get('card_paper') for p in session.project.get('context', [])):
@@ -461,13 +509,15 @@ def _start_card_source_task(session, tasks, instructions):
         raise ValueError('已有批改结果，请另建作业后再生成答案。')
     if not project.get('questions'):
         raise ValueError('尚未识别到答题卡题框，请先到第 2 步核对题号、补画题框。')
+    from server.card_groups import answer_targets, pending, restore_order
+    questions = copy.deepcopy(project['questions'])
+    targets = answer_targets(questions,mode)
     if all(q.get('confirmed') for q in project['questions']):
         raise ValueError('所有答案均已确认。AI 只补充空题，如需重新生成，请先清空相应题目的答案。')
 
     config = _answer_config(session)
     validate_connection(config, '试题识别模型')
     generation, pid = session.project_generation, project_id(project)
-    questions = copy.deepcopy(project['questions'])
     pages = copy.deepcopy(sources)
     note = str(project.get('teacher_instructions', '') if instructions is None else instructions)
     guide = note.strip() + subject_hint(project)
@@ -484,8 +534,10 @@ def _start_card_source_task(session, tasks, instructions):
                 obj = read_demo(config, questions, pages, records.append, report, cancel, note)
             else:
                 options = {'electronic_key': True} if mode == 'key' else {'student': mode == 'student'}
-                obj = solve_paper(config, copy.deepcopy(questions), pages, records.append,
+                obj = solve_paper(config, copy.deepcopy(targets), pages, records.append,
                                   report, cancel, guide, **options)
+                if obj is not None:
+                    obj = restore_order(obj, targets, questions)
         except Exception:
             if cancel.is_set():
                 return None
@@ -515,7 +567,10 @@ def _start_card_source_task(session, tasks, instructions):
                 project.update(previous)
                 session.dirty = dirty
                 raise
-            return {'question_count': len(questions)}
+            return {'question_count': len(questions),
+                    'matched_count': sum(bool(b.get('answer')) and not a.get('answer')
+                                         for a,b in zip(questions,obj['questions'])),
+                    'pending_count': sum(bool(pending(q)) for q in questions)}
 
     return _submit_project_task(session, tasks, 'analyze', work)
 
@@ -749,6 +804,9 @@ def add_question(session, payload: dict):
         }
         if valid_box(payload.get('number_bbox')):
             item['number_bbox'] = payload['number_bbox']
+        if _student_card(session.project) and not session.project.get('runs'):
+            item.update(card_number_source='pending', card_number_pending=True,
+                        card_number_note='新增题框，请核对印刷题号')
         validate_questions({'questions': [item]}, blank_count)
         if payload.get('confirm'):
             if item['needs_context'] or not item['answer'] or not item['rubric']:
@@ -847,6 +905,18 @@ def update_question(session, question_id: str, payload: dict):
                             region_changed = True
                 else:
                     raise ValueError(f'坐标框 {box_field} 格式无效。')
+        if (_student_card(session.project) and not session.project.get('runs')
+                and any(updated.get(k) != target.get(k) for k in ('label','group','page','number_bbox'))):
+            updated.update(card_number_pending=True, card_number_source='pending',
+                           card_number_note='题号已修改，请核对')
+            if updated.get('answer') and any(updated.get(k)!=target.get(k) for k in ('label','group','page')):
+                issue = '题号已变，请单独核对原答案'
+                updated.update(needs_context=True,context_status_error=issue,context_note=issue)
+            if updated.get('prompt') == target.get('prompt') and updated.get('label') != target.get('label'):
+                for prefix in (f'第 {target.get("label")} 题（', '题号待核对（'):
+                    if updated.get('prompt', '').startswith(prefix):
+                        updated['prompt'] = f'第 {updated["label"]} 题（' + updated['prompt'][len(prefix):]
+                        break
         if blank_count:
             validate_questions({'questions': [updated]}, blank_count)
         if _effective_region(target) != _effective_region(updated):
@@ -882,7 +952,7 @@ def update_question(session, question_id: str, payload: dict):
             if sync_only:
                 # 同一份原纸只同步最新有效记录，保留旧批次的历史快照。
                 runs = list({run['submission']: run for run in runs}.values())
-                preview = {**session.project, 'questions': [updated]}
+                preview = {**session.project, 'questions': [updated if q is target else q for q in qs]}
             for run in runs:
                 for row in run.get('results', ()):
                     if row.get('id') != question_id:
@@ -900,6 +970,8 @@ def update_question(session, question_id: str, payload: dict):
                         next_row['reviewed'] = False
                         next_row.pop('auto_approved', None)
                     changes.append((run.get('submission'), row, next_row))
+        if _student_card(session.project) and not session.project.get('runs'):
+            updated['card_layout_edited'] = True
         target.clear()
         target.update(updated)
         seed_layout(qs)
@@ -1784,6 +1856,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         trial_profile = session.model_profile if trial else None
         if not qs:
             raise ValueError('请先在第 2 步生成或添加参考答案。')
+        require_card_numbers(qs)
         if any(not q.get('confirmed') for q in qs):
             raise ValueError('还有未确认的参考答案，请先到第 2 步审核确认。')
         templates = copy.deepcopy(session.project.get('blank', []))
