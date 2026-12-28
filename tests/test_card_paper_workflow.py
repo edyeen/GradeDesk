@@ -7,7 +7,9 @@ import unittest
 from unittest.mock import patch
 
 import fitz
+import numpy as np
 
+from core.geometry import decode, encode
 from core.layout_approval import approve, approved
 from server import workflow_ops as wf
 from server.app import SetupImportBody
@@ -44,6 +46,97 @@ class PaperWorkflowTests(unittest.TestCase):
     def add(self, mode='blank'):
         return wf.import_setup_files(self.s, kind='context', paths=[str(self.pdf)],
                                      card_paper=mode, answer_key=True)
+
+    def test_student_paper_masks_only_outgoing_pixels_and_strips_hidden_source(self):
+        self.add('student')
+        self.p['settings'].update(privacy_mask_enabled=True, privacy_bands=[14, 3, 7, 9])
+        for page in self.p['context']:
+            page.update(encode(np.zeros((100, 100, 3), np.uint8), 'private-name'))
+            page['native_fields'] = [{'prompt': 'hidden-text'}]
+        questions = copy.deepcopy(self.p['questions'])
+        # Intercept the request after all desktop routing, page selection and prompt handling.
+        with patch.object(self.s.class_register, 'list',
+                          return_value=[dict(students=[dict(name='模拟姓名')])]), \
+             patch('core.review_fallback.review_call', side_effect=InterruptedError('mock stop')) as request:
+            with self.assertRaisesRegex(InterruptedError, 'mock stop'):
+                wf.start_analyze_task(self.s, InlineTasks(), instructions='模拟姓名 的练习')
+        request.assert_called_once()
+        config, prompt, pages = request.call_args.args[:3]
+        self.assertEqual(config['_privacy_bands'], (14, 3, 7, 9))
+        self.assertNotIn('模拟姓名', prompt)
+        self.assertNotIn('hidden-text', prompt)
+        self.assertEqual(len(pages), 2)
+        expected = np.full((100, 100, 3), 255, np.uint8)
+        expected[14:97, 7:91] = 0
+        for page in pages:
+            self.assertNotIn('private-name', str(page.get('name')))
+            self.assertNotIn('native_fields', page)
+            self.assertNotIn('image_ref', page)
+            np.testing.assert_array_equal(decode(page), expected)
+        self.assertEqual(self.p['questions'], questions)
+        for page in self.p['context']:
+            self.assertFalse(decode(page).any())
+
+    def test_mask_is_opt_in_and_applies_to_grade_and_review_connections(self):
+        from core.dual_review import shared_reviewer
+        settings = self.p['settings']
+        settings['privacy_bands'] = [14,0,0,0]
+        self.assertNotIn('_privacy_bands', wf._answer_config(self.s))
+        settings['privacy_mask_enabled'] = True
+        grader, reviewer, _ = wf._build_grade_connections(self.s, 'precise')
+        for cfg in (wf._answer_config(self.s), grader, shared_reviewer(grader, reviewer)):
+            self.assertEqual(cfg['_privacy_bands'], (14, 0, 0, 0))
+        self.assertNotIn('_privacy_names',self.s.model_profile['fields'])
+        settings['privacy_mask_enabled'] = False
+        self.assertNotIn('_privacy_bands', wf._build_grade_connections(self.s, 'fast')[0])
+
+    def test_damaged_enabled_mask_never_sends_unmasked_source(self):
+        self.add('student')
+        with patch('core.engine.call_model') as request:
+            for value in (None, [10, 0], [10, 0, 0, 41], [True, 0, 0, 0]):
+                self.p['settings'].update(privacy_mask_enabled=True, privacy_bands=value)
+                with self.assertRaisesRegex(ValueError, '四边遮罩'):
+                    wf.start_analyze_task(self.s, InlineTasks())
+                with self.assertRaisesRegex(ValueError, '四边遮罩'):
+                    wf._build_grade_connections(self.s, 'fast')
+            request.assert_not_called()
+
+    def test_model_hub_keeps_active_mask_for_analysis_and_grade(self):
+        from core.model_registry import default_hub_config
+        hub = default_hub_config()
+        hub.update(enabled=True, active_vendor='custom', preset='single_direct')
+        hub['vendors']['custom'].update(url='https://gateway.invalid/v1', key='mock-key', model='relay-vision')
+        self.s.model_profile['hub'] = hub
+        self.p['settings'].update(privacy_mask_enabled=True, privacy_bands=[7,0,2,3])
+        for cfg in (wf._answer_config(self.s), wf._build_grade_connections(self.s, 'precise')[0]):
+            self.assertEqual(cfg['vendor_id'], 'custom')
+            self.assertEqual(cfg['_privacy_bands'], (7,0,2,3))
+
+    def test_masked_grade_requires_enough_information_to_project_the_edges(self):
+        from core.privacy import mask_aligned
+        image = np.zeros((80,60,3),np.uint8)
+        self.assertIs(mask_aligned(image,{},(0,0,0,0),[]),image)
+        for missing in ({}, {'scan_size':[60,80]}, {'matrix':[[1,0,0],[0,1,0]]}):
+            with self.assertRaisesRegex(ValueError, '无法按设置遮罩'):
+                mask_aligned(image,missing,(10,0,0,0),[])
+        self.assertFalse(image.any())
+
+    def test_regular_paper_and_context_use_masked_copies_for_analysis_and_layout(self):
+        self.p.update(card_mode=False,questions=[],context=[])
+        self.p['settings'].update(privacy_mask_enabled=True,privacy_bands=[14,0,0,0])
+        page = dict(encode(np.zeros((100,80,3),np.uint8)),native_fields=[{'prompt':'hidden-text'}])
+        self.p.update(blank=[page],context=[copy.deepcopy(page)])
+        with patch('core.vision_layout.generate',side_effect=InterruptedError('mock stop')) as read:
+            with self.assertRaisesRegex(InterruptedError,'mock stop'):
+                wf.start_analyze_task(self.s,InlineTasks())
+        outbound = read.call_args.args[3]
+        self.assertEqual(len(outbound),2)
+        for masked in outbound:
+            self.assertNotIn('native_fields',masked)
+            self.assertTrue((decode(masked)[:14] == 255).all())
+            self.assertFalse(decode(masked)[14:].any())
+        self.assertFalse(decode(self.p['blank'][0]).any())
+        self.assertFalse(decode(self.p['context'][0]).any())
 
     def test_two_page_paper_one_card_and_reopen(self):
         with patch('core.engine.call_model') as request:

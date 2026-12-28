@@ -100,7 +100,16 @@ def _effective_region(q: dict):
 
 
 def _build_base_config(session):
+    from core.privacy import name_pattern, optional_edge_mask
     fields = session.model_profile['fields']
+    project = getattr(session, 'project', None) or {}
+    privacy = optional_edge_mask(project.get('settings') or {})
+    # Match the classic client. Keep the pattern local to this request, never in the saved profile.
+    names = [s.get('student_name') for s in project.get('submissions', []) if isinstance(s, dict)]
+    register = getattr(session, 'class_register', None)
+    if register is not None:
+        names.extend(student.get('name') for group in register.list(include_archived=True)
+                     for student in group.get('students', []))
     try:
         timeout = max(30, int(fields.get('timeout_seconds') or 600))
     except (TypeError, ValueError):
@@ -121,6 +130,8 @@ def _build_base_config(session):
         auto_calls = True
     parallel_limit = parse_parallel_limit(fields.get('parallel_limit'))
     return {
+        **privacy,
+        '_privacy_names': name_pattern(names),
         'provider': fields.get('provider', ''),
         'url': fields.get('url', ''),
         'model': fields.get('model', ''),
@@ -721,7 +732,9 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 use_teacher = False
             else:
                 report('正在发送试卷给模型识别题目与参考答案…', 0.15)
-                obj = generate(config, layout_key, prompt, source, n, records.append, lambda msg: report(msg, 0.45))
+                from core.privacy import masked_source_page
+                outbound = [masked_source_page(page, config) for page in source]
+                obj = generate(config, layout_key, prompt, outbound, n, records.append, lambda msg: report(msg, 0.45))
                 if cancel.is_set():
                     return None
                 work_data = obj.pop('_vision_work', None)

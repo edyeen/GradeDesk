@@ -67,6 +67,18 @@ class DemoCardTests(unittest.TestCase):
         self.assertEqual(rows[0]['answer'],'old')
         self.assertEqual(records[0]['stage'],'教师示范卡 第1面')
 
+    def test_mask_demo_for_remote_read_without_changing_local_marks(self):
+        from core.geometry import decode
+        page = encode(np.zeros((100,100,3),np.uint8))
+        rows = [dict(id='q', label='1', page=1, type='填空题', write_box=[.1,.2,.3,.4])]
+        with patch('core.engine.call_model',return_value=('{"answers":{"q":"ink"}}',{})) as call:
+            read_demo(dict(model='test',_privacy_bands=(14,0,0,0)),rows,[page],
+                      lambda r:None,lambda *a:None,Event())
+        image = decode(call.call_args.args[2][0])
+        self.assertTrue((image[:14] == 255).all())
+        self.assertFalse(image[14:].any())
+        self.assertFalse(decode(page).any())
+
     def test_only_empty_targets_and_pages_preserve_edits_even_with_extra_response(self):
         rows = [
             dict(id='saved', page=1, label='1', answer='A', rubric='教师规则', confirmed=False),

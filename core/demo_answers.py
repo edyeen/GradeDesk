@@ -9,6 +9,7 @@ from core.card_paper import _GROUP_RULE, _answer, _count, _key, _kind, _match, _
 from core.geometry import decode
 from core.image_store import image_fields
 from core.model_response import check_response
+from core.privacy import masked_source_page
 from core.vision_layout import uses_dashscope_official
 
 
@@ -88,7 +89,8 @@ def read_demo(config, questions, demos, record, progress, cancel, instructions='
                   '只输出目标清单涉及的题号，不要转录姓名学号。' + _GROUP_RULE + '\n教师要求：' + instructions + '。' + _demo_prompt(group, stack))
         progress(f"正在用 {client['model']} 读取教师示范卡第 {side} 面", 0.2 + 0.6*(side-1)/len(demos))
         tag = f'教师示范卡第{side}面'
-        raw, rec = engine.call_model(client, prompt, [dict(image_fields(page), name=tag, tag=tag)])
+        outbound = masked_source_page(page, config)
+        raw, rec = engine.call_model(client, prompt, [dict(image_fields(outbound), name=tag, tag=tag)])
         rec['stage'] = f'教师示范卡 第{side}面'
         record(rec)
         if cancel.is_set():

@@ -7,10 +7,9 @@ from collections import Counter, defaultdict
 
 from core import engine
 from core.card_layout import default_card_rubric, require_card_numbers
-from core.geometry import decode, encode
 from core.image_store import image_fields
 from core.model_response import check_response
-from core.privacy import mask_bands
+from core.privacy import masked_source_page
 from core.spending import forget_response
 from core.vision_layout import uses_dashscope_official
 
@@ -282,16 +281,13 @@ def solve_paper(config, questions, pages, record, report, cancel, instructions='
     stage = '转录电子答案' if electronic_key else '原试题独立解题'
     report(f'正在{stage}，共 {len(pages)} 页', .2)
     images = []
-    bands = config.get('_privacy_bands')
     for number, page in enumerate(pages, 1):
         if cancel.is_set():
             return None
         tag = f'{title}第{number}页'
         if not page.get('image') and not page.get('image_ref'):
             raise ValueError(f'{title}第 {number} 页缺少图像，请重新导入。')
-        if bands and any(bands):
-            page = encode(mask_bands(decode(page), bands))
-        images.append(dict(image_fields(page), name=tag, tag=tag))
+        images.append(dict(image_fields(masked_source_page(page, config)), name=tag, tag=tag))
     raw, rec = engine.call_model(client, prompt, images)
     record(dict(rec, stage=stage, output=''))
     if cancel.is_set():
