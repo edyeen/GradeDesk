@@ -16,7 +16,7 @@ from core.digital import export as export_digital_pdf
 from core.image_store import image_bytes
 from core.layout import output_issue, review_issue
 from core.learning import assignment_snapshot, trends, write_learning_csv
-from core.paper_view import PaperViews, original_box, paper_pixels, present
+from core.paper_view import PaperViews, original_box, original_drag, paper_pixels, present
 from core.marks import DECIDED, init_mark, mark_options, paper_mark_inputs, score, valid_box
 from core.platform_utils import open_path
 from core.print_calibration import calibration_source, inset, output_calibration, saved_calibration
@@ -295,11 +295,6 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if 'review_token' in payload and (payload['review_token'] != _review_token(session, run, row, planes)
                                           or run_index not in dict(_active_runs(session))):
             raise ValueError('本题已重新批改或修改，已保留最新结果。请重新查看原卷后判分。')
-        if 'mark_box' in payload:
-            box = original_box(payload['mark_box'],planes.get(str(row['page'])))
-            if not valid_box(box):
-                raise ValueError('批注位置超出已对齐的卷面。请在题目附近重新选择。')
-            payload = dict(payload, mark_box=box)
         before = copy.deepcopy(row)
         saved_row = row
         row = dict(saved_row)
@@ -307,6 +302,32 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         q_ver = int(q.get('region_version', 0))
         paper = (session.project.get('settings') or {}).get('paper') or session.equipment['paper']
         old_verdict = row.get('verdict')
+        plane = planes.get(str(row.get('page', 1)))
+        if q.get('omr_boxes') and ('mark_box' in payload or payload.get('confirm_position')):
+            from core.omr_marks import automatic, mark_boxes
+            if automatic(row, q):
+                cells = mark_boxes(row, q, paper, run=run, questions=session.project['questions'])
+                if len(cells) > 1:
+                    raise ValueError('本题有多个填涂批注，暂不支持单独移位。请核对填涂选项。')
+                if 'drag_from' in payload:
+                    if not cells:
+                        raise ValueError('填涂位置不明确，请重新核对。')
+                    # 旧记录可能存的是整行框。与复核预览一样，从实际填涂格开始。
+                    row.update(mark_box=cells[0], manual_mark=True, manual_omr_size=True)
+        if 'drag_from' in payload:
+            from core.marks import dragged_mark_box, styled_box
+            if payload.get('action') != 'drag' or not payload.get('review_token') or any(
+                    key in payload for key in ('verdict', 'is_blank', 'transcription')):
+                raise ValueError('请仅拖动当前批注，判分或转录请另行保存。')
+            visible = styled_box(row, q, session.mark_options, paper, run=run)
+            target = original_drag(visible, payload['drag_from'], payload.get('mark_box'), plane)
+            box = dragged_mark_box(row, q, session.mark_options, paper, target, run=run)
+            payload = dict(payload, mark_box=box)
+        elif 'mark_box' in payload:
+            box = original_box(payload['mark_box'],plane)
+            if not valid_box(box):
+                raise ValueError('批注位置超出已对齐的卷面。请在题目附近重新选择。')
+            payload = dict(payload, mark_box=box)
         teacher_decided = False
         if 'verdict' in payload:
             verdict = str(payload['verdict'])

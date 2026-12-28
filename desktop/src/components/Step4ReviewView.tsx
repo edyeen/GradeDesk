@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api, reviewMediaUrl } from '../api';
+import { dragOrigin, dragPatch, hasMultipleMarks, hitMark, multiMarkNotice, translateMark } from '../markDrag';
 import type {
   BackendConfig,
   MarkOptions,
@@ -62,7 +63,7 @@ function renderMarkSvg(item: ReviewItem, box: NormBox | null, selected: boolean,
   }
   const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
   return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
-    <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`} stroke="red" fill="none">
+    <g transform={`translate(${(box[0]-x)*w} ${(box[1]-y)*h})`} stroke="red" fill="none">
       {selected && <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke={risk ? '#b45309' : '#007eaa'} strokeWidth={.38} strokeDasharray="1 .6"/>}
       {symbol.circle && (symbol.boxes ?? [symbol.box]).map(([l,t,r,b],k) =>
         <ellipse key={k} cx={(l+r)*w/2} cy={(t+b)*h/2} rx={(r-l)*w/2} ry={(b-t)*h/2} strokeWidth={.4}/>)}
@@ -114,6 +115,7 @@ export function Step4ReviewView({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [dragState, setDragState] = useState<{
     qid: string;
+    token: string;
     startX: number;
     startY: number;
     origBox: NormBox;
@@ -368,53 +370,49 @@ export function Step4ReviewView({
     // Click-to-place mode for selected item
     if (placeMode && selectedItem) {
       setPlaceMode(false);
+      if (hasMultipleMarks(selectedItem)) { onNotify(multiMarkNotice); return; }
       void applyEdit(runIndex, selectedItem.id, {
         mark_box: placementBox(selectedItem, pt.x, pt.y), confirm_position: true, action: 'move',
       });
       return;
     }
 
-    // Hit-test mark_box to start dragging
-    const hit = sideItems.find((it) => {
-      const b = it.symbol?.box ?? it.mark_box;
-      if (!b) return false;
-      const pad = 0.012;
-      return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
-    });
-    if (hit && hit.mark_box) {
+    // Hit test, preview and clamp the same visible symbol, including placement and size.
+    const hit = sideItems.find(it => hitMark(it, pt.x, pt.y));
+    const box = hit && dragOrigin(hit);
+    if (hit && hit.mark_box && box) {
       e.preventDefault();
       setSelectedQid(hit.id);
+      if (hasMultipleMarks(hit)) { onNotify(multiMarkNotice); return; }
       setDragState({
         qid: hit.id,
+        token: hit.review_token,
         startX: pt.x,
         startY: pt.y,
-        origBox: [...hit.mark_box] as NormBox,
-        liveBox: [...hit.mark_box] as NormBox,
+        origBox: box,
+        liveBox: box,
       });
     }
   }
 
   function handleCanvasMouseMove(e: MouseEvent<HTMLDivElement>) {
-    if (!dragState) return;
+    if (!dragState || editing.current) return;
     const pt = stageNorm(e);
     if (!pt) return;
     const dx = pt.x - dragState.startX;
     const dy = pt.y - dragState.startY;
-    const [ox0, oy0, ox1, oy1] = dragState.origBox;
-    const w = ox1 - ox0;
-    const h = oy1 - oy0;
-    const nx0 = Math.max(0.003, Math.min(0.997 - w, ox0 + dx));
-    const ny0 = Math.max(0.003, Math.min(0.997 - h, oy0 + dy));
-    setDragState({ ...dragState, liveBox: [nx0, ny0, nx0 + w, ny0 + h] });
+    setDragState({ ...dragState, liveBox: translateMark(dragState.origBox, dx, dy) });
   }
 
   async function handleCanvasMouseUp() {
-    if (!dragState || runIndex === null) return;
-    const { qid, origBox, liveBox } = dragState;
-    setDragState(null);
-    const moved = Math.abs(liveBox[0] - origBox[0]) > 0.002 || Math.abs(liveBox[1] - origBox[1]) > 0.002;
-    if (moved) {
-      await applyEdit(runIndex, qid, { mark_box: liveBox, confirm_position: true, action: 'drag' });
+    if (!dragState || runIndex === null || editing.current) return;
+    const { qid, token, origBox, liveBox } = dragState;
+    try {
+      if (!selectedItem || selectedItem.review_token !== token) return;
+      const patch = dragPatch(selectedItem, origBox, liveBox);
+      if (patch) await applyEdit(runIndex, qid, patch);
+    } finally {
+      setDragState(null);
     }
   }
 
@@ -750,7 +748,7 @@ export function Step4ReviewView({
                       保留原判
                     </button>
                   )}
-                  {fastMark?.canConfirm && (
+                  {fastMark?.canConfirm && !hasMultipleMarks(currentFastIssue) && (
                     <button type="button" className="col-span-2 rounded-lg border border-teal-300 py-2 text-sm text-teal-800"
                       onClick={() => void applyEdit(currentFastIssue.run_index, currentFastIssue.id,
                         { confirm_position: true, action: 'position' }, true)}>
@@ -837,10 +835,10 @@ export function Step4ReviewView({
           <div className="flex min-w-0 flex-1 flex-col bg-[#DCE3E8]/70">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-xs">
               <div className="flex items-center gap-2 text-slate-600">
-                <span>提示：可直接拖动红勾/红圈调整批注位置</span>
+                <span>{hasMultipleMarks(selectedItem) ? multiMarkNotice : '可直接拖动批注调整位置'}</span>
                 <button
                   type="button"
-                  disabled={!selectedItem}
+                  disabled={!selectedItem || hasMultipleMarks(selectedItem)}
                   onClick={() => setPlaceMode((v) => !v)}
                   className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
                     placeMode ? 'bg-[#0D9488] text-white' : 'bg-white text-slate-700 hover:bg-slate-100'
@@ -916,7 +914,7 @@ export function Step4ReviewView({
                       className="pointer-events-none absolute inset-0 h-full w-full"
                     >
                       {sideItems.map((it) => {
-                        const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
+                        const box = dragState?.qid === it.id ? dragState.liveBox : dragOrigin(it);
                         return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid, state.marks.hide_correct)}</g>;
                       })}
                     </svg>
@@ -966,7 +964,7 @@ export function Step4ReviewView({
                 </div>
 
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] whitespace-pre-wrap break-words max-h-56 overflow-auto text-slate-700">
-                  {wholeMark?.risk ? <button type="button" disabled={saving} onClick={() => setPlaceMode(true)}
+                  {wholeMark?.risk ? <button type="button" disabled={saving || hasMultipleMarks(selectedItem)} onClick={() => setPlaceMode(true)}
                     className="mb-2 block text-left font-bold text-amber-800 underline">{wholeMark.note}</button>
                     : wholeMark?.note && <p className="mb-2 text-sky-800">{wholeMark.note}</p>}
                   {selectedItem.reading_summary}
@@ -1022,7 +1020,7 @@ export function Step4ReviewView({
                     保留原判
                   </button>
                 )}
-                {wholeMark?.canConfirm && (
+                {wholeMark?.canConfirm && !hasMultipleMarks(selectedItem) && (
                   <button
                     type="button"
                     disabled={saving}
@@ -1168,10 +1166,11 @@ function FastCropPreview({ onReady, src, item, hideCorrect, onPlace }: {
 
   return <>
     <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+      {hasMultipleMarks(item) ? <span className="text-amber-900">{multiMarkNotice}</span> :
       <button type="button" aria-pressed={placing} disabled={!onPlace || ratio <= 0} onClick={() => setPlacing(!placing)}
         className="rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-50">
         {point ? '正在保存落点…' : placing ? '请点击落点 · 再按取消' : '点选批注位置'}
-      </button>
+      </button>}
       {status.note && <span role="status" className={`max-h-16 min-w-32 flex-1 overflow-auto break-words ${status.risk ? 'font-bold text-amber-900' : 'text-sky-800'}`}>
         {status.note}
       </span>}
@@ -1205,7 +1204,7 @@ function FastCropPreview({ onReady, src, item, hideCorrect, onPlace }: {
               width={(target[2]-target[0])*1000} height={(target[3]-target[1])*1000}
               fill="none" stroke="#0D9488" strokeWidth={1.5} strokeDasharray="6 4" vectorEffect="non-scaling-stroke"/>}
             {point ? <circle cx={point[0]*1000} cy={point[1]*1000} r={3} fill="#007eaa"/>
-              : renderMarkSvg(item, item.mark_box, !status.symbol || status.risk, hideCorrect)}
+              : renderMarkSvg(item, dragOrigin(item), !status.symbol || status.risk, hideCorrect)}
           </svg>
         </div>
       </div>

@@ -12,7 +12,7 @@ import numpy as np
 
 from core.batching import print_plan
 from core.geometry import encode
-from core.paper_view import PaperViews
+from core.paper_view import PaperViews, original_drag, present
 from core.print_output import write_face_pdf
 from core.scan_alignment import prepare_submission
 from server import review_print_ops as ops
@@ -157,6 +157,44 @@ class PaperViewTest(TestCase):
                         sent = centre(list(doc[0].get_drawings()[0]['rect']))*25.4/72
                         np.testing.assert_allclose(sent,command_point(*target,PAPER,profile),atol=.05)
                         self.assertLess(sent[1],target[1]-2)
+
+    def test_inverse_drag_preserves_size_under_shear_and_perspective(self):
+        matrix = [[.93,.027,.012],[-.018,.954,.024],[.003,-.005,1.]]
+        original = [.18,.28,.35,.32]
+        def display(box):
+            return present(dict(page=1,mark_box=box), {'1':matrix})['mark_box']
+        for _ in range(4):
+            start = display(original)
+            target = [v+d for v,d in zip(start,[.03,.04]*2)]
+            moved = original_drag(original,start,target,matrix)
+            np.testing.assert_allclose(centre(display(moved)),centre(target),atol=1e-7)
+            np.testing.assert_allclose(np.subtract(moved[2:],moved[:2]),[.17,.04])
+            original = moved
+        with self.assertRaisesRegex(ValueError,'大小'):
+            original_drag(original,display(original),[.3,.3,.6,.6],matrix)
+
+    def test_drag_on_batch_master_reopens_and_outputs_same_mark(self):
+        self.s.save_mark_settings(dict(placement='write_br',sizing='fixed',wrong_pct=150))
+        self.assertTrue(PaperViews(self.p,PAPER).planes(self.p['runs'][1]))
+        for delta in ((.1,.13),(-.03,.04)):
+            item = ops.get_review_run(self.s,1)['items'][0]
+            start = item['symbol']['box']
+            target = [v+d for v,d in zip(start,delta*2)]
+            response = ops.update_review_item(self.s,1,'q',dict(action='drag',confirm_position=True,
+                review_token=item['review_token'],drag_from=start,mark_box=target))
+            np.testing.assert_allclose(response['run']['items'][0]['symbol']['box'],target,atol=.00005)
+        reopened = WorkspaceSession(self.s.data_dir)
+        reopened.open_project(str(self.s.path))
+        shown = ops.get_review_run(reopened,1)['items'][0]['symbol']['box']
+        np.testing.assert_allclose(shown,target,atol=.00005)
+        plan = ops._face_plan_for_batch(reopened,'b',1,numbers='2')
+        pdf,_,_ = write_face_pdf(plan,1,PAPER,[0,0],self.folder)
+        digital = self.folder/'drag.pdf'
+        ops.run_export_digital(reopened,batch_id='b',path=str(digital),numbers='2')
+        for path in (pdf,digital):
+            with fitz.open(path) as doc:
+                drawing = doc[0].get_drawings()[0]['rect']
+                np.testing.assert_allclose(centre(list(drawing))*25.4/72,centre(target)*PAPER,atol=.05)
 
     def test_teacher_drag_round_trip_undo_and_stale_projection(self):
         before = deepcopy(self.p['runs'][1]['results'][0])

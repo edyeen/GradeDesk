@@ -394,6 +394,8 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                         row['mark_region_version'] = saved['mark_region_version']
                     if saved.get('teacher_position'):
                         row['teacher_position'] = True
+                    if saved.get('manual_omr_size'):
+                        row['manual_omr_size'] = True
                     if saved.get('check_style'):
                         row['check_style'] = saved['check_style']
                     if saved.get('verdict') != row.get('verdict'):

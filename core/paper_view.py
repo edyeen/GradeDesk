@@ -113,6 +113,37 @@ def present(item, planes):
     return item
 
 
+def original_drag(visible, start, target, matrix):
+    """Invert only the paper displacement. A projected bounding rectangle is not a source box."""
+    if not all(valid_box(b) for b in (visible,start,target)):
+        raise ValueError('批注位置超出已对齐的卷面。请在题目附近重新选择。')
+    shown = _bounds(visible,matrix) if matrix is not None else visible
+    if max(abs(a-b) for a,b in zip(shown,start)) > 1e-7:
+        raise ValueError('批注样式或位置已变化，请刷新原卷后再拖动。')
+    if any(abs((target[i+2]-target[i])-(start[i+2]-start[i])) > 1e-7 for i in (0,1)):
+        raise ValueError('拖动时不能改变批注大小，请重新拖动。')
+    if matrix is None:
+        return target
+
+    def center(box):
+        return (box[0]+box[2])/2, (box[1]+box[3])/2
+
+    inverse = np.linalg.inv(matrix)
+    dest = project_point(*center(target),inverse)
+    moved = visible
+    # 平移和仿射变换一次即准确。透视变换下外接框中心可能偏离投影中心。
+    for _ in range(4):
+        current = _bounds(moved,matrix)
+        if max(abs(a-b) for a,b in zip(center(current),center(target))) < 1e-7:
+            if valid_box(moved) and valid_box(current):
+                return moved
+            break
+        src = project_point(*center(current),inverse)
+        dx,dy = dest[0]-src[0],dest[1]-src[1]
+        moved = [float(n+d) for n,d in zip(moved,(dx,dy,dx,dy))]
+    raise ValueError('无法在当前纸面保留批注位置，请在题目附近重新选择。')
+
+
 def original_box(box, matrix):
     """Invert a drag by its centre and axis lengths. Avoid growing the box at every drag."""
     if matrix is None or not valid_box(box):
