@@ -1941,6 +1941,22 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
     return _submit_project_task(session, tasks, 'auto_pair', work)
 
 
+LAYOUT_ENGINE_VERSION = 86
+
+
+def _can_adopt_scan_layout(project, approved):
+    """仅接纳已确认的单面新作业和漏存布局版本的同版边扫边批结果。"""
+    if 'layout_engine_version' in project or not approved or len(project['blank']) != 1:
+        return False
+    runs = [r for r in project['runs'] if not r.get('comparison_only') and r.get('revision') == project['revision']]
+    if not runs:
+        return not project['runs'] and not project.get('calibrations')
+    # 漏标记的预览版使用 122 流程。不能仅凭文件格式或模板已确认推定旧批注可沿用。
+    return all(r.get('pipeline_version') == 122 and r.get('coordinate_space') == 'template'
+               and (r.get('registrations') or {}).get('1', {}).get('alignment_checked')
+               and (r.get('review_pages') or {}).get('1') for r in runs)
+
+
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                      submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True,
                      question_id: str | None = None, scan_batch=None):
@@ -1968,19 +1984,25 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         if not templates:
             raise ValueError('请先在第 1 步导入空白试卷。')
         seed_layout(qs)
-        if not layout_is_approved(session.project, qs):
+        approved = layout_is_approved(session.project, qs)
+        if not approved:
             issues = validate_template_layout_before_batch(session.project, templates, qs)
             if issues:
                 raise ValueError(f'有 {len(issues)} 道题的书写框需要调整，请先到第 2 步核对并点击「确认全部题框」。')
             approve_layout_signature(session.project)
 
+        needs_version = question_id is None and session.project.get('layout_engine_version', 0) < LAYOUT_ENGINE_VERSION
+        migrate = needs_version and not _can_adopt_scan_layout(session.project, approved)
+        if scan_batch is not None and migrate:
+            raise ValueError('旧版布局需要迁移，请先备份作业并使用普通批改核对原批次，再边扫边批。')
         from core.subjects import apply_rules
         qs = apply_rules(session.project, qs)
         grader, reviewer, scope = _build_grade_connections(session, mode)
-        if scan_batch is None and question_id is None and session.project.get('layout_engine_version', 0) < 86:
-            _invalidate(session)
-            session.project['calibrations'] = {}
-            session.project['layout_engine_version'] = 86
+        if scan_batch is None and needs_version:
+            if migrate:
+                _invalidate(session)
+                session.project['calibrations'] = {}
+            session.project['layout_engine_version'] = LAYOUT_ENGINE_VERSION
 
         if scan_batch is not None:
             requested = []

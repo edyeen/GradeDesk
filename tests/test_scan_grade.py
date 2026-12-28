@@ -12,6 +12,8 @@ import numpy as np
 from PIL import Image
 
 from core.geometry import encode,decode
+from core.batching import latest_runs, offset_for, print_plan
+from core.layout import calibration_valid
 from core.hanvon_webscan import PROFILE
 from core.image_store import image_bytes
 from core.project_store import load_project
@@ -20,6 +22,7 @@ from core.scan_capture import capture_scan
 from core.dual_review import shared_reviewer
 from core.spending import guarded_call, SpendingStop
 from server import scan_grade as live, workflow_ops as wf
+from server.review_print_ops import get_review_state, update_review_item
 from server.session import WorkspaceSession
 from server.tasks import TaskManager, TaskStop
 
@@ -45,7 +48,7 @@ class StreamTests(unittest.TestCase):
         self.enterContext(patch.dict(self.s.local_preferences.devices,scanner_profile=PROFILE))
         a=np.full((891,630,3),255,np.uint8)
         blank=dict(encode(a),paper_reference='physical_blank_v093',pdf_mm=[210,297])
-        self.s.project.update(blank=[blank],settings={'paper':[210,297]},layout_engine_version=86)
+        self.s.project.update(blank=[blank],settings={'paper':[210,297]})
         wf.add_question(self.s,dict(id='Q1',type='问答',prompt='测试',answer='yes',
                         rubric='正确得分',confirm=True,write_box=[.14,.20,.60,.24]))
         wf.approve_question_layout(self.s)
@@ -81,6 +84,120 @@ class StreamTests(unittest.TestCase):
 
     def start(self,**opts):
         return live.start(self.s,self.tasks,name='新批次',class_id='',mode='fast',**dict({'confirmed':True},**opts))
+
+    def grade_one(self,stream):
+        self.capture.side_effect=lambda *args,**kw: [dict(self.pages[0],scan_mm=[210,297])]
+        if stream:
+            return self.start()['batch_id']
+        wf.import_pending_pages(self.s,side='fronts',paths=[],scan=True,scan_mode='feeder')
+        bid=wf.commit_pending_batch(self.s,name='普通批次')['batch_id']
+        result=wf.start_grade_task(self.s,self.tasks,bid,mode='fast')
+        self.assertEqual(result['completed'],1,result)
+        return bid
+
+    def reviewed_first(self,stream):
+        bid=self.grade_one(stream)
+        update_review_item(self.s,0,'Q1',dict(verdict='partial',mark_box=[.24,.20,.30,.23]))
+        project=self.s.project
+        project['settings']['batch_offsets']={bid:{'1':[1.5,-.5]}}
+        project['calibrations']={bid:{'1':dict(revision=project['revision'],submission=0,
+            paper=[210,297],offset=offset_for(project,bid,1))}}
+        self.s.checkpoint()
+        self.s.open_project(str(self.s.path))
+        self.assertTrue(calibration_valid(self.s.project,bid,1))
+        return bid,project['revision']
+
+    def assert_first_preserved(self,bid,revision):
+        p=self.s.project
+        self.assertEqual(p['revision'],revision)
+        self.assertTrue(calibration_valid(p,bid,1))
+        self.assertEqual(offset_for(p,bid,1),[1.5,-.5])
+        row=latest_runs(p,bid)[0]['results'][0]
+        self.assertEqual(row['verdict'],'partial')
+        self.assertTrue(row['teacher_verdict'] and row['manual_mark'])
+        self.assertEqual(row['mark_box'],[.24,.20,.30,.23])
+        self.assertEqual(print_plan(p,bid,1)[0]['rows'][0]['verdict'],'partial')
+
+    def mixed_batches(self,stream_first):
+        first,rev=self.reviewed_first(stream_first)
+        self.assertEqual(self.s.project['layout_engine_version'],86)
+        second=self.grade_one(not stream_first)
+        self.s.open_project(str(self.s.path))
+        self.assert_first_preserved(first,rev)
+        self.assertEqual([r['batch_id'] for r in get_review_state(self.s)['runs']],[first,second])
+        self.assertEqual(self.grade.call_count,2)
+
+    def test_scan_then_regular_preserves_review_and_calibration(self):
+        self.mixed_batches(True)
+
+    def test_regular_then_scan_preserves_review_and_calibration(self):
+        self.mixed_batches(False)
+
+    def test_saved_unmarked_preview_scan_keeps_teacher_edits_on_ordinary_grade(self):
+        first,rev=self.reviewed_first(True)
+        self.s.project.pop('layout_engine_version')
+        self.s.project['runs'][0]['pipeline_version']=122
+        self.s.checkpoint()
+        self.s.open_project(str(self.s.path))
+        self.grade_one(False)
+        self.s.open_project(str(self.s.path))
+        self.assert_first_preserved(first,rev)
+        self.assertEqual(self.s.project['layout_engine_version'],86)
+
+    def test_real_legacy_requires_regular_migration_before_scanning(self):
+        first,rev=self.reviewed_first(True)
+        self.s.project['layout_engine_version']=85
+        self.s.checkpoint()
+        self.s.open_project(str(self.s.path))
+        self.capture.reset_mock()
+        self.connections.reset_mock()
+        with self.assertRaisesRegex(ValueError,'旧版布局'):
+            self.start()
+        self.capture.assert_not_called()
+        self.connections.assert_not_called()
+        self.assert_first_preserved(first,rev)
+        self.grade_one(False)
+        p=load_project(self.s.path)
+        self.assertEqual((p['layout_engine_version'],p['revision']),(86,rev+1))
+        self.assertFalse(p['calibrations'])
+        self.assertFalse(latest_runs(p,first))
+        self.assertTrue(p['runs'][0]['results'][0]['teacher_verdict'])
+
+    def test_missing_version_is_not_enough_to_adopt_legacy_runs(self):
+        first,rev=self.reviewed_first(True)
+        self.s.project.pop('layout_engine_version')
+        self.capture.reset_mock()
+        row=self.s.project['runs'][0]
+        row['pipeline_version']=122
+        for old in (dict(coordinate_space='scan'),dict(pipeline_version=85),
+                    dict(registrations={}),dict(review_pages={})):
+            with self.subTest(old=old), patch.dict(row,old), self.assertRaisesRegex(ValueError,'旧版布局'):
+                self.start()
+        self.capture.assert_not_called()
+        self.assert_first_preserved(first,rev)
+
+    def test_cancel_and_failed_scan_do_not_advance_prior_project(self):
+        first,rev=self.reviewed_first(False)
+        self.s.project['layout_engine_version']=87
+        self.s.checkpoint()
+        for stop in (True,False):
+            def interrupted(settings,*args,**kw):
+                settings['_notify_pages'](self.pages[:1])
+                if stop:
+                    self.tasks.cancel.set()
+                    return self.pages[:1]
+                raise ValueError('模拟驱动失败')
+            self.capture.side_effect=interrupted
+            with self.assertRaises(ValueError):
+                self.start()
+            self.tasks.cancel.clear()
+            self.s.open_project(str(self.s.path))
+            self.assertEqual(len(self.s.project['batches']),1)
+            self.assertEqual(self.s.project['layout_engine_version'],87)
+            self.assert_first_preserved(first,rev)
+        self.grade_one(True)
+        self.assertEqual(load_project(self.s.path)['layout_engine_version'],87)
+        self.assert_first_preserved(first,rev)
 
     def naps(self,driver='wia'):
         root=Path(self.enterContext(TemporaryDirectory()))
@@ -255,6 +372,8 @@ class StreamTests(unittest.TestCase):
             return save()
         with patch.object(self.s,'checkpoint',side_effect=failing_commit), self.assertRaisesRegex(ValueError,'恢复目录'):
             self.start()
+        self.assertNotIn('layout_engine_version',self.s.project)
+        self.assertNotIn('layout_engine_version',load_project(self.s.path))
         self.assertEqual(self.grade.call_count,1)
         self.assertFalse(self.s.project['runs'] or self.s.project['submissions'])
         self.assertEqual([p.read_bytes() for p in self.recovery.glob('*/verified/*.jpg')],[raw])
@@ -272,6 +391,7 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(len(project['records']),3)
 
     def test_stopped_or_reordered_has_no_grades(self):
+        rev=self.s.project['revision']
         for stop in (False,True):
             def scanner(*args,**kwargs):
                 pages=self.feeder(*args,**kwargs)
@@ -283,6 +403,9 @@ class StreamTests(unittest.TestCase):
             for key in ('submissions','runs','batches'):
                 self.assertEqual(self.s.project.get(key,[]),[])
             self.assertTrue(self.s.project.get('records'))
+            for project in (self.s.project,load_project(self.s.path)):
+                self.assertEqual(project['revision'],rev)
+                self.assertNotIn('layout_engine_version',project)
 
     def test_failing_model_or_invalid_sheet_retains_scans(self):
         self.pages[1]['scan_policy']='rescan'

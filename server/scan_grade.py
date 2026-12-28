@@ -101,6 +101,7 @@ class ScanBatch:
 
     def bind(self,session,rev,paper,start):
         self.project = session.project
+        self.layout_version = session.project.get('layout_engine_version')
         self.token = layout_token(session)
         self.rev,self.paper,self.start = rev,list(paper),start
         self.blank = deepcopy(session.project['blank'])
@@ -108,6 +109,7 @@ class ScanBatch:
     def _validate(self,session):
         p = session.project
         if (p is not self.project or p['revision']!=self.rev or layout_token(session)!=self.token
+                or p.get('layout_engine_version')!=self.layout_version
                 or p['blank']!=self.blank or self._pending(p) or len(p['submissions'])!=self.start
                 or session.local_preferences.devices.get('scanner_profile')!=self.profile
                 or (self.naps and session.local_preferences.devices.get('scanner_exe')!=self.executable)
@@ -215,7 +217,9 @@ class ScanBatch:
                             sub['pages'] = [page]
                         self.batch.update(count=len(saved))
                         project = session.project
+                        # 与扫描页、成绩一起提交，取消或保存失败时不能留下迁移标记。
                         wf._install_import(session, submissions=subs,
+                            layout_engine_version=project.get('layout_engine_version',wf.LAYOUT_ENGINE_VERSION),
                             batches=[*project.get('batches',[]),self.batch],
                             runs=[*project['runs'],*(self.runs[k] for k in sorted(self.runs))],
                             records=[*project.get('records',[]),*records])
