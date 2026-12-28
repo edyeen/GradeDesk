@@ -120,6 +120,10 @@ def compact(row, *, default_model=None):
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
           'spelling_checked','card_spelling_evidence','score_ratio','revision','literal_chars','possible_reading','fallback_model')
     out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
+    if row.get('verdict')=='partial':
+        from core.engine import has_grammar_evidence
+        if has_grammar_evidence(row,row):
+            out.update(meaning_correct=True,grammar_error=row['grammar_error'].strip())
     if default_model and not out.get('read_model'):
         out['read_model']=default_model
     return out
@@ -401,7 +405,13 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
     def hold(reason,state='uncertain'):
         r.update(verdict='needs_review',reviewed=False,reason=reason)
         r.pop('auto_approved',None)
+        if first.get('verdict')=='partial':
+            from core.engine import grammar_half_rule
+            if grammar_half_rule(q):r.pop('score_ratio',None)
         return r,state
+    for vote in (first,new,recovery):
+        if _unsupported_grammar_half(q,vote):
+            return hold('语法半对缺少内容达标依据或本次原答错误片段，请核对。')
     if first.get('comparison_hold') or new.get('comparison_hold'):
         r.update(comparison_hold=True,uncertain=True)
         return hold('比较符号笔迹或位置证据不足，请教师核对原卷')
@@ -541,9 +551,18 @@ def pending_ties(run,questions,breaker):
                                                      for role in ('first','second')))}
 
 
+def _unsupported_grammar_half(q,vote):
+    if not vote or vote.get('verdict')!='partial' or vote.get('teacher_verdict'):
+        return False
+    from core.engine import grammar_half_rule,has_grammar_evidence,allows_partial
+    return grammar_half_rule(q) and (not q.get('confirmed') or q.get('needs_context')
+                                     or not allows_partial(q) or not has_grammar_evidence(vote,vote))
+
+
 def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_model=None):
     """Confirm agreement with additional complete, attributable image evidence."""
     if not third or third.get('model_request_failed'):return current,'missing'
+    if _unsupported_grammar_half(q,third):return current,'uncertain'
     if third.get('source_location_conflict') or third.get('final_source_conflict'):
         return current,'uncertain'
     if any(row and row.get('revision_state')=='cancelled' for row in (first,second,third)):
@@ -600,6 +619,7 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
             return {**third,'reason':third.get('reason','')+'（复判与精确仲裁均判错）'},'resolved'
     for prior in (first,second):
         if not prior or not _legible(prior) or prior.get('crop_suspect') or prior.get('model_request_failed'):continue
+        if _unsupported_grammar_half(q,prior):continue
         if first and first.get('crop_suspect') and first.get('read_box')==third.get('read_box'):continue
         if (prior.get('verdict')!=third['verdict'] or _text(prior,q)!=_text(third,q)
                 or not supports_position(prior) or not location_evidence_confirmed(prior,third)):continue

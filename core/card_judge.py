@@ -6,7 +6,7 @@ PROMPT="""你是教师的终审助手。只裁决这一个疑点，不重做试�
 
 PROMPT += ('按插入符和箭头将明确属于本题的补写并入原答，忽略明确作废的字迹。'
            '英语表达内容达标但有明确语法错误且规则要求半对时，判 partial，'
-           '另附 meaning_correct=true 及 grammar_error（逐字引用 answer 中出错的原答片段）。')
+           '另附 meaning_correct=true 及 grammar_error（逐字引用 answer 中出错的原答片段，保留完整单词和错误词尾）。')
 
 def card(run,row,q):
     from core.review_fast import crop_boxes
@@ -73,6 +73,7 @@ def adjudicate(row,q,reply,paper):
         if (letter not in choice_letters(q) or row.get('revision_state')
             or verdict!=('correct' if letter==choice_key(q) else 'incorrect')):return False
     spec=spelling_spec(q)
+    evidence={}
     if spec and spec[0]:
         if adjacent_printed_word_issue(q, answer.strip(), spec[0], spec[1]):
             return False
@@ -81,13 +82,19 @@ def adjudicate(row,q,reply,paper):
         if (verdict!='incorrect')!=match:return False
         if verdict=='partial' and not (len(answer.split())==2 and any(' ' not in k for k in spec[0])):return False
     elif verdict=='partial':
-        from core.engine import apply_rubric
+        from core.engine import apply_rubric, grammar_half_rule
         checked=apply_rubric(q,dict(transcription=answer.strip(),is_blank=False,uncertain=False),reply)
         if checked['verdict']!='partial':return False
         reason=checked['reason']
+        if grammar_half_rule(q):
+            evidence=dict(meaning_correct=True, grammar_error=checked['grammar_error'].strip())
     updated=dict(row,verdict=verdict,transcription=answer.strip(),uncertain=False,is_blank=False,
                  reason='疑点终审：'+reason[:220],score_ratio={'correct':1,'partial':.5,'incorrect':0}[verdict])
     updated.pop('model_request_failed',None)
+    # A card cannot inherit another reader's quote.
+    updated.pop('meaning_correct',None)
+    updated.pop('grammar_error',None)
+    updated.update(evidence)
     place_mark(updated,q,paper)
     if review_issue(updated) or not valid_box(updated.get('mark_box')):return False
     row.clear()
@@ -145,7 +152,7 @@ def _supported_read(pair, reply):
 def _third_read(candidate, model):
     from core.dual_review import compact
     keys = ('id', 'page', 'transcription', 'verdict', 'reason', 'score_ratio',
-            'mark_box', 'is_blank', 'uncertain')
+            'mark_box', 'is_blank', 'uncertain', 'meaning_correct', 'grammar_error')
     return compact({k: candidate[k] for k in keys if k in candidate}, default_model=model)
 
 
