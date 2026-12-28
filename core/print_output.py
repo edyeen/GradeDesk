@@ -151,7 +151,13 @@ def proof_png(item, side, paper, offset, calibration, crop_mm):
                            calibration=calibration, projection=item.get('projection'), marks=item.get('marks'))
         page = doc[0]
         area = fitz.Rect(left*mm, top*mm, (paper[0]-right)*mm, (paper[1]-bottom)*mm)
-        page.insert_image(area, stream=pdf_image_bytes(item['scan']), keep_proportion=False, overlay=False)
+        if item.get('aligned') and item.get('projection') is not None:
+            from core.paper_view import paper_pixels
+            from core.geometry import encode
+            background = encode(paper_pixels(item['aligned'],paper,item['projection']))
+        else:
+            background = item['scan']
+        page.insert_image(area, stream=pdf_image_bytes(background), keep_proportion=False, overlay=False)
         scale = min(3, 2800 / max(page.rect.width, page.rect.height))
         return page.get_pixmap(matrix=fitz.Matrix(scale, scale)).tobytes('png')
 

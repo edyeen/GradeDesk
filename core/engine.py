@@ -460,7 +460,7 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
   pg=doc.new_page(width=width*mm,height=height*mm)
   if backgrounds:
    bg=backgrounds[i]
-   pg.insert_image(pg.rect,stream=bytes(bg) if isinstance(bg,(bytes,bytearray)) else pdf_image_bytes(bg))
+   pg.insert_image(pg.rect,stream=bytes(bg) if isinstance(bg,(bytes,bytearray)) else pdf_image_bytes(bg),keep_proportion=False)
   shape=pg.new_shape()
   for r in results:
    if r['page']!=pno:continue

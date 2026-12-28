@@ -93,7 +93,10 @@ def crop_boxes(run,row,question,aligned):
         if frame:
             # The pipeline stores the read windows and local ink in template
             # space, but answer_bbox and review_pages in paper-frame space.
+            local_ink=boxes[3]
             boxes=[physical_box(box,frame) if valid_box(box) else None for box in boxes[:5]]+boxes[5:]
+            if row.get('tf_status')=='resolved' or local_ink==row.get('final_answer_bbox'):
+                boxes[3]=local_ink
         target=question.get('write_box') if aligned else None
         if frame and valid_box(target):target=physical_box(target,frame)
         if aligned and question.get('omr_boxes'):

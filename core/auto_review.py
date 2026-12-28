@@ -315,9 +315,11 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
 def grade_with_review(config,questions,templates,submission,paper,record,progress=lambda _:None,*,reviewer=None,scope='issues',only_ids=None,prepared=None,resume_initial=None):
     from core.choice_stats import record_choices
     from core.layout import enforce_run_review_holds
+    from core.review_position import restore_reliable_positions
     run=_grade_run(config,questions,templates,submission,paper,record,progress,reviewer=reviewer,scope=scope,only_ids=only_ids,prepared=prepared,resume_initial=resume_initial)
     if run.get('grading_mode')=='precise':
         enforce_run_review_holds(run)
+    restore_reliable_positions(run, questions, paper)
     return record_choices(questions,run)
 
 def _grade_run(config,questions,templates,submission,paper,record,progress,*,reviewer,scope,only_ids,prepared,resume_initial):

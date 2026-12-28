@@ -1371,8 +1371,10 @@ class Workflow:
         if run.get('coordinate_space')!='template':messagebox.showinfo('更新结果','旧版使用扫描坐标，请用本版本重新批改。');return
         try:
             frame=print_frames(self.project,bid,side).get(sub.get('id'))
-            sheet_projection(self.project['blank'][side-1],run,sub,side,self.paper_size(),
-                             self.project.get('card_mode'),frame)
+            from core.paper_view import PaperViews
+            if PaperViews(self.project,self.paper_size()).plane(run,side) is None:
+                sheet_projection(self.project['blank'][side-1],run,sub,side,self.paper_size(),
+                                 self.project.get('card_mode'),frame)
         except ValueError as e:messagebox.showerror('请核对套印定位',str(e));return
         active=[i for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid and not s.get('excluded')]
         if not active:return

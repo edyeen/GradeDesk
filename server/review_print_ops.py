@@ -16,6 +16,7 @@ from core.digital import export as export_digital_pdf
 from core.image_store import image_bytes
 from core.layout import output_issue, review_issue
 from core.learning import assignment_snapshot, trends, write_learning_csv
+from core.paper_view import PaperViews, original_box, paper_pixels, present
 from core.marks import DECIDED, init_mark, mark_options, paper_mark_inputs, score, valid_box
 from core.platform_utils import open_path
 from core.print_calibration import calibration_source, inset, output_calibration, saved_calibration
@@ -35,6 +36,7 @@ from core.project_stats import ALL_BATCHES, project_statistics
 from core.regrade import reconcile_teacher_transcription, reshape_mark_for_verdict
 from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
+from core.review_position import accept_position, can_keep_grade, reliable_position
 from core.scorecard import render as render_scorecard
 from core.stat_sheet import ReportOptions, blank_overrides, report_pdf, write_report
 from core.report_background import aligned_candidates, requires_review, report_templates
@@ -62,33 +64,53 @@ def _active_runs(session):
     return [by_sub[k] for k in sorted(by_sub)]
 
 
-def _run_version(session, run):
-    key = (getattr(session, 'project_generation', 0), run.get('revision'), id(run), run.get('time'))
+def _paper_views(session):
+    paper = (session.project.get('settings') or {}).get('paper') or session.equipment['paper']
+    return PaperViews(session.project,paper)
+
+
+def _run_version(session, run, planes=None):
+    if planes is None:
+        planes = _paper_views(session).planes(run)
+    key = (getattr(session, 'project_generation', 0), run.get('revision'), id(run), run.get('time'), planes)
     return hashlib.sha256(repr(key).encode()).hexdigest()[:24]
 
 
-def _review_token(session, run, row):
+def _review_token(session, run, row, planes=None):
     """Identify the exact result shown, even if grading later replaces this run in-place."""
-    data = (_run_version(session, run), row)
+    data = (_run_version(session, run, planes), row)
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _enrich_row(session, run, row, question, original):
+def _pending_review(row, question):
+    # 旧记录可能没存位置状态。没有落点的普通题仍须列入快刷，涂卡题由选项定位。
+    return (review_issue(row) or row.get('verdict') not in DECIDED
+            or (not (question or {}).get('omr_boxes') and not valid_box(row.get('mark_box'))))
+
+
+def _enrich_row(session, run, row, question, original, planes=None):
     from core.marks import review_symbol
     paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
     saved_row = row
+    row = dict(saved_row)
     if (question or {}).get('omr_boxes'):
         # 旧作业可能保存了整行候选框。仅在显示副本上更新拖动起点，保留原记录和撤销凭据。
         from core.omr_marks import place
-        row = dict(row)
         if not row.get('position_pending') and not row.get('geometry_review'):
             place(row, question, paper, run=run, questions=session.project['questions'])
     else:
+        # 快刷只展示已有落点，不能把临时生成的居中占位框写进旧记录或撤销凭据。
+        if not valid_box(row.get('mark_box')):
+            row.update(mark_box=None, position_pending=True)
+        elif reliable_position(run, row, question, interactive=True):
+            accept_position(row)
         init_mark(row, question)
     side = row.get('page', 1)
     aligned = bool(run.get('review_pages', {}).get(str(side)))
     crop_rect, target_box = crop_boxes(run, row, question or {}, aligned)
-    return {
+    if planes is None:
+        planes = _paper_views(session).planes(run)
+    return present({
         'id': row['id'],
         'page': side,
         'label': (question or {}).get('label') or row['id'],
@@ -101,8 +123,11 @@ def _enrich_row(session, run, row, question, original):
         'transcription': row.get('transcription') or '',
         'reason': row.get('reason') or '',
         'reviewed': bool(row.get('reviewed', False)),
-        'issue': bool(review_issue(row)),
-        'output_issue': bool(output_issue(row)),
+        'issue': bool(_pending_review(saved_row, question) or review_issue(row)),
+        'can_keep_grade': bool((saved_row.get('geometry_review') or saved_row.get('position_pending'))
+                               and not row.get('geometry_review') and not row.get('position_pending')
+                               and can_keep_grade(run, row)),
+        'output_issue': bool(output_issue(saved_row) or output_issue(row)),
         'position_pending': bool(row.get('position_pending', False)),
         'geometry_review': bool(row.get('geometry_review', False)),
         'geometry_note': row.get('geometry_note') or '',
@@ -113,8 +138,8 @@ def _enrich_row(session, run, row, question, original):
         'crop_rect': crop_rect,
         'target_box': target_box,
         'score': score(row),
-        'review_token': _review_token(session, run, saved_row),
-    }
+        'review_token': _review_token(session, run, saved_row, planes),
+    }, planes)
 
 
 def _journal_summary(session):
@@ -161,7 +186,9 @@ def get_review_state(session):
 
         run_summaries = []
         issues = []
+        views = _paper_views(session)
         for run_idx, run in _active_runs(session):
+            planes = views.planes(run)
             sub_idx = run['submission']
             sub = subs[sub_idx]
             bid = sub.get('batch_id') or ''
@@ -170,11 +197,12 @@ def get_review_state(session):
             correct = sum(1 for r in results if r.get('verdict') == 'correct')
             partial = sum(1 for r in results if r.get('verdict') == 'partial')
             incorrect = sum(1 for r in results if r.get('verdict') == 'incorrect')
-            pending = sum(1 for r in results if review_issue(r))
+            pending = sum(1 for r in results if _pending_review(r, qs.get(r['id'])))
             total_score = sum(score(r) for r in results)
             run_summaries.append({
                 'run_index': run_idx,
-                'run_version': _run_version(session, run),
+                'run_version': _run_version(session, run, planes),
+                'paper_warning': views.warning(run,planes),
                 'submission': sub_idx,
                 'sheet_no': sheet_nos.get(sub_idx, sub_idx + 1),
                 'batch_id': bid,
@@ -190,8 +218,8 @@ def get_review_state(session):
                 'score': round(total_score, 2),
             })
             for row in sorted(results, key=lambda r: r.get('page', 1)):
-                if review_issue(row):
-                    enriched = _enrich_row(session, run, row, qs.get(row['id']), orig_map.get(row['id']))
+                if _pending_review(row, qs.get(row['id'])):
+                    enriched = _enrich_row(session, run, row, qs.get(row['id']), orig_map.get(row['id']), planes)
                     issues.append({
                         'run_index': run_idx,
                         'submission': sub_idx,
@@ -224,7 +252,8 @@ def get_review_run(session, run_index: int):
         bid = sub.get('batch_id')
         sides = list(sub.get('mapping', [1]))
         offsets = {str(side): list(offset_for(session.project, bid, side)) for side in sides}
-        items = [_enrich_row(session, run, row, qs.get(row['id']), orig_map.get(row['id'])) for row in run.get('results', [])]
+        planes = _paper_views(session).planes(run)
+        items = [_enrich_row(session, run, row, qs.get(row['id']), orig_map.get(row['id']), planes) for row in run.get('results', [])]
         return {
             'run_index': run_index,
             'submission': sub_idx,
@@ -262,10 +291,18 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if row is None:
             raise FileNotFoundError(f'找不到题目复核记录：{question_id}')
 
-        if 'review_token' in payload and (payload['review_token'] != _review_token(session, run, row)
+        planes = _paper_views(session).planes(run)
+        if 'review_token' in payload and (payload['review_token'] != _review_token(session, run, row, planes)
                                           or run_index not in dict(_active_runs(session))):
             raise ValueError('本题已重新批改或修改，已保留最新结果。请重新查看原卷后判分。')
+        if 'mark_box' in payload:
+            box = original_box(payload['mark_box'],planes.get(str(row['page'])))
+            if not valid_box(box):
+                raise ValueError('批注位置超出已对齐的卷面。请在题目附近重新选择。')
+            payload = dict(payload, mark_box=box)
         before = copy.deepcopy(row)
+        saved_row = row
+        row = dict(saved_row)
         q = next((item for item in session.project.get('questions', []) if item.get('id') == question_id), {})
         q_ver = int(q.get('region_version', 0))
         paper = (session.project.get('settings') or {}).get('paper') or session.equipment['paper']
@@ -323,6 +360,18 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if 'check_style' in payload and payload['check_style']:
             row['check_style'] = str(payload['check_style'])
         position_confirmed = False
+        keep_visible_box = False
+        if (payload.get('confirm_position') and 'mark_box' not in payload and not teacher_decided
+                and row.get('verdict') in DECIDED and not can_keep_grade(run, row)):
+            raise ValueError('本题仍有判分疑点，请先核对原卷并判分。')
+        # 作答内容由教师决定；仅保留原判时仍需检查该判分本身是否可靠。
+        if ('mark_box' not in payload and not transcription_only_edit
+                and (teacher_decided or payload.get('reviewed') is True or payload.get('confirm_position'))
+                and reliable_position(run, row, q, interactive=True)
+                and (teacher_decided or can_keep_grade(run, row))):
+            accept_position(row)
+            # 老卷可能没有笔迹框，改圈为勾时也不能把教师正在看的原框移到题框角落。
+            keep_visible_box = not any(valid_box(row.get(k)) for k in ('answer_bbox', 'ink_bbox', 'final_answer_bbox'))
         if payload.get('confirm_position') and row.get('position_pending') and 'mark_box' not in payload and not valid_box(row.get('answer_bbox')):
             raise ValueError('请先点击原卷上的实际批注位置。')
         if 'mark_box' in payload:
@@ -348,7 +397,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             position_confirmed = True
 
         # Blank items can anchor to the printed question number or write box when missing mark_box.
-        if not q.get('omr_boxes') and row.get('is_blank') and not valid_box(row.get('mark_box')):
+        if teacher_decided and not q.get('omr_boxes') and row.get('is_blank') and not valid_box(row.get('mark_box')):
             mark_q, _ = paper_mark_inputs(row, q, run)
             anchor = next((b for b in (row.get('print_number_bbox'), mark_q.get('number_bbox'), mark_q.get('write_box')) if valid_box(b)), None)
             if anchor is not None:
@@ -361,7 +410,8 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 init_mark(row)
                 position_confirmed = True
 
-        if teacher_decided and 'mark_box' not in payload and not q.get('omr_boxes'):
+        if (teacher_decided and 'mark_box' not in payload and not q.get('omr_boxes') and not keep_visible_box
+                and not row.get('geometry_review') and not row.get('position_pending')):
             reshape_mark_for_verdict(row, old_verdict, q, paper, run=run)
 
         if transcription_only_edit:
@@ -369,6 +419,12 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         if q.get('omr_boxes') and (teacher_decided or transcription_only_edit):
             from core.omr_marks import place
             place(row, q, paper, run=run, questions=session.project['questions'])
+
+        if (position_confirmed and not teacher_decided and not transcription_only_edit
+                and (before.get('geometry_review') or before.get('position_pending'))
+                and row.get('verdict') in DECIDED and not review_issue(row) and not can_keep_grade(run, row)):
+            # 允许先移位再判分。仅移位不能顺带认定有疑点的转录或未完成的判分。
+            row['transcription_needs_verdict'] = True
 
         explicit_reviewed = payload.get('reviewed')
         if explicit_reviewed is False:
@@ -402,8 +458,12 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 row.pop('auto_approved', None)
 
         action = str(payload.get('action') or row.get('verdict') or 'edit')
+        saved_row.clear()
+        saved_row.update(row)
+        row = saved_row
         record_journal(session, run, [row], action=action, before=before)
-        if any(row.get(k) != before.get(k) for k in ('verdict', 'is_blank', 'mark_box', 'manual_mark', 'transcription')):
+        if any(row.get(k) != before.get(k) for k in ('verdict', 'is_blank', 'mark_box', 'manual_mark', 'transcription',
+                                                      'position_pending', 'geometry_review')):
             _invalidate_review_print(session, run, row)
         _checkpoint(session)
         detail = get_review_run(session, run_index)
@@ -477,6 +537,11 @@ def review_page_image(session, run_index: int, side: int):
             raise FileNotFoundError('找不到对应的批改记录。')
         run = runs[run_index]
         entry = run.get('review_pages', {}).get(str(side))
+        views = _paper_views(session)
+        projection = views.plane(run,side)
+        if projection is not None:
+            from core.geometry import encode
+            return image_bytes(encode(paper_pixels(entry,views.paper,projection))), 'image/png'
         if entry is None:
             sub = session.project['submissions'][run['submission']]
             mapping = sub.get('mapping', [])
@@ -532,6 +597,7 @@ def get_print_state(session, batch_id: str | None = None):
             for side in side_list:
                 ready = False
                 per_sheet = False
+                master_note = ''
                 reason = ''
                 count = 0
                 try:
@@ -539,6 +605,8 @@ def get_print_state(session, batch_id: str | None = None):
                     ready = bool(plan)
                     count = len(plan)
                     per_sheet = ready and all(item.get('student_scan') for item in plan)
+                    if ready and all(item.get('master_note') for item in plan):
+                        master_note = plan[0]['master_note']
                 except ValueError as exc:
                     reason = str(exc)
                 cal_src, cal_val = calibration_source(dev, side, paper)
@@ -547,6 +615,7 @@ def get_print_state(session, batch_id: str | None = None):
                     'label': f'第 {side} 页' if chosen_batch.get('booklet') else '正面' if side == 1 else '背面',
                     'ready': ready,
                     'student_scan': per_sheet,
+                    'master_note': master_note,
                     'reason': reason,
                     'count': count,
                     'offset': list(offset_for(session.project, chosen_id, side)),
@@ -644,11 +713,15 @@ def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = T
                 subs.append(item)
             runs = []
             if annotated:
+                views = PaperViews(project,paper)
                 for index, run in latest_runs(project, batch_id).items():
                     if index in selected:
-                        runs.append(copy.deepcopy({k: run[k] for k in
-                            ('submission', 'revision', 'coordinate_space', 'review_pages', 'results') if k in run}))
-            snapshot = dict(submissions=subs, runs=runs, revision=revision)
+                        copy_run = copy.deepcopy({k: run[k] for k in
+                            ('submission', 'revision', 'coordinate_space', 'review_pages', 'registrations', 'results') if k in run})
+                        copy_run['_paper_planes'] = views.planes(run)
+                        runs.append(copy_run)
+            snapshot = dict(submissions=subs, runs=runs, revision=revision,
+                            questions=copy.deepcopy(project.get('questions', [])) if annotated else [])
 
         started = 0
         def progress(message):
@@ -1185,6 +1258,17 @@ def paper_setup(session,action,side,path,batch_id, *, crop_mm=None, numbers='', 
             count=match_student_sheets(project,batch_id,side,paper,crop_mm=crop_mm,numbers=numbers,fixed_origin=fixed_origin)
             message=f'已按 {count} 张学生原卷逐张定位，批改和复核结果均保留。请先按实际大小试印首张。'
         elif action in ('match','reset') and batch_id:
+            if action == 'match':
+                views = PaperViews(project,paper)
+                active = latest_runs(project,batch_id)
+                targets = [i for i,sub in enumerate(project['submissions'])
+                           if sub.get('batch_id') == batch_id and not sub.get('excluded')
+                           and not sub.get('teacher_scored') and side in sub.get('mapping',[])]
+                if targets and all(i in active and views.plane(active[i],side) is not None for i in targets):
+                    # Auto-fit stays derived from current data. Saving it as a manual
+                    # frame would disable re-fitting on the next scan or regrade.
+                    return {'message':views.summary(batch_id,side),'print':get_print_state(session,batch_id),
+                            'state':session.state_summary()}
             frame=batch_frame(project,batch_id,side,paper) if action=='match' else None
             update_print_frames(project,batch_id,side,list(batch_sheets(project,batch_id,side)),frame)
             message=('本面已恢复模板比例' if not frame else

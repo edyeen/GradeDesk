@@ -1283,7 +1283,9 @@ def _pending_snapshot(session):
 
 
 def get_batches_state(session):
+    from core.paper_view import PaperViews
     with session._lock:
+        views = PaperViews(session.project,(session.project.get('settings') or {}).get('paper') or [195,270])
         batches = session.project.get('batches', [])
         submissions = session.project.get('submissions', [])
         runs = session.project.get('runs', [])
@@ -1309,6 +1311,7 @@ def get_batches_state(session):
                     'name': sub.get('name', f'原纸 {sheet_no:03d}'),
                     'page_count': len(sub.get('pages', [])),
                     'paper_check': any(p.get('hanvon_paper_check') for p in sub.get('pages', []) if isinstance(p, dict)),
+                    'paper_warning': views.warning(run,views.planes(run)) if run else '',
                     'mapping': list(sub.get('mapping', [])),
                     'excluded': bool(sub.get('excluded', False)),
                     'student_id': sub.get('student_id') or '',

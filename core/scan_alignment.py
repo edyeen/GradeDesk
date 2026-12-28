@@ -40,82 +40,119 @@ def check_coverage(template, aligned, reg, questions):
     reg['alignment_note']='部分题区之外的纸边超出扫描范围，已核对全部题目和答题区'
 
 
+class _CardPrintMismatch(ValueError):
+    """Corner geometry fits, but the interior print contradicts that fit."""
+
+
+def _card_gray(rgb):
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb
+
+
 def register_corner_fiducials(template, scan):
-    """Fast, sub-millimeter 4-corner fiducial block perspective registration for standard OMR answer sheets."""
-    from core.geometry import encode
+    """Fit printed corner blocks, then verify the warp on independent interior print."""
+    from core.geometry import encode, warp_registered
     a = template if isinstance(template, np.ndarray) else decode(template)
     b = scan if isinstance(scan, np.ndarray) else decode(scan)
     h, w = a.shape[:2]
     sh, sw = b.shape[:2]
-    if abs((sw / sh) / (w / h) - 1) > .06:
+    if not .8 <= (sw / sh) / (w / h) <= 1.25:
         raise ValueError('纸面比例不一致')
 
-    def find_four_corners(rgb):
+    def find_four_corners(rgb, expected=None):
         ih, iw = rgb.shape[:2]
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb
-        zones = [
-            (0, int(ih * .12), 0, int(iw * .18)),           # top-left
-            (0, int(ih * .12), int(iw * .82), iw),          # top-right
-            (int(ih * .83), ih, 0, int(iw * .18)),          # bottom-left
-            (int(ih * .83), ih, int(iw * .82), iw),         # bottom-right
-        ]
-        pts = []
-        sizes = []
-        for y0, y1, x0, x1 in zones:
-            roi = gray[y0:y1, x0:x1]
-            mask = (roi < 105).astype('uint8') * 255
-            best = None
-            best_area = 0
-            for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
-                cx, cy, cb, cd = cv2.boundingRect(c)
-                area = cv2.contourArea(c)
-                # Typical answer-sheet corner block: solid dark rectangle/square
-                if not (.008 * iw <= cb <= .09 * iw and .003 * ih <= cd <= .035 * ih and .7 <= cb / max(1, cd) <= 6.0):
+        dx, dy = round(iw * .20), round(ih * .18)
+        blocks = []
+        for i, (x0, y0) in enumerate(((0, 0), (iw-dx, 0), (0, ih-dy), (iw-dx, ih-dy))):
+            mask = (_card_gray(rgb[y0:y0+dy, x0:x0+dx]) < 110).astype('uint8')
+            _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
+            candidates = []
+            for k, (x, y, bw, bh, area) in enumerate(stats[1:], 1):
+                if not (.007*iw <= bw <= .10*iw and .003*ih <= bh <= .04*ih):
                     continue
-                if area < .72 * cb * cd:
+                # A clipped bar, hollow option frame or text outline is not a solid block.
+                if x == 0 or y == 0 or x+bw == dx or y+bh == dy or area < .58*bw*bh:
                     continue
-                if area > best_area:
-                    M = cv2.moments(c)
-                    if M['m00'] > 0:
-                        best = (x0 + M['m10'] / M['m00'], y0 + M['m01'] / M['m00'])
-                        best_area = area
-                        best_sz = (cb, cd)
-            if best is None:
-                return None
-            pts.append(best)
-            sizes.append(best_sz)
-        # All 4 corner blocks must have consistent width & height
-        ws = [s[0] for s in sizes]
-        hs = [s[1] for s in sizes]
-        if max(ws) > 1.45 * min(ws) or max(hs) > 1.45 * min(hs):
-            return None
-        return np.float32(pts)
+                component = (labels[y:y+bh, x:x+bw] == k).astype('uint8')
+                _, (u, v), angle = cv2.minAreaRect(cv2.findNonZero(component))
+                if abs(angle) > 45:
+                    u, v = v, u
+                u, v = u+1, v+1
+                if not .60 <= u/v <= 6.5 or area < .80*u*v:
+                    continue
+                cx, cy = centers[k] + [x0, y0]
+                block = np.array([cx, cy, u, v])
+                # Prefer outer page marks to filled bubbles. On the scan, compare
+                # with the corresponding corner, never with the other three bars.
+                if expected is None:
+                    score = min(cx, iw-cx)/iw + min(cy, ih-cy)/ih
+                else:
+                    delta = np.abs(block - expected[i])
+                    score = delta[0]/iw + delta[1]/ih + .10*sum(delta[2:]/expected[i, 2:])
+                candidates.append((score, block))
+            if not candidates:
+                raise ValueError('无四角定位块' if expected is None else '扫描件缺少四角定位块')
+            blocks.append(min(candidates, key=lambda c: c[0])[1])
+        return np.float32(blocks)
 
-    src_pts = find_four_corners(a)
-    if src_pts is None:
-        raise ValueError('无四角定位块')
-    dst_pts = find_four_corners(b)
-    if dst_pts is None:
-        raise ValueError('扫描件缺少四角定位块')
-
-    H = cv2.getPerspectiveTransform(src_pts, dst_pts)
-    aligned = cv2.warpPerspective(b, np.linalg.inv(H), (w, h), borderValue=(255, 255, 255))
-
-    # Cross-check interior printed content correlation so a different test paper with 4 corner blocks is never accepted!
-    ga = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
-    gb = cv2.cvtColor(aligned, cv2.COLOR_RGB2GRAY)
-    mid_a = cv2.Sobel(ga[int(h * .16):int(h * .85), int(w * .10):int(w * .90)], cv2.CV_32F, 1, 1)
-    mid_b = cv2.Sobel(gb[int(h * .16):int(h * .85), int(w * .10):int(w * .90)], cv2.CV_32F, 1, 1)
-    denom = float(np.linalg.norm(mid_a) * np.linalg.norm(mid_b))
-    corr = float((mid_a * mid_b).sum() / denom) if denom > 1e-6 else 0.0
-    if corr < .32:
-        raise ValueError('四角对齐后内部版面不匹配')
-
-    reg = dict(
-        source_size=[w, h], target_size=[sw, sh], inliers=4,
-        heldout_p95_px=0.5, mode='corner_fiducials', homography=H.tolist(),
-    )
+    src = find_four_corners(a)
+    expected = src * [sw/w, sh/h, sw/w, sh/h]
+    dst = find_four_corners(b, expected)
+    if np.max(np.abs(dst[:, :2] - expected[:, :2]) / [sw, sh]) > .14:
+        raise ValueError('四角定位块位置分布不一致')
+    H = cv2.getPerspectiveTransform(src[:, :2].copy(), dst[:, :2].copy())
+    # Predict each bar's dimensions from the local perspective, including DPI
+    # and margin changes. The four bars may intentionally encode orientation.
+    axes = src[:, None, :2] + np.eye(2, dtype=np.float32) * src[:, None, 2:]
+    projected = cv2.perspectiveTransform(axes, H) - dst[:, None, :2]
+    sizes = np.linalg.norm(projected, axis=2)
+    if not np.isfinite(sizes).all() or np.any(abs(sizes - dst[:, 2:]) > np.maximum(2, .26*sizes)):
+        raise ValueError('对应角的定位块尺寸不一致')
+    reg = dict(source_size=[w, h], target_size=[sw, sh], inliers=4,
+               mode='corner_fiducials', homography=H.tolist())
+    aligned = warp_registered(b, reg, (w, h), border=(255, 255, 255))
+    errors = _verify_card_print(a, aligned)
+    reg.update(heldout_tiles=len(errors), heldout_p95_px=float(np.percentile(errors, 95)))
     return encode(aligned), reg
+
+
+def _verify_card_print(reference, aligned):
+    # The same corner pattern can be used on several pages. Independently
+    # measure interior print offsets in disjoint tiles, excluding the header.
+    ga, gb = _card_gray(reference), _card_gray(aligned)
+    h, w = ga.shape
+    radius = max(3, round(.005*w))
+    xs = np.linspace(.08*w, .92*w, 8).astype(int)
+    ys = np.linspace(.16*h, .88*h, 9).astype(int)
+    errors = []
+    printed_rows = verified_rows = strong = total = 0
+    missing_row = False
+    for y, v in zip(ys, ys[1:]):
+        count = matches = 0
+        for x, u in zip(xs, xs[1:]):
+            patch = ga[y:v, x:u]
+            # Blank areas and uninterrupted ruling cannot identify a page.
+            if (patch < 180).mean() < .004 or any(
+                    cv2.Sobel(patch, cv2.CV_16S, dx, dy).std() < 15 for dx, dy in ((1, 0), (0, 1))):
+                continue
+            count += 1
+            window = gb[y-radius:v+radius, x-radius:u+radius]
+            scores = cv2.matchTemplate(window, patch, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (i, j) = cv2.minMaxLoc(scores)
+            error = np.hypot(i-radius, j-radius)
+            # Filling an option lowers its correlation even at the right location.
+            if score >= .44 and error <= max(1.6, .002*w):
+                errors.append(error)
+                matches += 1
+                strong += score >= .60
+        missing_row |= count >= 2 and matches == 0
+        total += count
+        printed_rows += count > 0
+        verified_rows += matches > 0
+    if total < 4 or printed_rows < 2:
+        raise ValueError('四角对齐后可验证的印刷图样不足')
+    if missing_row or len(errors) < .70*total or strong < .50*total or verified_rows < 2:
+        raise _CardPrintMismatch('四角对齐后内部版面不匹配')
+    return errors
 
 
 def register_print_tiles(template, scan):
@@ -233,8 +270,10 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
             raise ValueError(next((r for r in reasons if '超出扫描范围' in r),
                                   next((r for r in reasons if '试题' in r),reasons[0])))
         faults=[]
-        methods=(register_corner_fiducials,register_clean,register,register_print_tiles)
-        for method in ((feed_align,)+methods if card else methods+(feed_align,)):
+        verify_card_print=False
+        methods=(register_clean,register,register_print_tiles)
+        fallback=(feed_align,)+methods if card else methods+(feed_align,)
+        for method in (register_corner_fiducials,)+fallback:
             try:
                 aligned,reg=(method(basis,scan,arrays=arrays) if method is register_clean
                              else method(arrays[0],arrays[1]) if method is register_corner_fiducials
@@ -252,6 +291,11 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
                         pass  # Keep the previously verified transform.
                     else:
                         aligned,reg=improved,candidate
+                if verify_card_print:
+                    # A different page can share both the four bars and the
+                    # printed question numbers. Require the fallback to resolve
+                    # the earlier contradiction on the actual corrected image.
+                    _verify_card_print(arrays[0], aligned if isinstance(aligned,np.ndarray) else decode(aligned))
                 if isinstance(aligned,np.ndarray):aligned=encode(aligned)
                 reg['mode']=reg.get('mode','registered')
                 reg['accepted']=True
@@ -265,7 +309,9 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
                 aligned['pdf_mm']=template.get('pdf_mm')
                 prepared[side]=(aligned,reg)
                 break
-            except (ValueError,cv2.error) as exc:faults.append(str(exc))
+            except (ValueError,cv2.error) as exc:
+                if isinstance(exc,_CardPrintMismatch):verify_card_print=True
+                faults.append(str(exc))
         else:
             why=next((f for f in faults if '超出扫描范围' in f or '缺少模板印刷内容' in f),faults[-1])
             detail=('实扫 '+dimensions(scan)+'。') if scan.get('scan_mm') else ''

@@ -486,6 +486,7 @@ export interface PendingScanState {
 
 export interface SubmissionSummary {
   paper_check?: boolean;
+  paper_warning?: string;
   sheet_id?: string;
   index: number;
   sheet_no: number;
@@ -526,6 +527,7 @@ export interface BatchesState {
 
 export interface ReviewRunSummary {
   run_version: string;
+  paper_warning?: string;
   run_index: number;
   submission: number;
   sheet_no: number;
@@ -560,6 +562,7 @@ export interface ReviewItem {
   output_issue: boolean;
   position_pending: boolean;
   geometry_review: boolean;
+  can_keep_grade?: boolean;
   geometry_note: string;
   symbol?: {box: NormBox; boxes?: NormBox[]; paper: number[]; paths: number[][][]; circle: boolean} | null;
   mark_box: NormBox | null;
@@ -613,6 +616,7 @@ export interface ReviewRunDetail {
 
 export interface PrintFaceStatus {
   student_scan?: boolean;
+  master_note?: string;
   side: number;
   label: string;
   ready: boolean;

@@ -84,6 +84,9 @@ def offset_for(project, batch_id, page):
 
 def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sheet_numbers='',skip_teacher=False):
     from core.print_reframe import print_frames,page_key,sheet_projection,scan_edges
+    from core.paper_view import PaperViews
+    paper=project.get('settings',{}).get('paper',[195,270])
+    views=PaperViews(project,paper)
     frames=print_frames(project,batch_id,side)
     blank=project.get('blank',[])
     template_key=page_key(blank[side-1]) if frames and 1<=side<=len(blank) else None
@@ -112,13 +115,18 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
         from core.layout import calibration_valid
         projection=None
         by_scan=False
+        auto=None
         if run.get('coordinate_space')=='template':
             frame=frames.get(s.get('id'))
             if side<=len(project.get('blank',[])):
-                template=project['blank'][side-1];paper=project.get('settings',{}).get('paper',[195,270])
+                template=project['blank'][side-1]
                 try:
-                    projection,by_scan=sheet_projection(template,run,s,side,paper,
-                                                        project.get('card_mode'),frame,template_key)
+                    auto=views.plane(run,side)
+                    if auto is not None:
+                        projection=auto
+                    else:
+                        projection,by_scan=sheet_projection(template,run,s,side,paper,
+                                                            project.get('card_mode'),frame,template_key)
                 except ValueError as exc:
                     raise ValueError(f'原纸 {numbers[i]:03d} · {exc}') from exc
             elif frame:raise ValueError('缺少对应试题模板，无法使用套印基准。')
@@ -135,6 +143,8 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
             corner_marks(project,run,missing)
         plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':output_rows,
                       'scan':s['pages'][s['mapping'].index(side)],'projection':projection,'student_scan':by_scan})
+        if auto is not None:
+            plans[-1].update(master_note=views.summary(batch_id,side), aligned=run['review_pages'][str(side)])
     return list(reversed(plans)) if reverse else plans
 
 

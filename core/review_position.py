@@ -1,0 +1,138 @@
+"""复用已落在本题作答上的批注，不重定位，也不重判。"""
+from core.layout import answer_needs_review, review_issue, row_incomplete_review_reason
+from core.marks import DECIDED, paper_mark_inputs, valid_box
+
+
+def _inside(center, box):
+    x, y = center
+    return valid_box(box) and box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _center(box):
+    return ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+
+
+def _fits(box, area):
+    # 与旧版的作答框核验一致，边缘给圈线和书写出头留少量余量。
+    return (valid_box(box) and _inside(_center(box), area)
+            and all(area[i] - .01 <= box[i] < box[i + 2] <= area[i + 2] + .01 for i in (0, 1)))
+
+
+def reliable_position(run, row, question, *, interactive=False, paper=None, questions=()):
+    """只认已有纸面落点。作答内容尚有疑问时，教师仍可单独判分。"""
+    if not (row.get('geometry_review') or row.get('position_pending')):
+        return False
+    box = row.get('mark_box')
+    if (not valid_box(box) or not question
+            or question.get('id') != row.get('id') or not row.get('page') or question.get('page') != row['page']
+            or run.get('coordinate_space') != 'template'
+            or any(row[k] != question.get('region_version', 0)
+                   for k in ('region_version', 'mark_region_version', 'verdict_region_version') if k in row)
+            or any(row.get(k) for k in ('region_stale', 'answer_stale', 'source_location_conflict',
+                                        'final_source_conflict', 'other_choice_box', 'crop_suspect'))
+            or any(question.get(k) for k in ('native_multi_review', 'native_binding_conflict',
+                                             'auto_layout_note', 'needs_context'))):
+        return False
+    registration = (run.get('registrations') or {}).get(str(row['page'])) or {}
+    if any(registration.get(k) is False for k in ('alignment_checked', 'ok', 'accepted')):
+        return False
+    if (box in ([.48, .48, .52, .52], [.45, .45, .55, .55])
+            or row.get('revision_state') in ('ambiguous', 'cancelled')
+            or (row.get('revision_state') in ('replaced', 'inserted') and not valid_box(row.get('final_answer_bbox')))
+            or (row.get('auto_review') == 'unresolved' and row.get('revision_state'))):
+        return False
+    if question.get('omr_boxes'):
+        # 涂卡勾在格外，需单独核验实涂格与确定的标记图形。
+        return _verified_fill(run, row, question, registration, paper, questions)
+    # 题框和差分墨迹可能来自模板，answer_bbox 与最终补写框已经是纸面坐标。
+    q, ink = paper_mark_inputs(row, question, run)
+    center = _center(box)
+    area = q.get('write_box')
+    if row.get('manual_mark') or row.get('teacher_position'):
+        return _fits(box, area) or (row.get('is_blank') and _fits(box, q.get('number_bbox')))
+    if any(row.get(k) for k in ('geometry_uncertain', 'ink_review_reason', 'candidate_source', 'candidate_bbox')):
+        return False
+    if row.get('is_blank'):
+        if (row.get('ink_state') != 'no_ink' or valid_box(ink) or valid_box(row.get('final_answer_bbox'))
+                or (row.get('transcription') or '').strip()):
+            return False
+        if not question.get('answer_slot') and valid_box(q.get('number_bbox')):
+            area = q['number_bbox']
+        evidence = [row.get('print_number_bbox') or row.get('slot_box')]
+    else:
+        if row.get('ink_state') not in (None, 'ink') or (row.get('ink_state') == 'ink' and not valid_box(ink)):
+            return False
+        evidence = [b for b in (ink, row.get('answer_bbox'), row.get('final_answer_bbox')) if b is not None]
+        if valid_box(q.get('choice_slot_box')) and not _inside(center, q['choice_slot_box']):
+            return False
+        # 旧卷可能只存了可见的批注，未单独存笔迹。仅在教师看卷操作时，
+        # 允许沿用完全位于已确认答题格内的原框；后台打开或批改不据此自动放行。
+        if interactive and not evidence and not row.get('position_pending'):
+            slot = q.get('choice_slot_box') or area
+            return (bool(question.get('layout_confirmed') or question.get('layout_source') == 'manual')
+                    and _fits(box, area) and _inside(box[:2], slot) and _inside(box[2:], slot))
+    # 不能只看坐标合法性。跨格、整页大框或仅有模板候选，都不能替代作答证据。
+    return (_fits(box, area) and bool(evidence)
+            and all(_inside(center, b) and _fits(b, area) for b in evidence))
+
+
+def can_keep_grade(run, row):
+    """位置证据不能解除识别失败、判分分歧或改文后待重判。"""
+    if (row.get('verdict') not in DECIDED or answer_needs_review(row)
+            or row.get('incomplete_review_hold') or row_incomplete_review_reason(run, row)
+            or row.get('model_request_failed') or row.get('rejected_read')):
+        return False
+    if row.get('teacher_verdict'):
+        return True
+    key = row['id']
+    dual = ((run.get('dual_review') or {}).get('items') or {}).get(key)
+    precision = ((run.get('precision_review') or {}).get('items') or {}).get(key) or {}
+    if dual and dual.get('state') == 'missing':
+        return False
+    if dual is not None and dual.get('state') not in ('agreed', 'resolved') and precision.get('state') != 'resolved':
+        return False
+    return (not row.get('uncertain') and row.get('auto_review') not in ('conflict', 'unresolved')
+            and (row.get('verdict') == 'incorrect' if row.get('is_blank')
+                 else bool((row.get('transcription') or '').strip())))
+
+
+def accept_position(row):
+    row.update(position_pending=False, geometry_review=False, geometry_note='沿用本题已有批注位置')
+
+
+def _verified_fill(run, row, q, reg, paper, questions):
+    from core.omr_marks import mark_boxes
+    cells = q.get('omr_boxes')
+    letter = row.get('transcription')
+    if (not paper or not q.get('confirmed') or not reg.get('alignment_checked') or not reg.get('accepted')
+            or reg.get('print_frame') or row.get('read_model') != '本地 OMR' or row.get('ink_state') != 'ink'
+            or row.get('uncertain') is not False
+            or any(row.get(k) for k in ('teacher_position', 'teacher_transcription', 'manual_mark', 'is_blank',
+                                        'geometry_uncertain', 'ink_review_reason', 'revision_state'))
+            or not isinstance(letter, str) or len(letter) != 1 or letter not in 'ABCDEFGH'[:len(cells)]):
+        return False
+    cell = cells[ord(letter) - ord('A')]
+    if not valid_box(cell) or any(row.get(k) != cell for k in ('ink_bbox', 'answer_bbox')):
+        return False
+    return mark_boxes(row, q, paper, run=run, questions=questions) == [row.get('mark_box')]
+
+
+def restore_reliable_positions(run, questions, paper=None):
+    """新判分和旧项目共用。自动处理只清理位置状态，不添加教师确认。"""
+    by_id = {q['id']: q for q in questions if isinstance(q, dict) and q.get('id')}
+    changed = False
+    for row in run.get('results', ()):
+        if not isinstance(row, dict):
+            continue
+        q = by_id.get(row.get('id'))
+        if (q and not q.get('omr_boxes') and run.get('coordinate_space') == 'template'
+                and not valid_box(row.get('mark_box')) and not row.get('position_pending')):
+            row['position_pending'] = True
+            changed = True
+        elif (reliable_position(run, row, q, paper=paper, questions=questions)
+                and (row.get('teacher_verdict') or row.get('uncertain') is False)
+                and can_keep_grade(run, row)):
+            accept_position(row)
+            changed = True
+    if changed and isinstance(run.get('auto_review_summary'), dict):
+        run['auto_review_summary']['remaining'] = sum(review_issue(r) for r in run['results'])

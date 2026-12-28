@@ -779,7 +779,9 @@ export function Step3GradingView({
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="truncate font-medium text-slate-800">{sub.name}</div>
-                          {sub.paper_check && !sub.excluded && <div className="text-xs text-amber-700">纸边或尺寸待核对，请预览原卷</div>}
+                          {(sub.paper_check || sub.paper_warning) && !sub.excluded && <div className="text-xs text-amber-700" title={sub.paper_warning}>
+                            {sub.paper_warning?.split(' · ')[0] || '纸边或尺寸待核对，请预览原卷'}
+                          </div>}
                           <div className="text-[11px] text-slate-400">{sub.page_count} 面
                             {activeRoom && !sub.excluded && <button type="button" disabled={pairingLocked} onClick={()=>showHeader(sub.index)}
                               className={'ml-2 text-xs font-medium underline '+(chosenSid?'text-teal-700':'text-amber-800')}>

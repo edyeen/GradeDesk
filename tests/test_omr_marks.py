@@ -52,6 +52,23 @@ class OmrMarks(unittest.TestCase):
         np.testing.assert_allclose([x+u,y+v], [a+c,b+d])
         self.assertAlmostEqual(((c-a)/(u-x))**2+((d-b)/(v-y))**2, 1)
 
+    def test_stale_position_requires_same_filled_cell_and_same_symbol(self):
+        from core.review_position import restore_reliable_positions
+        for letter in ('A', 'B'):
+            row = self.read(letter)
+            reg = dict(alignment_checked=True, accepted=True)
+            self.run_data['registrations'] = {'1': reg}
+            row.update(geometry_review=True, position_pending=True)
+            restore_reliable_positions(self.run_data, [self.q], PAPER)
+            self.assertFalse(row['position_pending'] or row['geometry_review'])
+            row.update(geometry_review=True, transcription='D')
+            restore_reliable_positions(self.run_data, [self.q], PAPER)
+            self.assertTrue(row['geometry_review'])
+            row.update(transcription=letter)
+            reg.update(accepted=False)
+            restore_reliable_positions(self.run_data, [self.q], PAPER)
+            self.assertTrue(row['geometry_review'])
+
     def test_move_single_question_tracks_fill_and_leaves_room_for_next_line(self):
         from server.workflow_ops import update_question
         self.read('B')
