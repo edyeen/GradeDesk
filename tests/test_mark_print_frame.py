@@ -2,8 +2,10 @@
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import RLock
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import fitz
 import numpy as np
@@ -13,7 +15,8 @@ from core.geometry import encode
 from core.marks import output_rows, review_symbol
 from core.print_output import write_face_pdf
 from core.print_reframe import page_key
-from server.review_print_ops import _enrich_row, _face_plan_for_batch
+from server.review_print_ops import (_enrich_row, _face_plan_for_batch, get_review_run,
+                                     restore_review_item, update_review_item)
 
 
 PAPER = [195, 270]
@@ -70,6 +73,96 @@ class MarkPrintFrame(unittest.TestCase):
             self.row.pop(key)
         self.row['position_pending'] = True
         self.assertIsNone(review_symbol(self.row, self.q, STYLE, PAPER, run=self.run_data))
+
+    def prepare_drag(self):
+        self.session._lock = RLock()
+        self.session.checkpoint = lambda: None
+        self.session.state_summary = lambda: {}
+        for name in ('record_journal', '_journal_summary'):
+            mock = patch('server.review_print_ops.' + name, return_value=[])
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def drag(self, dx, dy):
+        item = get_review_run(self.session, 0)['items'][0]
+        start = item['symbol']['box']
+        target = [v+d for v,d in zip(start, (dx,dy,dx,dy))]
+        response = update_review_item(self.session, 0, 'A', dict(
+            action='drag', review_token=item['review_token'], confirm_position=True,
+            drag_from=start, mark_box=target))
+        saved = response['run']['items'][0]
+        self.assertEqual(item['verdict'], saved['verdict'])
+        np.testing.assert_allclose(saved['symbol']['box'], target, atol=1e-5)
+        output = output_rows([self.row], self.project, self.session.mark_options, PAPER, run=self.run_data)
+        self.assertEqual(output[0]['_display_box'], saved['symbol']['box'])
+        return response
+
+    def test_drag_styled_marks_twice_then_undo(self):
+        self.prepare_drag()
+        original = deepcopy(self.row)
+        for verdict, options in [
+            ('incorrect', dict(wrong='circle', wrong_pct=170, placement='write_center')),
+            ('incorrect', dict(wrong='cross', wrong_pct=150, placement='question_br')),
+            ('correct', dict(check_pct=75, placement='write_br')),
+            ('partial', dict(check_pct=180, placement='question_center', sizing='fixed')),
+            ('incorrect', dict(wrong='cross', wrong_pct=65, placement='write_center', sizing='write')),
+            ('incorrect', dict(wrong='circle', wrong_pct=120, placement='write_br', sizing='question')),
+            ('partial', dict(check_pct=140)),
+        ]:
+            with self.subTest(verdict=verdict, options=options):
+                self.row.clear()
+                self.row.update(original, verdict=verdict)
+                self.session.mark_options = options
+                first = self.drag(.047, .063)
+                self.assertTrue(self.row['manual_mark'])
+                second = self.drag(-.019, .024)
+                undone = restore_review_item(self.session, 0, 'A', second['before'])
+                self.assertEqual(undone['run']['items'][0]['symbol'], first['run']['items'][0]['symbol'])
+                restore_review_item(self.session, 0, 'A', first['before'])
+                self.assertNotIn('manual_mark', self.row)
+                self.assertEqual(self.row['mark_box'], original['mark_box'])
+
+    def test_fixed_circle_can_move_to_edge_even_when_old_answer_box_is_wide(self):
+        self.prepare_drag()
+        self.row['mark_box'] = [.1, .35, .9, .55]
+        self.session.mark_options = dict(wrong='circle', sizing='fixed', placement='write_center')
+        self.drag(-.33, .04)
+        self.drag(.04, -.03)
+
+    def test_manual_cross_keeps_custom_dimensions(self):
+        self.prepare_drag()
+        self.row.update(manual_cross_size=True, manual_mark=True)
+        self.session.mark_options = dict(wrong='cross', placement='write_br', wrong_pct=175)
+        self.drag(-.1, .05)
+        np.testing.assert_allclose(self.row['mark_box'], [.22,.49,.28,.53])
+
+    def test_saved_drag_matches_digital_page_and_print_overlay(self):
+        self.prepare_drag()
+        self.session.mark_options = dict(wrong='circle', sizing='write', wrong_pct=120, placement='write_br')
+        self.drag(.09, .06)
+        saved = self.drag(.03, -.02)['run']['items'][0]['symbol']['box']
+        with TemporaryDirectory() as folder:
+            dest = Path(folder)/'review.pdf'
+            export(self.project, 'b', PAPER, dest, marks=self.session.mark_options)
+            with fitz.open(dest) as doc:
+                self.check_pdf(doc[1], saved)
+            plan = _face_plan_for_batch(self.session, 'b', 1)
+            path, _, _ = write_face_pdf(plan, 1, PAPER, [0,0], folder)
+            with fitz.open(path) as doc:
+                self.check_pdf(doc[0], saved)
+
+    def test_drag_rejects_changed_style_and_preserves_legacy_coordinates(self):
+        self.prepare_drag()
+        item = get_review_run(self.session, 0)['items'][0]
+        original = deepcopy(self.row)
+        self.session.mark_options = dict(placement='question_br', wrong_pct=150)
+        payload = dict(action='drag', confirm_position=True, mark_box=[.5,.4,.6,.5],
+                       review_token=item['review_token'])
+        with self.assertRaisesRegex(ValueError, '样式或位置已变化'):
+            update_review_item(self.session, 0, 'A', dict(payload, drag_from=item['symbol']['box']))
+        self.assertEqual(self.row, original)
+        update_review_item(self.session, 0, 'A', payload)
+        self.assertEqual(self.row['mark_box'], payload['mark_box'])
 
     def test_ink_fallback_and_revised_answer_are_mapped_once(self):
         self.q.pop('write_box')

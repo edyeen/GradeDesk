@@ -262,6 +262,14 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         q_ver = int(q.get('region_version', 0))
         paper = (session.project.get('settings') or {}).get('paper') or session.equipment['paper']
         old_verdict = row.get('verdict')
+        if 'drag_from' in payload:
+            from core.marks import dragged_mark_box
+            if payload.get('action') != 'drag' or not payload.get('review_token') or any(
+                    key in payload for key in ('verdict', 'is_blank', 'transcription')):
+                raise ValueError('请仅拖动当前批注，判分或转录请另行保存。')
+            box = dragged_mark_box(row, q, session.mark_options, paper, payload['drag_from'],
+                                   payload.get('mark_box'), run=run)
+            payload = dict(payload, mark_box=box)
         teacher_decided = False
         if 'verdict' in payload:
             verdict = str(payload['verdict'])

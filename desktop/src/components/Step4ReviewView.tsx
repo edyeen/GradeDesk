@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api, reviewMediaUrl } from '../api';
+import { dragOrigin, dragPatch, translateMark } from '../markDrag';
 import type {
   BackendConfig,
   NormBox,
@@ -54,7 +55,7 @@ function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
   if (!symbol || !item.mark_box) return null;
   const [w,h]=symbol.paper, [x,y,u,v]=symbol.box;
   return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
-    <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`} stroke="red" fill="none">
+    <g transform={`translate(${(box[0]-x)*w} ${(box[1]-y)*h})`} stroke="red" fill="none">
       {selected && <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6"/>}
       {symbol.circle && <ellipse cx={(x+u)*w/2} cy={(y+v)*h/2} rx={(u-x)*w/2} ry={(v-y)*h/2} strokeWidth={.4}/>}
       {symbol.paths.map((path,k)=>path.slice(1).map(([a,b],i)=>
@@ -103,6 +104,7 @@ export function Step4ReviewView({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [dragState, setDragState] = useState<{
     qid: string;
+    token: string;
     startX: number;
     startY: number;
     origBox: NormBox;
@@ -345,47 +347,46 @@ export function Step4ReviewView({
       return;
     }
 
-    // Hit-test mark_box to start dragging
+    // Hit test, preview and clamp the same visible symbol, including placement and size.
     const hit = sideItems.find((it) => {
-      const b = it.symbol?.box ?? it.mark_box;
+      const b = dragOrigin(it);
       if (!b) return false;
       const pad = 0.012;
       return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
     });
-    if (hit && hit.mark_box) {
+    const box = hit && dragOrigin(hit);
+    if (hit && hit.mark_box && box) {
       e.preventDefault();
       setSelectedQid(hit.id);
       setDragState({
         qid: hit.id,
+        token: hit.review_token,
         startX: pt.x,
         startY: pt.y,
-        origBox: [...hit.mark_box] as NormBox,
-        liveBox: [...hit.mark_box] as NormBox,
+        origBox: box,
+        liveBox: box,
       });
     }
   }
 
   function handleCanvasMouseMove(e: MouseEvent<HTMLDivElement>) {
-    if (!dragState) return;
+    if (!dragState || editing.current) return;
     const pt = stageNorm(e);
     if (!pt) return;
     const dx = pt.x - dragState.startX;
     const dy = pt.y - dragState.startY;
-    const [ox0, oy0, ox1, oy1] = dragState.origBox;
-    const w = ox1 - ox0;
-    const h = oy1 - oy0;
-    const nx0 = Math.max(0.003, Math.min(0.997 - w, ox0 + dx));
-    const ny0 = Math.max(0.003, Math.min(0.997 - h, oy0 + dy));
-    setDragState({ ...dragState, liveBox: [nx0, ny0, nx0 + w, ny0 + h] });
+    setDragState({ ...dragState, liveBox: translateMark(dragState.origBox, dx, dy) });
   }
 
   async function handleCanvasMouseUp() {
-    if (!dragState || runIndex === null) return;
-    const { qid, origBox, liveBox } = dragState;
-    setDragState(null);
-    const moved = Math.abs(liveBox[0] - origBox[0]) > 0.002 || Math.abs(liveBox[1] - origBox[1]) > 0.002;
-    if (moved) {
-      await applyEdit(runIndex, qid, { mark_box: liveBox, confirm_position: true, action: 'drag' });
+    if (!dragState || runIndex === null || editing.current) return;
+    const { qid, token, origBox, liveBox } = dragState;
+    try {
+      if (!selectedItem || selectedItem.review_token !== token) return;
+      const patch = dragPatch(selectedItem, origBox, liveBox);
+      if (patch) await applyEdit(runIndex, qid, patch);
+    } finally {
+      setDragState(null);
     }
   }
 
@@ -871,7 +872,7 @@ export function Step4ReviewView({
                       className="pointer-events-none absolute inset-0 h-full w-full"
                     >
                       {sideItems.map((it) => {
-                        const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
+                        const box = dragState?.qid === it.id ? dragState.liveBox : dragOrigin(it);
                         if (!box) return null;
                         return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid)}</g>;
                       })}

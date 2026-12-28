@@ -93,6 +93,42 @@ def styled_box(row,question,options,paper,*,run=None):
     x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
     return [x,y,x+w,y+h]
 
+def dragged_mark_box(row,question,options,paper,start,target,*,run=None):
+    """Translate the displayed symbol, returning an unscaled manual mark_box."""
+    def matches(a,b,tolerance=1e-7):
+        return valid_box(a) and valid_box(b) and all(abs(i-j)<tolerance for i,j in zip(a,b))
+
+    visible=styled_box(row,question,options,paper,run=run)
+    if row.get('position_pending') or not matches(start,visible):
+        raise ValueError('批注样式或位置已变化，请刷新原卷后再拖动。')
+    if not valid_box(target):
+        raise ValueError('批注位置超出纸面，请重新拖动。')
+
+    # 手动落点停用 placement。指定 sizing 时按原框中心重画，
+    # 否则勾、叉从右下角缩放，圈从中心缩放。保留原始尺寸，避免重复放大。
+    opts=mark_options(options)
+    verdict=row.get('verdict')
+    manual_size=row.get('manual_cross_size')
+    original=row['mark_box']
+    base=base_mark_box(original,verdict,opts,paper,manual_size=manual_size)
+    for source in (original,base):
+        reference=source if opts.get('sizing') else display_mark_box(source,verdict,opts,paper,manual_size=manual_size)
+        dx=(target[0]+target[2]-reference[0]-reference[2])/2
+        dy=(target[1]+target[3]-reference[1]-reference[3])/2
+        moved=[x+d for x,d in zip(source,(dx,dy,dx,dy))]
+        if opts.get('sizing') and not valid_box(moved):
+            # 固定或跟随题框的尺寸可能远小于原笔迹，靠纸边时仅缩短不可见的定位框。
+            cx,cy=(target[0]+target[2])/2,(target[1]+target[3])/2
+            rx,ry=min((source[2]-source[0])/2,cx,1-cx),min((source[3]-source[1])/2,cy,1-cy)
+            moved=[cx-rx,cy-ry,cx+rx,cy+ry]
+        # 与复核保存精度一致，避免舍入后触发长勾或错叉尺寸阈值。
+        moved=[round(float(n),5) for n in moved]
+        if not valid_box(moved):continue
+        manual=dict(row,manual_mark=True,mark_box=moved)
+        if matches(styled_box(manual,question,opts,paper,run=run),target,3e-5):
+            return moved
+    raise ValueError('该位置无法保留当前批注大小，请向纸内移动或调整样式。')
+
 def output_rows(rows,project,options,paper,*,run=None):
     qs={q['id']:q for q in project.get('questions',[])}
     return [dict(r,_display_box=styled_box(r,qs.get(r['id']),options,paper,run=run)) for r in rows]
