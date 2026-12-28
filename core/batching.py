@@ -204,5 +204,10 @@ def corner_marks(project,run,rows=None):
                 continue
             row.setdefault('previous_manual_box', row['mark_box'][:])
             row.pop('manual_mark', None)
+        if 'comparison_tick' in row:
+            from core.fraction_symbols import keep_comparison_tick
+            if keep_comparison_tick(row, q, (width, height), frame):
+                continue
+            row.pop('comparison_tick')
         row.update(mark_box=target,corner_target=target[:],mark_target='答题框' if ellipse else '题框右下角',
                    geometry_note='错题圈贴合答题框' if ellipse else '批注固定在本题答题框右下角')

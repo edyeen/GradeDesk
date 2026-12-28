@@ -3,7 +3,7 @@ from core.answer_location import print_candidate,reliable_question
 from core.geometry import decode
 from core.choices import recover_choice_review
 from core.ink import analyze_ink
-from core.layout import ink_location_needs_review,place_mark
+from core.layout import ink_location_needs_review,needs_comparison_position,place_mark
 from core.marks import DECIDED, valid_box
 from core.print_geometry import needs_paper_frame
 
@@ -86,5 +86,5 @@ def repair_run_preview(run,questions,paper):
     for r in run['results']:
         reg=run.get('registrations',{}).get(str(r['page']),{})
         if (reg.get('ink_status') and not reg.get('print_frame') and not r.get('reviewed') and r.get('position_pending') and
-            r['verdict'] in DECIDED):
+            r['verdict'] in DECIDED and not needs_comparison_position(r,qs.get(r['id'],{}))):
             place_mark(r,qs.get(r['id'],{}),paper)

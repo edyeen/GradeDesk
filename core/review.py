@@ -8,7 +8,7 @@ from core import theme, number_adjust
 from core.marks import *
 from core.geometry import check_box
 from core.image_store import cached_rgb
-from core.layout import place_mark, review_issue, output_issue, approve_clear, choice_mark_box
+from core.layout import place_mark, review_issue, output_issue, approve_clear, choice_mark_box, needs_comparison_position
 from core.batching import reanchor, offset_for, latest_runs, corner_marks
 from core.view_zoom import bind_navigation, bounded_zoom, page_raster_size, resize_centered, viewport
 from core.reposition import rebuild_printed_layout,relocate_pending,repair_run_preview
@@ -337,6 +337,8 @@ class ReviewPane(ttk.Frame):
         """Place a clean default mark in the best available anchor when position_pending."""
         project=getattr(self.app,'project',None) or {}
         q=next((item for item in project.get('questions',()) if item.get('id')==row.get('id')),{})
+        if needs_comparison_position(row,q):
+            return False
         anchor=next((box for box in (
             row.get('final_answer_bbox'),row.get('answer_bbox'),row.get('ink_bbox'),
             row.get('print_number_bbox') if row.get('is_blank') else None,
