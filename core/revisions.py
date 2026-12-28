@@ -50,7 +50,8 @@ def revision_state(t):
     note=' '.join(t.get(k) or '' for k in ('note','reason') if isinstance(t.get(k),str))
     if '教师' in note and not re.search(r'(?:学生|原答|旧答|最终|保留)',note):return None
     if re.search(r'(?<!未)(?<!非)(?<!没有)作废|插入位置不明|补写归属不明',note):return 'ambiguous'
-    note=re.sub(r'(?:未|没有|没)(?:被)?(?:划|擦|涂)[掉去除]','',note)
+    note=re.sub(r'(?:未|没有|没|无)(?:被|发现|见|有)?(?:明显)?(?:划|擦|涂|修)?(?:划|擦|涂|改)[掉去除改]?', '', note)
+    note=re.sub(r'\b(?:no|not|without)\s+(?:crossed|struck|erased|corrected|correction|revision)\b', '', note, flags=re.I)
     if re.search(r'(?:首字母|单个字母|词内|单词中间|(?:first|one) letter).{0,48}(?:划|涂|改|strike|correct)',note,re.I):return 'in_place'
     if _CROSS.search(note):return 'ambiguous' if t.get('uncertain') else 'replaced'
     return None
