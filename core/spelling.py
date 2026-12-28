@@ -26,17 +26,26 @@ _OPTIONAL_FULL_WORD = re.compile(
     r"(?:no need to|do not|don't) (?:write|spell) (?:the )?(?:full|whole) words?",
     re.I,
 )
-_INITIAL_REQUIRED = r'首字母(?:也|同样|仍|仍然)?(?:须|需要|需|要|必须)'
+_INITIAL_REQUIRED = r'首字母(?:也|同样|仍然|仍)?(?:须|需要|需|要(?!求)|必须|务必|应当|应该|应)'
+_WRITE_INITIAL = (
+    r'(?:再|重新|重复|一并|一起)?(?:写出|写上|抄写|填写|填上|填入|写|填|抄|保留|包含)'
+    r'(?:已给出?的|印刷的|所给的|给定的)?首字母(?![之以]?后|以外|之外|开头的)'
+)
+# “不需要写出首字母”中的“要写出首字母”不能独立触发必写规则。
+_OPTIONAL_INITIAL = re.compile(
+    rf'(?:不需要|不要求|不强制|无需|无须|不需|不用|不必|不要|不应当|不应该|不应){_WRITE_INITIAL}'
+)
 # Preserve shorthand in saved rubrics. In question text, require a writing
 # instruction so that e.g. “不允许省略标点” doesn't override a printed initial.
 _RUBRIC_SHORTHAND = re.compile(
-    rf'{_INITIAL_REQUIRED}|大小写必须|(?:不允许|不得|不能|禁止|不可|不许)(?:省略|省去|只写)'
+    rf'{_INITIAL_REQUIRED}|大小写必须|(?:不允许|不得|不能|禁止|不可|不许)(?:省略|省去|只写)(?=[。，；,;！!]|$)'
 )
 _INITIAL_FULL_ONLY = re.compile(
     r'完整(?:的)?单词|完整拼写|必须写全|完整写出|写出完整|'
+    rf'(?:必须|务必|请|须|需要|需|要|应当|应该|应|要求){_WRITE_INITIAL}|'
     rf'{_INITIAL_REQUIRED}(?:再|重新|重复|一并|一起)?(?:写|填|抄|保留|包含)|首字母必[写填]|'
-    r'首字母(?:不得|不能|不可|不允许|不许|禁止)(?:省略|省去|遗漏|漏掉|漏写|漏|缺写|缺|少写|不写|删去)|'
-    r'(?:不允许|不得|不能|禁止|不可|不许|切勿|勿)(?:省略|省去|只写|遗漏|漏掉|漏写|缺写|少写|不写|删去)'
+    r'首字母(?:不得|不能|不可|不允许|不许|禁止|不要|别|勿)(?:省略|省去|遗漏|漏掉|漏写|漏|缺写|缺|少写|不写|删去)|'
+    r'(?:不允许|不得|不能|禁止|不可|不许|切勿|勿|不要|别)(?:省略|省去|只写|遗漏|漏掉|漏写|缺写|少写|不写|删去)'
     r'(?:打印的|印刷的|给定的|所给的)?(?:首字母|后半|剩余|部分)|'
     r'(?<![a-z])(?:full|whole) words?(?![a-z])',
     re.I,
@@ -79,7 +88,8 @@ def printed_initial_suffix(q, key):
         return None
     if _RUBRIC_SHORTHAND.search(rubric):
         return None
-    if any(_INITIAL_FULL_ONLY.search(_OPTIONAL_FULL_WORD.sub(' ', text)) for text in cues):
+    if any(_INITIAL_FULL_ONLY.search(_OPTIONAL_INITIAL.sub(' ', _OPTIONAL_FULL_WORD.sub(' ', text)))
+           for text in cues):
         return None
     # A standalone article or pronoun before a blank ("A ___", "I ___")
     # is not part of the answer. A second blank makes attribution ambiguous.
