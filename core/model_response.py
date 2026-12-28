@@ -210,8 +210,18 @@ def consume_stream(response, record, progress=lambda text: None):
 def check_response(record):
     if not record:
         return
-    if record.get('error'):
-        raise ValueError(record['error'])
+    status = record.get('http_status')
+    error = str(record.get('error') or '')
+    failure = record.get('transport_failure')
+    if failure or (isinstance(status, int) and not 200 <= status < 300):
+        cause = str(failure) if failure else f'HTTP {status}'
+        if cause not in error:
+            error = f'{cause} {error}'.strip()
+        if (failure in ('等待超时', '连接中断或接收失败') or status == 408
+                or isinstance(status, int) and status >= 500) and '计费' not in error:
+            error += '。服务商可能已计费，请核对调用记录后手动重试。'
+    if error:
+        raise ValueError(error)
     reason = record.get('finish_reason')
     if reason == 'length':
         limit = record.get('max_tokens', '服务商默认')
@@ -220,3 +230,23 @@ def check_response(record):
                          '已停止使用不完整结果。请导出诊断记录检查服务端限制或异常重复输出，不要连续重复调用。')
     if reason not in (None, 'stop'):
         raise ValueError(f'模型未正常完成（finish_reason={reason}），结果不用于批改；请查看调用记录。')
+
+
+def request_failure_reason(stage, exc=None):
+    from core.app_log import redact_text
+    if isinstance(exc, TimeoutError):
+        detail = '等待超时，服务商可能已计费，请核对调用记录后手动重试'
+    elif exc is None:
+        detail = '返回内容缺题、题号重复或格式异常'
+    else:
+        detail = redact_text(str(exc) or type(exc).__name__).strip()[:180]
+    return f'{stage}请求未完成。{detail}'
+
+
+def mark_request_failed(row, reason):
+    if row.get('teacher_verdict'):
+        return
+    row.update(model_request_failed=True, verdict='needs_review', is_blank=False,
+               reviewed=False, reason=reason, note=reason)
+    for key in ('score_ratio', 'auto_approved', 'local_choice_confirmed'):
+        row.pop(key, None)

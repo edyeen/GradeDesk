@@ -50,6 +50,16 @@ class ChoiceTests(unittest.TestCase):
         self.assertEqual(r['verdict'],'correct')
         self.assertFalse(r['uncertain']);self.assertFalse(r['geometry_review'])
 
+    def test_failed_request_reports_sanitized_reason(self):
+        page=encode(np.full((540,390,3),255,np.uint8))
+        page.update(pdf_mm=PAPER,paper_reference='physical_blank_v093')
+        with patch('core.pdf_reference.register_clean',return_value=(page,{'mode':'clean_affine'})), \
+             patch('core.engine.call_model',side_effect=ValueError('HTTP 429，已触发限流或配额不足，请稍后重试。')):
+            r=grade_template({'_grading_mode':'fast'},[Q],[page],{'mapping':[1],'pages':[page]},PAPER,lambda _:None)['results'][0]
+        self.assertTrue(r['model_request_failed'])
+        self.assertEqual(r['verdict'],'needs_review')
+        self.assertIn('HTTP 429',r['reason'])
+
     def test_choice_circle_has_physical_cap(self):
         for kind in ('incorrect','needs_review'):
             r=dict(id='q',ink_bbox=[.23,.2,.8,.32],verdict=kind)

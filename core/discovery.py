@@ -90,7 +90,7 @@ def detect(exe):
                 scanners.append((entry,'进纸能力未知'))
     if Path(r'C:\Program Files\Hanvon\WebScanner\WebScanner.exe').is_file():
         from core.hanvon_webscan import PROFILE
-        scanners.insert(0,(PROFILE,'SDK · 彩色增强'))
+        scanners.insert(0,(PROFILE,'可选汉王驱动或纸羽增强'))
     return scanners,printers
 
 

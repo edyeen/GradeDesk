@@ -618,7 +618,7 @@ class App(Workflow):
     for side,page in enumerate(pages[:len(self.project['blank'])],1):
      check_key(decode(page),[q for q in qs if q['page']==side],external=True)
     for q in qs:
-     if q.get('omr_boxes') and q.get('answer'):q['confirmed']=True
+     if q.get('omr_boxes') and q.get('answer') and not q.get('context_status_error'):q['confirmed']=True
     self.invalidate();self.refresh();self.checkpoint();self.tabs.select(1)
     self.status.set('已在本地读取教师示范卡填涂答案（0 次大模型请求），请核对题框后开始批改。')
     return
@@ -1284,9 +1284,11 @@ class App(Workflow):
  def override_answers(self):
   if self.locked():return
   ids=self.qtree.selection();qs=[q for q in self.project['questions'] if q['id'] in ids]
-  eligible=[q for q in qs if q.get('answer','').strip() and q.get('rubric','').strip()]
+  from core.answers import can_bulk_confirm
+  eligible=[q for q in qs if can_bulk_confirm(q,override=True)]
   if not qs:messagebox.showinfo('选择题目','请先选择题目，Ctrl/Shift可多选');return
-  if messagebox.askyesno('教师裁定',f'确认选中{len(eligible)}题的答案和规则已足够，解除模型缺资料提示？另有{len(qs)-len(eligible)}题答案或规则为空，需先补充。'):
+  if not eligible:messagebox.showinfo('需单题核对','请双击题目，核对资料、参考答案和评分规则后逐题保存并确认。');return
+  if messagebox.askyesno('教师裁定',f'确认选中{len(eligible)}题的答案和规则已足够，解除模型缺资料提示？另有{len(qs)-len(eligible)}题答案、规则不完整或资料状态异常，需单独处理。'):
    for q in eligible:
     from core.answers import confirm_rubric
     q['teacher_override_note']=q.get('context_note','');q['needs_context']=False;confirm_rubric(q)
@@ -1298,7 +1300,8 @@ class App(Workflow):
   else:self.grade_confirmed_stack(trial=True)
  def bulk_answers(self,*,trial=False):
   if self.locked():return
-  qs=self.project['questions'];eligible=[q for q in qs if not q.get('needs_context') and q.get('answer','').strip() and q.get('rubric','').strip()]
+  from core.answers import can_bulk_confirm
+  qs=self.project['questions'];eligible=[q for q in qs if can_bulk_confirm(q)]
   scope='确认后只试批第一份未批作业。' if trial else ''
   if messagebox.askyesno('批量确认答案',f'{scope}将确认{len(eligible)}题；跳过{len(qs)-len(eligible)}道缺资料或答案不完整的题。请确认已核对答案和规则。继续？'):
    from core.answers import confirm_rubric
@@ -1346,7 +1349,7 @@ class App(Workflow):
     if missing.get() or not d['answer'] or not d['rubric']:raise ValueError('请补全答案与评分规则，解决缺失资料后再确认')
     if new and any(x['id']==d['id'] for x in self.project['questions']):raise ValueError('题号ID已存在')
     from core.answers import confirm_rubric
-    confirm_rubric(d)
+    confirm_rubric(d,individual=True)
     if not d['rubric']:raise ValueError('请填写实际评分规则。')
     if new:self.project['questions'].append(d)
     else:q.clear();q.update(d)
@@ -1563,20 +1566,24 @@ class App(Workflow):
    if not path:return
    run_copy=copy.deepcopy(run);sub_copy=copy.deepcopy(sub)
    blanks=self.project['blank'];bid=sub.get('batch_id')
+   from core.print_reframe import print_frames,sheet_projection
+   card_mode=self.project.get('card_mode')
+   frames={s:print_frames(self.project,bid,s).get(sub.get('id')) for s in sub['mapping']}
    offsets={side:offset_for(self.project,bid,side) for side in sub['mapping']}
    from core.print_calibration import saved_calibration
    cals={side:(None if preview else saved_calibration(self.device_settings(),side,[w,h])) for side in sub['mapping']}
    marks=self.mark_options
    def job():
     from core.engine import draw_overlay_pages
-    from core.print_geometry import check_print_frame,prepare_print_pdf
+    from core.print_geometry import prepare_print_pdf
     with fitz.open() as doc:
      for idx,side in enumerate(sub_copy['mapping']):
       self.events.put(('progress',f'正在生成第 {idx+1}/{len(sub_copy["mapping"])} 页 PDF…'))
-      check_print_frame(run_copy,blanks[side-1],side,[w,h])
+      projection,by_scan=sheet_projection(blanks[side-1],run_copy,sub_copy,side,[w,h],card_mode,frames[side])
       rows=[r for r in run_copy['results'] if r['page']==side]
       bgs=[run_copy.get('review_pages',{}).get(str(side),sub_copy['pages'][idx])] if preview else None
-      draw_overlay_pages(doc,rows,[side],w,h,*offsets[side],backgrounds=bgs,marks=marks,calibration=cals[side])
+      if preview and projection is not None:bgs=[sub_copy['pages'][idx]]
+      draw_overlay_pages(doc,rows,[side],w,h,*offsets[side],backgrounds=bgs,marks=marks,calibration=cals[side],projection=projection)
      prepare_print_pdf(doc,[w,h]);Path(path).write_bytes(doc.tobytes())
     return path
    self.worker(job,lambda out:self.status.set('已导出：'+out+'。打印选择实际大小100%，核对纸张与页序。'))

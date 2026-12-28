@@ -587,9 +587,10 @@ def parse_pasted_answers(text, questions):
             q['type'] = '涂卡多选' if len(clean) > 1 else '涂卡单选'
         q['answer'] = val
         q['rubric'] = default_card_rubric(q, val)
-        q['needs_context'] = False
-        q.pop('context_note', None)
-        q['confirmed'] = True
+        if not q.get('context_status_error'):
+            q['needs_context'] = False
+            q.pop('context_note', None)
+            q['confirmed'] = True
         applied += 1
     return applied
 
@@ -667,6 +668,13 @@ def merge_answers(previous, incoming):
     def key(q):
         return q['page'], str(q['label']).strip()
 
+    def keep_review(q, inc):
+        # 模板复用、更换答案来源或局部配对都不能代替逐题核对。
+        issue = inc.get('context_status_error') or q.get('context_status_error')
+        if issue:
+            q.update(context_status_error=issue, needs_context=True, context_note=issue)
+        q['confirmed'] = False
+
     updates = {key(q): q for q in incoming}
     if len(previous) != len(incoming) or len(updates) != len(previous) or set(updates) != {key(q) for q in previous}:
         # Partial match fallback when previous came from local card detection: update any matching labels without throwing away local omr_boxes!
@@ -681,7 +689,7 @@ def merge_answers(previous, incoming):
             if q.get('omr_boxes') and q.get('answer'):
                 q['rubric'] = default_card_rubric(q, q['answer'])
                 q['needs_context'] = False
-            q['confirmed'] = False
+            keep_review(q, inc)
             matched += 1
         if matched and any(q.get('layout_source') == 'card_print' and not q.get('layout_confirmed') for q in previous):
             return previous
@@ -690,7 +698,7 @@ def merge_answers(previous, incoming):
         for field in ('answer', 'rubric', 'needs_context', 'context_note', 'accepted_answers'):
             if field in updates[key(q)]:
                 q[field] = updates[key(q)][field]
-        q['confirmed'] = False
+        keep_review(q, updates[key(q)])
     return previous
 
 
@@ -733,11 +741,8 @@ def check_key(rgb, questions, external=False):
         if old and old != letter:
             conflicts.append(str(q['label']))
             q.update(confirmed=False, review_note=f'教师涂卡读为 {letter}，原答案 {old}，请确认。')
-        q.update(
-            answer=letter,
-            rubric=default_card_rubric(q, letter),
-            needs_context=False,
-            teacher_fill_levels=levels,
-        )
-        q.pop('context_note', None)
+        q.update(answer=letter, rubric=default_card_rubric(q, letter), teacher_fill_levels=levels)
+        if not q.get('context_status_error'):
+            q['needs_context'] = False
+            q.pop('context_note', None)
     return conflicts

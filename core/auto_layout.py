@@ -125,6 +125,17 @@ def match_rows(questions,rows,lines):
     return out
 
 def auto_layout(questions,pages,progress=lambda s:None,*,teacher_answer_source=False,teacher_samples=None):
+    from core.fraction_symbols import refine_layout
+    from core.answer_location import reliable_question
+    result, report = _auto_layout(questions,pages,progress,teacher_answer_source=teacher_answer_source,
+                                  teacher_samples=teacher_samples)
+    if refine_layout(result,pages):
+        for row in report:
+            row['local']=sum(reliable_question(q) for q in result if q['page']==row['page'])
+    return result,report
+
+
+def _auto_layout(questions,pages,progress,*,teacher_answer_source,teacher_samples):
     from core.teacher_layout import build_layout, is_teacher_page
     if teacher_answer_source or any(map(is_teacher_page,pages)):
         from core.ruled_sheet import refine

@@ -43,6 +43,10 @@ class ImageRef(str):
         return self
 
 
+class _TemporaryImageRef(ImageRef):
+    """Do not retain a temporary import bitmap in the shared preview cache."""
+
+
 def asset_directory(project):
     project = Path(project).resolve()
     return project.with_name(project.name + '.assets')
@@ -140,7 +144,13 @@ def image_base64_hash(page):
 
 def image_mime(page):
     if 'image' in page:
-        return 'image/png'  # All in-memory imports and answer crops are PNG.
+        inline = page.get('image_mime')
+        if inline in _IMAGE_MIMES.values():
+            return inline
+        try:
+            return _IMAGE_MIMES[_image_suffix(image_bytes(page), page.get('name'))]
+        except ImageAssetError:
+            return 'image/png'
     return _IMAGE_MIMES[Path(page['image_ref']).suffix[1:]]
 
 
@@ -156,7 +166,7 @@ def cached_rgb(page):
     """Shared RGB bitmap for read-only use. Call image_pil for a mutable copy."""
     global _decoded_bytes
     label = page.get('name')
-    if 'image' in page:
+    if 'image' in page or isinstance(page.get('image_ref'), _TemporaryImageRef):
         return _decode(image_bytes(page), label)
     path = _ref_path(page)
     key = (path, _file_stamp(path, label))
@@ -200,6 +210,18 @@ def pdf_image_bytes(page):
     stream = io.BytesIO()
     cached_rgb(page).save(stream, format='PNG')
     return stream.getvalue()
+
+
+def reusable_jpeg(image, data):
+    """Only reuse an unmodified, single, plain JPEG. Do not pass through
+    EXIF, comments, profiles, attached thumbnails or trailing data on import.
+    """
+    return (image.format == 'JPEG' and image.mode in ('L', 'RGB')
+            and max(image.size) <= 3600 and data.endswith(b'\xff\xd9')
+            and data.find(b'\xff\xd9') == len(data)-2
+            and all(key == 'APP0' and payload.startswith(b'JFIF\0')
+                    and len(payload) == 14 and payload[-2:] == b'\0\0'
+                    for key, payload in image.applist))
 
 
 def _image_suffix(data, label):
@@ -268,8 +290,32 @@ class AssetWriter:
         self._written = {}
         self._inline = {}
         self._copies = {}
+        self._imported = {}
+        self._had_root = self.root.exists()
 
-    def _asset_for_pixels(self, data, label):
+    def stage_image(self, data, label):
+        """Keep one encoded page on disk until snapshot() rebinds it to the project."""
+        ref = self._asset_for_pixels(data, label)
+        return {'image_ref': _TemporaryImageRef(str(ref), self.root),
+                'image_mime': _IMAGE_MIMES[Path(ref).suffix[1:]]}
+
+    def discard_import(self, current):
+        """Undo only files created by this import before its manifest was installed."""
+        if not self._imported or not _directory_is_local(self.root):
+            return
+        for path, stamp in self._imported.items():
+            try:
+                if current() and _file_stamp(path, None) == stamp:
+                    path.unlink()
+            except (OSError, ImageAssetError):
+                pass  # Keep resources if another writer might have touched them.
+        if not self._had_root:
+            try:
+                self.root.rmdir()  # Only an empty directory.
+            except OSError:
+                pass
+
+    def _asset_for_pixels(self, data, label, *, importing=False):
         suffix = _image_suffix(data, label)
         digest = hashlib.sha256(data).hexdigest()
         for stem in (digest[:16], digest):
@@ -279,6 +325,8 @@ class AssetWriter:
             if known is None:
                 if not target.exists() and _write_once(target, data):
                     known = digest
+                    if importing:
+                        self._imported[target] = _file_stamp(target, label)
                 else:
                     _file_stamp(target, label)
                     with target.open('rb') as stream:
@@ -303,7 +351,8 @@ class AssetWriter:
             return ref
         source = _ref_path(page)
         if source not in self._copies:
-            self._copies[source] = self._asset_for_pixels(image_bytes(page), page.get('name'))
+            self._copies[source] = self._asset_for_pixels(
+                image_bytes(page), page.get('name'), importing=isinstance(ref, _TemporaryImageRef))
         return self._copies[source]
 
     def snapshot(self, value, opaque):

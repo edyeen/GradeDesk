@@ -3,17 +3,12 @@ from time import monotonic
 
 
 def temporary_failure(output,record):
+    """Only switch routes if there is no evidence of an accepted generation."""
     status=record.get('http_status')
-    if isinstance(status,int) and (status in (408,429) or 500<=status<=599):
-        return True
-    if record.get('transport_failure') in ('等待超时','连接中断或接收失败','域名解析失败','证书/TLS连接失败'):
-        return True
-    if status is not None and (not isinstance(status,int) or not 200<=status<300):
+    if output or record.get('output') or record.get('usage') or record.get('finish_reason'):
         return False
-    body=(output or '').lstrip('\ufeff \t\r\n').casefold()
-    content_type=(record.get('content_type') or '').casefold()
-    return (not body or 'text/html' in content_type
-            or body.startswith(('<!doctype html','<html','<head','<body','<title>')))
+    failure=record.get('transport_failure')
+    return (status==429 and not failure) or (status is None and failure=='域名解析失败')
 
 
 def review_call(config,prompt,pages,transport):
@@ -28,9 +23,7 @@ def review_call(config,prompt,pages,transport):
         cooling=monotonic()<cooldowns.get(endpoint,0)
     failed=None
     if not cooling:
-        try:output,record=guarded_call(config,prompt,pages,transport)
-        except OSError:
-            output,record='',{'transport_failure':'连接中断或接收失败'}
+        output,record=guarded_call(config,prompt,pages,transport)
         if not temporary_failure(output,record):return output,record
         failed={key:record[key] for key in ('http_status','transport_failure','request_number','usage','seconds')
                 if key in record}

@@ -62,6 +62,16 @@ def check_backend(command: list[str], timeout_seconds: float = STARTUP_TIMEOUT) 
                 raise RuntimeError('自检工作目录或流程步骤异常')
             return {'url': base, 'platform': data['platform']}
         finally:
+            if sys.platform == 'win32' and proc.poll() is None:
+                # The Windows venv launcher can own a second python process.
+                # Close only this smoke test's process tree before removing its logs.
+                taskkill = Path(os.environ['SystemRoot']) / 'System32' / 'taskkill.exe'
+                try:
+                    subprocess.run([str(taskkill), '/PID', str(proc.pid), '/T', '/F'],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=False)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if proc.poll() is None:
                 proc.terminate()
                 try:

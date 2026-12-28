@@ -18,31 +18,30 @@ from core.review_cleanup import repair_saved_review
 
 
 class GuardTests(unittest.TestCase):
-    def test_backoff_recovers_after_timeout_and_5xx(self):
+    def test_timeout_and_5xx_wait_for_explicit_retry(self):
         valid = json.dumps({'items': [{'id': 'q', 'transcription': 'A', 'uncertain': False}]})
         failures = [TimeoutError(), ('', {'http_status': 503, 'error': 'busy'})]
         logs = []
-        with patch('core.engine.call_model', side_effect=[*failures, (valid, {})]) as api, \
-             patch('core.pipeline.time.sleep') as sleep:
+        with patch('core.engine.call_model', side_effect=[*failures, (valid, {})]) as api:
+            for attempts, reason in enumerate(('等待超时','HTTP 503'), 1):
+                with self.assertRaisesRegex(ValueError, reason):
+                    read_group({'_grading_mode': 'fast'}, 'read', [], ['q'], '学生识别', logs.append)
+                self.assertEqual(api.call_count, attempts)
             rows, missing = read_group({'_grading_mode': 'fast'}, 'read', [], ['q'], '学生识别', logs.append)
         self.assertEqual(rows[0]['transcription'], 'A')
         self.assertFalse(missing)
         self.assertEqual(api.call_count, 3)
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
-        self.assertEqual([r['attempt'] for r in logs], [1, 2, 3])
+        self.assertEqual([r['attempt'] for r in logs], [1, 1, 1])
 
-    def test_empty_reply_retries_and_auth_error_stops(self):
-        with patch('core.engine.call_model', return_value=('', {'http_status': 200})) as api, \
-             patch('core.pipeline.time.sleep'):
+    def test_empty_reply_and_auth_error_stop(self):
+        with patch('core.engine.call_model', return_value=('', {'http_status': 200})) as api:
             with self.assertRaises(ValueError):
                 read_group({}, 'read', [], ['q'], '拼写转录', lambda _: None)
-        self.assertEqual(api.call_count, 3)
-        with patch('core.engine.call_model', return_value=('', {'http_status': 401, 'error': 'invalid'})) as api, \
-             patch('core.pipeline.time.sleep') as sleep:
+        api.assert_called_once()
+        with patch('core.engine.call_model', return_value=('', {'http_status': 401, 'error': 'invalid'})) as api:
             with self.assertRaises(ValueError):
                 read_group({}, 'read', [], ['q'], '学生识别', lambda _: None)
         api.assert_called_once()
-        sleep.assert_not_called()
 
     def test_crop_risk_depends_on_owned_overflow_in_either_axis(self):
         q = dict(write_box=[.4, .4, .6, .5])

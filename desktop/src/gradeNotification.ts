@@ -1,4 +1,7 @@
+import type { GradeTrial } from './gradeTrial';
+
 export type GradeResult = {
+  trial?: GradeTrial;
   completed?: number;
   fully_completed?: number;
   partial?: number;

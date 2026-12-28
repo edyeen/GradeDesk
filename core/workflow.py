@@ -10,7 +10,7 @@ from core.marks import DECIDED, score, mark_options, valid_box
 from core.geometry import decode,encode,paper_ok
 from core.batching import (append_scan_pages,edit_pairing_page,latest_runs,offset_for,
                            pair_pages,pairing_columns,print_plan)
-from core.print_geometry import check_print_frame
+from core.print_reframe import print_frames, sheet_projection
 from core.template_ui import TemplateEditor
 from core.devices import scan,print_pdf
 from core.platform_utils import is_macos, open_path, open_print_settings
@@ -142,9 +142,11 @@ class Workflow:
         from core.hanvon_stack import HANVON_PROFILE
         from core.hanvon_webscan import PROFILE,DRIVER_UI,probe
         form=dialog_ui.form(w)
-        ttk.Label(form,text='汉王 WebScan 试用＝SDK 自动增强，保留原图。WebScan 驱动调图＝自选驱动参数，不额外增强。直连＝NAPS2。',wraplength=690).pack(pady=12)
+        ttk.Label(form,text='汉王 WebScan 默认使用 TWAIN 调图，直连需 NAPS2。选择彩色 300 DPI，关闭跳过空白页。',wraplength=690).pack(pady=12)
         ttk.Entry(form,textvariable=exe,width=90).pack();ttk.Button(form,text='选择 NAPS2.Console.exe',command=lambda:exe.set(filedialog.askopenfilename(parent=w,filetypes=[('程序','*.exe')]) or exe.get())).pack()
         ttk.Label(form,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(form,textvariable=profile,values=[HANVON_PROFILE,PROFILE,DRIVER_UI,'GradeDesk'],width=45).pack()
+        software=tk.BooleanVar(value=s.get('hanvon_quality')=='software')
+        ttk.Checkbutton(form,text='WebScan 试用通道改用纸羽自动增强（不弹驱动窗口）',variable=software).pack()
         def check_service(repair=False):
             from core.hanvon_webscan import repair_listener
             if repair and not messagebox.askokcancel('修复汉王连接','请确认已停止进纸，且其他程序没有在使用扫描仪。将重启没有活动连接的汉王后台，不会进纸。',parent=w):return
@@ -175,7 +177,7 @@ class Workflow:
             elif not Path(executable).is_file() or not config:
                 messagebox.showerror('扫描设备配置','请选择有效的 NAPS2.Console.exe，并填写扫描配置名称。',parent=w)
                 return
-            try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config))
+            try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config,hanvon_quality='software' if software.get() else 'driver'))
             except OSError as exc:messagebox.showerror('无法保存到本机',str(exc),parent=w);return
             self.status.set('已保存本机扫描连接，新项目将沿用。');close()
         foot=dialog_ui.action_bar(w)
@@ -203,14 +205,10 @@ class Workflow:
     def _capture(settings,paper,progress,duplex,cancel):
         with tempfile.TemporaryDirectory(prefix='gradedesk_scan_',ignore_cleanup_errors=True) as directory:
             from core.hanvon_stack import HANVON_PROFILE,scan_stack
-            from core.hanvon_webscan import PROFILE,DRIVER_UI,scan_web
+            from core.hanvon_webscan import PROFILE,DRIVER_UI,capture_webscan
             progress('扫描通道 · '+settings.get('scanner_profile',''))
             if settings.get('scanner_profile') in (PROFILE,DRIVER_UI):
-                if settings['scanner_profile']==PROFILE:
-                    from core.scan_quality import enhanced_scan
-                    return enhanced_scan(scan_web,directory,paper,duplex,progress,settings.get('_notify_pages'),cancel)
-                return scan_web(directory,paper,duplex,progress,settings.get('_notify_pages'),
-                                driver_ui=settings['scanner_profile']==DRIVER_UI,cancel=cancel)
+                return capture_webscan(settings, directory, paper, duplex, progress, cancel)
             profile=settings.get('scanner_profile','')
             if profile==HANVON_PROFILE or profile.startswith(('twain:','wia:')):
                 return scan_stack(settings['scanner_exe'],directory,paper,duplex,progress,profile,settings.get('_notify_pages'),cancel=cancel)
@@ -1372,8 +1370,11 @@ class Workflow:
         if not run:return
         sub=self.project['submissions'][run['submission']];bid=sub.get('batch_id');side=sub['mapping'][self.reviewpane.page_index]
         if run.get('coordinate_space')!='template':messagebox.showinfo('更新结果','旧版使用扫描坐标，请用本版本重新批改。');return
-        try:check_print_frame(run,self.project['blank'][side-1],side,self.paper_size())
-        except ValueError as e:messagebox.showerror('需重新批改',str(e));return
+        try:
+            frame=print_frames(self.project,bid,side).get(sub.get('id'))
+            sheet_projection(self.project['blank'][side-1],run,sub,side,self.paper_size(),
+                             self.project.get('card_mode'),frame)
+        except ValueError as e:messagebox.showerror('请核对套印定位',str(e));return
         active=[i for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid and not s.get('excluded')]
         if not active:return
         if run['submission']!=active[0]:

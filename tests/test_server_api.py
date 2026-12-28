@@ -384,7 +384,20 @@ class LocalBackendTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertTrue(resp.headers.get_content_type().startswith('image/'))
 
-        # Save manual pairing
+        # 两份都有自动建议，单独确认第一份不能锁定或清除第二份。
+        for sub, sid in zip(self.app.state.session.project['submissions'], (s1_id, s2_id)):
+            sub.update(student_id=sid, student_match_status='matched', student_binding_locked=False)
+        status, single = _http_json(
+            self.base_url, f'/api/batches/{bid}/pairing', method='PATCH', token=self.token,
+            body={'assignments': {'0': s1_id}},
+        )
+        self.assertEqual(status, 200)
+        first, second = single['batches']['batches'][0]['submissions']
+        self.assertTrue(first['student_binding_locked'])
+        self.assertEqual((second['student_id'], second['student_match_status'], second['student_binding_locked']),
+                         (s2_id, 'matched', False))
+
+        # 旧版整批保存仍能主动解除第二份并标记缺交。
         status, paired = _http_json(
             self.base_url, f'/api/batches/{bid}/pairing', method='POST', token=self.token,
             body={'assignments': {'0': s1_id}, 'absent_student_ids': [s2_id]},
@@ -392,6 +405,7 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(status, 200)
         sub0 = paired['batches']['batches'][0]['submissions'][0]
         self.assertEqual(sub0['student_name'], '王小明')
+        self.assertEqual(paired['batches']['batches'][0]['submissions'][1]['student_match_status'], 'skipped')
 
         # Run mocked grading task via SSE
         fake_conn = ({'provider': 'mock', 'url': 'https://mock.local/v1', 'model': 'mock-flash', 'key': 'k',
@@ -749,7 +763,12 @@ class AuditRegressionTests(unittest.TestCase):
         s, _ = _http_json(self.base_url, '/api/projects/new', method='POST', token=self.token)
         self.assertEqual(s, 200)
 
-        _, recent = _http_json(self.base_url, '/api/projects/recent', token=self.token)
+        from unittest.mock import patch
+        with patch.object(Path, 'home', return_value=Path(self.tmp.name)):
+            delivered = Path.home()/'纸羽作业'
+            delivered.mkdir()
+            (delivered/'other.gradedesk.json').write_text('{}',encoding='utf-8')
+            _, recent = _http_json(self.base_url, '/api/projects/recent', token=self.token)
         paths = [item['path'] for item in recent['items']]
         self.assertEqual(len(set(paths)), 2)
         answers = {
@@ -808,6 +827,181 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(s, 200)
         self.assertEqual(imp['sheet'], '三年级2班')
         self.assertEqual(imp['count'], 2)
+
+    def test_roster_template_download_and_batch_class_import_workflow(self):
+        from openpyxl import Workbook, load_workbook
+
+        # 1. GET /api/classes/roster-template downloads valid xlsx with auth guard
+        unauth_req = urlrequest.Request(self.base_url + '/api/classes/roster-template', method='GET')
+        with self.assertRaises(urlerror.HTTPError) as ctx:
+            urlrequest.urlopen(unauth_req, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+
+        auth_req = urlrequest.Request(
+            self.base_url + '/api/classes/roster-template',
+            headers={'Authorization': f'Bearer {self.token}'},
+            method='GET',
+        )
+        with urlrequest.urlopen(auth_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            template_bytes = resp.read()
+        wb_dl = load_workbook(io.BytesIO(template_bytes))
+        try:
+            self.assertIn('名单', wb_dl.sheetnames)
+            self.assertIn('填写说明', wb_dl.sheetnames)
+        finally:
+            wb_dl.close()
+
+        # 2. POST /api/classes/roster-template exports template to chosen path
+        exported_target = Path(self.tmp.name) / '导出模板'
+        s, exported = _http_json(
+            self.base_url, '/api/classes/roster-template', method='POST', token=self.token,
+            body={'path': str(exported_target)},
+        )
+        self.assertEqual(s, 200)
+        template_file = Path(exported['path'])
+        self.assertTrue(template_file.is_file())
+        self.assertEqual(template_file.suffix, '.xlsx')
+
+        # 3. Fill multiple class sheets based on exported template
+        wb = load_workbook(template_file)
+        try:
+            base = wb['名单']
+            for name, rows in (
+                ('四年级1班', [('001', '示例甲'), ('002', '示例乙')]),
+                ('四年级2班', [('001', '示例丙'), ('002', '示例丁'), ('003', '示例戊')]),
+                ('四年级3班', [('010', '示例己')]),
+            ):
+                ws = wb.copy_worksheet(base)
+                ws.title = name
+                for r_idx, (num, stu) in enumerate(rows, 2):
+                    ws.cell(r_idx, 1, num)
+                    ws.cell(r_idx, 2, stu)
+            wb.save(template_file)
+        finally:
+            wb.close()
+
+        # 4. Preview multi-sheet workbook
+        s, prev = _http_json(
+            self.base_url, '/api/classes/batch-import/preview', method='POST', token=self.token,
+            body={'path': str(template_file)},
+        )
+        self.assertEqual(s, 200)
+        self.assertEqual(prev['summary']['ready_count'], 3)
+        self.assertEqual(prev['summary']['create_count'], 3)
+        self.assertEqual(prev['summary']['skipped_count'], 2)  # 名单(无数据), 填写说明
+        self.assertEqual(prev['summary']['total_students'], 6)
+
+        # 5. Commit batch import -> auto-creates classes and populates rosters
+        s, committed = _http_json(
+            self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
+            body={'path': str(template_file)},
+        )
+        self.assertEqual(s, 200)
+        self.assertEqual(committed['created_count'], 3)
+        self.assertEqual(committed['updated_count'], 0)
+        self.assertEqual(committed['total_students'], 6)
+
+        s, listed = _http_json(self.base_url, '/api/classes', token=self.token)
+        self.assertEqual(s, 200)
+        by_name = {c['name']: c for c in listed['items']}
+        self.assertEqual(set(by_name.keys()), {'四年级1班', '四年级2班', '四年级3班'})
+        self.assertEqual(
+            [(st['number'], st['name']) for st in by_name['四年级1班']['students']],
+            [('001', '示例甲'), ('002', '示例乙')],
+        )
+        self.assertEqual(len(by_name['四年级2班']['students']), 3)
+        self.assertEqual(by_name['四年级3班']['students'][0]['number'], '010')
+
+        # 6. Conflict guard & selective import on second workbook
+        xlsx2 = Path(self.tmp.name) / 'batch_second.xlsx'
+        wb2 = Workbook()
+        c1 = wb2.active
+        c1.title = '四年级1班'
+        c1.append(['学号', '姓名'])
+        c1.append(['001', '改名冲突'])
+        c4 = wb2.create_sheet('四年级4班')
+        c4.append(['学号', '姓名'])
+        c4.append(['001', '示例庚'])
+        wb2.save(xlsx2)
+        wb2.close()
+
+        def preview_second():
+            status, result = _http_json(
+                self.base_url, '/api/classes/batch-import/preview', method='POST', token=self.token,
+                body={'path': str(xlsx2)},
+            )
+            self.assertEqual(status, 200)
+            return result['preview_id']
+
+        # Without allow_conflicts, full commit is rejected and 四年级4班 is NOT created
+        s, err = _http_json(
+            self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
+            body={'path': str(xlsx2), 'preview_id': preview_second()},
+        )
+        self.assertEqual(s, 400)
+        self.assertIn('学号冲突', err['detail'])
+        s, listed_after_fail = _http_json(self.base_url, '/api/classes', token=self.token)
+        self.assertNotIn('四年级4班', {c['name'] for c in listed_after_fail['items']})
+
+        # Selective import of only 四年级4班 succeeds cleanly
+        s, partial = _http_json(
+            self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
+            body={'path': str(xlsx2), 'sheet_names': ['四年级4班']},
+        )
+        self.assertEqual(s, 200)
+        self.assertEqual(partial['created_count'], 1)
+        self.assertEqual(partial['updated_count'], 0)
+
+        # Updating an existing class after modifying the workbook must reject stale preview_id
+        stale_preview_id = preview_second()
+        wb2_changed = Workbook()
+        c1_changed = wb2_changed.active
+        c1_changed.title = '四年级1班'
+        c1_changed.append(['学号', '姓名'])
+        c1_changed.append(['001', '仅剩一人'])
+        wb2_changed.save(xlsx2)
+        wb2_changed.close()
+        s, stale_err = _http_json(
+            self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
+            body={'path': str(xlsx2), 'sheet_names': ['四年级1班'], 'allow_conflicts': True,
+                  'preview_id': stale_preview_id},
+        )
+        self.assertEqual(s, 400)
+        self.assertIn('重新预览', stale_err['detail'])
+        s, after_stale = _http_json(self.base_url, '/api/classes', token=self.token)
+        c1_students = next(c['students'] for c in after_stale['items'] if c['name'] == '四年级1班')
+        self.assertEqual(len(c1_students), 2)
+
+        # Explicit allow_conflicts with fresh preview_id updates 四年级1班
+        s, override = _http_json(
+            self.base_url, '/api/classes/batch-import', method='POST', token=self.token,
+            body={'path': str(xlsx2), 'sheet_names': ['四年级1班'], 'allow_conflicts': True,
+                  'preview_id': preview_second()},
+        )
+        self.assertEqual(s, 200)
+        self.assertEqual(override['updated_count'], 1)
+
+        # 7. Reject CSV on batch endpoint while preserving single-class CSV import
+        csv_path = Path(self.tmp.name) / 'single.csv'
+        csv_path.write_text('学号,姓名\n01,单班学生\n', encoding='utf-8-sig')
+        s, _ = _http_json(
+            self.base_url, '/api/classes/batch-import/preview', method='POST', token=self.token,
+            body={'path': str(csv_path)},
+        )
+        self.assertEqual(s, 400)
+
+        s, single_cls = _http_json(
+            self.base_url, '/api/classes', method='POST', token=self.token,
+            body={'name': '四年级5班'},
+        )
+        self.assertEqual(s, 200)
+        s, single_imp = _http_json(
+            self.base_url, f'/api/classes/{single_cls["id"]}/import-roster', method='POST', token=self.token,
+            body={'path': str(csv_path)},
+        )
+        self.assertEqual(s, 200)
+        self.assertEqual(single_imp['count'], 1)
 
     def test_p0_duplex_pdf_interleaves_and_single_face_rejects_duplex(self):
         import fitz
@@ -1963,6 +2157,52 @@ class AuditRegressionTests(unittest.TestCase):
         st_side, body_side = _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={})
         self.assertEqual(st_side, 409)
         self.assertEqual(body_side.get('code'), 'review_sidecar_conflict')
+
+    def test_regrade_one_leaves_other_manual_scores_and_failed_attempts_intact(self):
+        from unittest.mock import patch
+        from copy import deepcopy
+        blank=self._make_blank_pdf('two.pdf',1)
+        def post(path,body,method='POST'):
+            status,result=_http_json(self.base_url,'/api/'+path,method=method,token=self.token,body=body)
+            self.assertEqual(status,200,result)
+            return result
+        post('setup/import',{'kind':'blank','paths':[str(blank)]})
+        for i in (1,2):
+            post('questions',dict(id=f'Q{i}',page=1,label=str(i),type='填空',answer='A',rubric='A',
+                                  write_box=[.1,.2*i,.3,.2*i+.07],confirm=True))
+        post('questions/approve-layout',{})
+        post('batches/pending/import',dict(side='fronts',paths=[str(blank)]))
+        bid=post('batches/pending/commit',{'name':'匿名'})['batch_id']
+        project=self.app.state.session.project
+        rows=[dict(id=f'Q{i}',page=1,verdict='correct',reviewed=True,teacher_verdict=i==2,
+                   auto_approved=i==1,transcription='A',mark_box=[.1,.2*i,.13,.2*i+.01]) for i in (1,2)]
+        other=deepcopy(rows[1])
+        project['runs']=[dict(submission=0,revision=project['revision'],coordinate_space='template',
+            pipeline_version=121,review_pages={'1':project['submissions'][0]['pages'][0]},
+            registrations={'1':{'alignment_checked':True}},results=rows,
+            auto_review_summary={'attempted':0,'resolved':0,'remaining':0})]
+        response=post('questions/Q1',dict(answer='B',rubric='B',confirm=True,regrade_one=True),'PUT')
+        self.assertEqual(response['questions']['regrade_batches'][0]['question_ids'],['Q1'])
+        def grade(*args,**kw):
+            self.assertEqual(kw['only_ids'],{'Q1'})
+            return dict(coordinate_space='template',pipeline_version=121,
+                        results=[dict(rows[0],verdict='incorrect',reviewed=False,auto_approved=False)])
+        def forbidden(*args, **kwargs):
+            return dict(results=[dict(id='Q1', verdict='needs_review', model_request_failed=True,
+                                      reason='学生识别请求未完成。HTTP 403，网关拒绝访问')])
+        for mock in (RuntimeError('未完成'),forbidden,grade):
+            conn=({'provider':'mock','url':'https://mock.local/v1','model':'m','key':'k',
+                   '_grading_mode':'fast','max_calls':10,'_auto_max_calls':False,'parallel_limit':1},None,'issues')
+            with patch('server.workflow_ops._build_grade_connections',return_value=conn), patch('server.workflow_ops.grade_with_review',side_effect=mock):
+                task=post(f'batches/{bid}/grade',dict(mode='fast',question_id='Q1'))
+                result=self._wait_task(task['id'])
+            self.assertEqual(result['status'],'done',result)
+            if mock is forbidden:
+                self.assertIn('HTTP 403', result['result']['failures'][0])
+            first,second=project['runs'][-1]['results']
+            self.assertEqual(second,other)
+            self.assertEqual(bool(first.get('answer_stale')),mock!=grade,result)
+        self.assertEqual(first['verdict'],'incorrect')
 
     def test_p0_same_question_regrade_preserves_teacher_verdict_transcription_and_mark(self):
         from unittest.mock import patch
@@ -3181,6 +3421,10 @@ class AuditRegressionTests(unittest.TestCase):
         from unittest.mock import patch
         from urllib.parse import urlsplit
 
+        # On a cold Windows start the local OCR models alone can take over
+        # five seconds to load. Keep the interceptor active until analysis ends.
+        analyze_timeout = 60.0
+
         blank = self._make_blank_pdf('p0_1_offline_blank.pdf', 1)
         _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
                    body={'kind': 'blank', 'paths': [str(blank)]})
@@ -3246,7 +3490,7 @@ class AuditRegressionTests(unittest.TestCase):
         with patch('urllib.request.build_opener', return_value=_InterceptOpener()):
             s_an, task = _http_json(self.base_url, '/api/setup/analyze', method='POST', token=self.token, body={})
             self.assertEqual(s_an, 200)
-            snap = self._wait_task(task['id'])
+            snap = self._wait_task(task['id'], timeout=analyze_timeout)
             self.assertEqual(snap['status'], 'done', msg=str(snap))
 
         self.assertGreaterEqual(len(requested_urls), 1)
@@ -3266,7 +3510,7 @@ class AuditRegressionTests(unittest.TestCase):
         with patch('urllib.request.build_opener', return_value=_InterceptOpener()):
             s_an2, task2 = _http_json(self.base_url, '/api/setup/analyze', method='POST', token=self.token, body={})
             self.assertEqual(s_an2, 200)
-            snap2 = self._wait_task(task2['id'])
+            snap2 = self._wait_task(task2['id'], timeout=analyze_timeout)
             self.assertEqual(snap2['status'], 'done', msg=str(snap2))
 
         self.assertGreaterEqual(len(requested_urls), 1)

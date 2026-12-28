@@ -12,15 +12,16 @@ def run_feeder(run,folder,paper,notify):
     pages=[]
     with ThreadPoolExecutor(1) as pool:
         task=pool.submit(run)
+        suffixes=('png','jpg','jpeg')
         while not task.done():
-            path=Path(folder)/f'page-{len(pages)+1:04d}.png'
-            if path.exists():
+            path=next((p for p in (Path(folder)/f'page-{len(pages)+1:04d}.{ext}' for ext in suffixes) if p.exists()),None)
+            if path is not None:
                 try:
                     raw=path.read_bytes()
                     with Image.open(BytesIO(raw)) as im:
                         meta=measurement(im.size,paper,im.info.get('dpi'))
                         im.verify()
-                    if raw.endswith(b'IEND\xaeB`\x82'):
+                    if raw.endswith((b'IEND\xaeB`\x82', b'\xff\xd9')):
                         pages.append(dict(meta,image=base64.b64encode(raw).decode(),name=f'扫描第 {len(pages)+1} 面'))
                         notify(pages)
                         continue

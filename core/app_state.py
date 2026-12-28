@@ -156,15 +156,17 @@ def class_names(project):
     names=dict.fromkeys(str(b.get('classroom',{}).get('name','')).strip() for b in project.get('batches',[]))
     return re.sub(r'[<>:"/\\|?*]', '_','、'.join(n if n.endswith('班') else n+'班' for n in names if n))
 
-def history(index):
+def history(index, *, include_deliveries=True):
     rows=read_recent_projects(index)
     folder=Path(index).parent/'作业'
     delivered=Path.home()/'纸羽作业'
     seen={os.path.normcase(r['path']) for r in rows}
     candidates=[]
     # Include local deliveries and one assignment subfolder, without traversing project assets.
-    for directory,pattern in ((delivered,'*.gradedesk.json'),(delivered,'*/*.gradedesk.json'),
-                              (folder,'*.gradedesk.json')):
+    sources = [(folder,'*.gradedesk.json')]
+    if include_deliveries:
+        sources[:0] = [(delivered,'*.gradedesk.json'),(delivered,'*/*.gradedesk.json')]
+    for directory,pattern in sources:
         try:
             for p in directory.glob(pattern):
                 if p.is_symlink() or not p.is_file():continue

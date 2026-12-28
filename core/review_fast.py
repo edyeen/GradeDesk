@@ -114,12 +114,20 @@ def _reading_text(run,row,original):
     item=run.get('dual_review',{}).get('items',{}).get(row['id']) or {}
     from core.dual_review import read_status
     def rendering(value):
+        if value.get('model_request_failed'):
+            return value.get('reason') or '模型请求未完成，请核对调用记录'
         text=value.get('transcription') or value.get('letter')
-        if value.get('is_blank'):return '未作答'
-        return str(text or ('看不清' if value else '无记录'))
+        answer='未作答' if value.get('is_blank') else str(text or ('看不清' if value else '无记录'))
+        reason=value.get('reason') or value.get('note')
+        return answer+('\n理由  '+str(reason) if reason else '')
     first=row.get('tf_reading') or item.get('first') or original or row
     second=row.get('tf_second') or item.get('second') or {}
+    if row.get('model_request_failed') and not row.get('teacher_verdict'):
+        return '请求失败  '+rendering(row)
     result='\n当前  半对 ✓/' if row.get('verdict')=='partial' else ''
+    tie=run.get('precision_review',{}).get('items',{}).get(row['id']) or {}
+    if tie.get('state')=='missing' or row.get('auto_review')=='incomplete':
+        result+='\n'+str(row.get('reason') or '复核请求未完成，请核对调用记录')
     judge=row.get('card_judge') or {}
     if judge:result+='\n终审建议  '+str(judge.get('reason') or '请核对原卷')
     return f'初判 [{read_status(first)}] {rendering(first)}\n复判 [{read_status(second)}] {rendering(second)}'+result

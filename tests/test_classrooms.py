@@ -3,8 +3,9 @@ import unittest
 from pathlib import Path
 
 from core.classrooms import (
-    ClassRegister, dedupe_roster_students, ordered_roster_students, read_roster,
-    reconcile_students, roster_rows, roster_rows_with_summary,
+    ClassRegister, dedupe_roster_students, ordered_roster_students,
+    plan_batch_class_import, read_roster, reconcile_students, roster_rows,
+    roster_rows_with_summary, roster_template_bytes, write_roster_template,
 )
 
 
@@ -190,3 +191,200 @@ class ClassroomTests(unittest.TestCase):
             self.assertEqual([c['id'] for c in register.list()], [two])
             register.archive(one, False)
             self.assertEqual(next(c for c in register.list() if c['id'] == one)['students'], first)
+
+    def test_explicit_student_number_header_beats_generic_row_index(self):
+        for header, row in (
+            (['序号', '学号', '姓名'], ['1', '20260101', '示例甲']),
+            (['序号', '姓名', '学号'], ['1', '示例甲', '20260101']),
+            (['学号', '序号', '姓名'], ['20260101', '1', '示例甲']),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(
+                    roster_rows([header, row]),
+                    [{'number': '20260101', 'name': '示例甲'}],
+                )
+
+    def test_write_roster_template_and_bytes_round_trip(self):
+        import io
+        from openpyxl import load_workbook
+
+        raw_bytes = roster_template_bytes()
+        wb_from_bytes = load_workbook(io.BytesIO(raw_bytes))
+        try:
+            self.assertIn('名单', wb_from_bytes.sheetnames)
+            self.assertIn('填写说明', wb_from_bytes.sheetnames)
+            self.assertEqual(wb_from_bytes['名单']['A1'].value, '学号')
+            self.assertEqual(wb_from_bytes['名单']['B1'].value, '姓名')
+            self.assertEqual(wb_from_bytes['名单']['A2'].number_format, '@')
+        finally:
+            wb_from_bytes.close()
+
+        with tempfile.TemporaryDirectory() as folder:
+            saved = write_roster_template(Path(folder) / '2026.12名单模板')
+            self.assertEqual(saved.name, '2026.12名单模板.xlsx')
+            self.assertTrue(saved.is_file())
+            wb = load_workbook(saved)
+            try:
+                self.assertIn('名单', wb.sheetnames)
+                self.assertIn('填写说明', wb.sheetnames)
+            finally:
+                wb.close()
+
+    def test_read_roster_rejects_legacy_xls_and_corrupt_xlsx(self):
+        with tempfile.TemporaryDirectory() as folder:
+            xls_path = Path(folder) / 'legacy.xls'
+            xls_path.write_bytes(b'not-an-xlsx')
+            with self.assertRaisesRegex(ValueError, r'\.xls'):
+                read_roster(xls_path)
+
+            bad_xlsx = Path(folder) / 'broken.xlsx'
+            bad_xlsx.write_bytes(b'corrupted-bytes')
+            with self.assertRaisesRegex(ValueError, '无法读取 Excel'):
+                read_roster(bad_xlsx)
+
+    def test_plan_and_batch_import_eight_classes_from_multisheet_excel(self):
+        from openpyxl import load_workbook
+        from server.session import WorkspaceSession
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            template_copy = write_roster_template(root / '多班名单.xlsx')
+            wb = load_workbook(template_copy)
+            try:
+                base = wb['名单']
+                for idx in range(1, 9):
+                    sheet = wb.copy_worksheet(base)
+                    sheet.title = f'五年级{idx}班'
+                    sheet['A2'] = f'0{idx}01'
+                    sheet['B2'] = f'示例{idx}甲'
+                    sheet['A3'] = f'0{idx}02'
+                    sheet['B3'] = f'示例{idx}乙'
+                # Add a blank sheet and a hidden sheet to verify both are skipped.
+                wb.create_sheet('Sheet空白')
+                hidden = wb.create_sheet('隐藏班')
+                hidden.append(['学号', '姓名'])
+                hidden.append(['999', '不应导入'])
+                hidden.sheet_state = 'hidden'
+                wb.save(template_copy)
+            finally:
+                wb.close()
+
+            session = WorkspaceSession(root / 'data')
+            preview = session.preview_batch_class_import(str(template_copy))
+            self.assertEqual(preview['summary']['ready_count'], 8)
+            self.assertEqual(preview['summary']['create_count'], 8)
+            self.assertEqual(preview['summary']['update_count'], 0)
+            self.assertEqual(preview['summary']['skipped_count'], 3)  # 名单(无数据), 填写说明, Sheet空白
+            self.assertEqual(preview['summary']['error_count'], 0)
+            self.assertEqual(preview['summary']['total_students'], 16)
+            skipped_names = {s['sheet_name'] for s in preview['sheets'] if s['status'] == 'skipped'}
+            self.assertEqual(skipped_names, {'名单', '填写说明', 'Sheet空白'})
+            self.assertNotIn('隐藏班', {s['sheet_name'] for s in preview['sheets']})
+
+            result = session.batch_import_classes(str(template_copy))
+            self.assertEqual(result['created_count'], 8)
+            self.assertEqual(result['updated_count'], 0)
+            self.assertEqual(result['total_students'], 16)
+
+            listed = {c['name']: c for c in session.list_classes(include_archived=True)}
+            self.assertEqual(set(listed.keys()), {f'五年级{idx}班' for idx in range(1, 9)})
+            for idx in range(1, 9):
+                students = [(s['number'], s['name']) for s in listed[f'五年级{idx}班']['students']]
+                self.assertEqual(students, [(f'0{idx}01', f'示例{idx}甲'), (f'0{idx}02', f'示例{idx}乙')])
+
+    def test_batch_import_preserves_learning_history_on_existing_class_update(self):
+        from openpyxl import Workbook
+        from server.session import WorkspaceSession
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = WorkspaceSession(root / 'data')
+            cid = session.create_class('六年级1班')['id']
+            existing = session.update_students(cid, [{'name': '示例甲', 'number': '001'}])['students'][0]
+            assignment = dict(
+                assignment_id='a1', class_id=cid, project_id='p1', name='测验',
+                date='2026-12-10', total_questions=1, source_summary='test',
+            )
+            record = dict(
+                student_id=existing['id'], student_name=existing['name'], question_id='q1', ordinal=1,
+                question_type='填空', prompt='示例', expected='A', transcription='A',
+                is_blank=0, verdict='correct', error_tag='',
+            )
+            session.class_register.archive_batch(assignment, 'b1', [record])
+
+            xlsx = root / 'update_and_create.xlsx'
+            wb = Workbook()
+            ws1 = wb.active
+            ws1.title = '六年级1班'
+            ws1.append(['学号', '姓名'])
+            ws1.append(['001', '示例甲'])
+            ws1.append(['002', '示例乙'])
+            ws2 = wb.create_sheet('六年级2班')
+            ws2.append(['学号', '姓名'])
+            ws2.append(['001', '示例丙'])
+            wb.save(xlsx)
+            wb.close()
+
+            preview = session.preview_batch_class_import(str(xlsx))
+            self.assertEqual(preview['summary']['create_count'], 1)
+            self.assertEqual(preview['summary']['update_count'], 1)
+            self.assertEqual(preview['summary']['conflict_sheets'], 0)
+
+            res = session.batch_import_classes(str(xlsx), preview_id=preview['preview_id'])
+            self.assertEqual(res['created_count'], 1)
+            self.assertEqual(res['updated_count'], 1)
+            classes = {c['name']: c for c in session.list_classes()}
+            cls1_students = {s['number']: s for s in classes['六年级1班']['students']}
+            self.assertEqual(cls1_students['001']['id'], existing['id'])
+            records = session.class_register.learning_records(cid, existing['id'])
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]['verdict'], 'correct')
+
+    def test_batch_import_anti_examples_and_atomic_rollback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            register = ClassRegister(Path(folder) / 'classes.db')
+            active_id = register.save_name('一班')
+            archived_id = register.save_name('归档班')
+            register.archive(archived_id, True)
+            active = next(c for c in register.list(include_archived=True) if c['id'] == active_id)
+            register.replace_students(active, reconcile_students([], [{'number': '01', 'name': '原学生'}]))
+
+            sheets = {
+                '一班': [['学号', '姓名'], ['01', '新学生']],
+                '归档班': [['学号', '姓名'], ['01', '示例甲']],
+                '新二班': [['学号', '姓名'], ['01', '示例乙']],
+                ' 新二班 ': [['学号', '姓名'], ['02', '示例丙']],
+                '错表': [['学号', '姓名'], ['01', '']],
+                '填写说明': [['这是说明文字']],
+            }
+            plan = plan_batch_class_import(sheets, register.list(include_archived=True))
+            by_name = {item['sheet_name']: item for item in plan}
+            self.assertEqual(by_name['一班']['status'], 'ready')
+            self.assertEqual(by_name['一班']['action'], 'update')
+            self.assertEqual(len(by_name['一班']['conflicts']), 1)
+            self.assertEqual(by_name['归档班']['status'], 'error')
+            self.assertIn('已归档', by_name['归档班']['reason'])
+            self.assertEqual(by_name['新二班']['status'], 'ready')
+            self.assertEqual(by_name['新二班']['action'], 'create')
+            self.assertEqual(by_name[' 新二班 ']['status'], 'error')
+            self.assertIn('重名', by_name[' 新二班 ']['reason'])
+            self.assertEqual(by_name['错表']['status'], 'error')
+            self.assertIn('缺少姓名', by_name['错表']['reason'])
+            self.assertEqual(by_name['填写说明']['status'], 'skipped')
+
+            # Atomic rollback: valid 新二班 + conflicting 一班 must NOT create 新二班.
+            with self.assertRaisesRegex(ValueError, '学号冲突'):
+                register.batch_import_classes([by_name['新二班'], by_name['一班']], allow_conflicts=False)
+            self.assertNotIn('新二班', {c['name'] for c in register.list(include_archived=True)})
+            # Archived class remains archived and untouched.
+            archived = next(c for c in register.list(include_archived=True) if c['id'] == archived_id)
+            self.assertEqual(archived['archived'], 1)
+            self.assertEqual(archived['students'], [])
+
+            # Instruction-named sheet with actual roster headers is NOT falsely skipped.
+            valid_named = plan_batch_class_import(
+                {'说明': [['学号', '姓名'], ['01', '示例丁']]},
+                register.list(include_archived=True),
+            )
+            self.assertEqual(valid_named[0]['status'], 'ready')
+            self.assertEqual(valid_named[0]['count'], 1)

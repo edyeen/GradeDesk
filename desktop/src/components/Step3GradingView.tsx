@@ -17,8 +17,12 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import { scanHint } from '../hanvon';
 import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
+import type { GradeTrial } from '../gradeTrial';
+import { GradeTrialNotice } from './GradeTrialNotice';
+import { pairingEdits, suggestedPairings } from '../pairingChanges';
 import type {
   BackendConfig,
   BatchesState,
@@ -30,6 +34,8 @@ import type {
 import { Modal } from './Modal';
 
 interface Step3GradingViewProps {
+  activeBatchId: string;
+  setActiveBatchId: React.Dispatch<React.SetStateAction<string>>;
   visible: boolean;
   onGrading: (running: boolean) => void;
   backend: BackendConfig;
@@ -43,6 +49,7 @@ interface Step3GradingViewProps {
 }
 
 export function Step3GradingView({
+  activeBatchId, setActiveBatchId,
   visible,
   onGrading,
   backend,
@@ -55,9 +62,12 @@ export function Step3GradingView({
   onGoStep,
 }: Step3GradingViewProps) {
   const [data, setData] = useState<BatchesState | null>(null);
-  const [selectedBatchId, setSelectedBatchId] = useState('');
+  const selectedBatchId = activeBatchId, setSelectedBatchId = setActiveBatchId;
   const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(null);
   const [gradeMode, setGradeMode] = useState<'fast' | 'precise'>('fast');
+  // Bind the estimate to the exact post-task workspace. Saves, rescans and model edits replace it.
+  const [trial, setTrial] = useState<{ workspace: WorkspaceState; sample: GradeTrial } | null>(null);
+  useEffect(() => { setTrial(null); }, [selectedBatchId, gradeMode, visible]);
 
   // Pairing drafts for active batch
   const [assignments, setAssignments] = useState<Record<string, string>>({});
@@ -76,6 +86,9 @@ export function Step3GradingView({
   const [pendingClassId, setPendingClassId] = useState('');
   const [bookletPages, setBookletPages] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [scanDuplex, setScanDuplex] = useState(false);
+  const driverHint = scanHint(info.platform, state.devices, scanDuplex);
+  const [scanMessage, setScanMessage] = useState('');
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const booklet = (data?.blank_count ?? 0) > 2;
   const scanSources = singleScanSources(info.platform, state.devices?.scanner_profile)
@@ -95,6 +108,17 @@ export function Step3GradingView({
   const grading = task?.kind === 'grade';
   const locked = busy || launching || Boolean(task);
   const pairingLocked = busy || launching || task?.kind === 'auto_pair';
+
+  useEffect(() => {
+    if (!scanning) { setScanMessage(''); return; }
+    let active = true;
+    const poll = () => void api.scanStatus().then(r => {
+      if (active) setScanMessage(r.message || '');
+    }).catch(() => {});
+    poll();
+    const timer = setInterval(poll, 800);
+    return () => { active = false; clearInterval(timer); };
+  }, [scanning]);
 
   useEffect(() => {
     mounted.current = true;
@@ -212,6 +236,7 @@ export function Step3GradingView({
       if (!scan && paths.length === 0) return;
       if (booklet && !window.confirm('每份按模板页码 ' + (bookletPages.trim() || '1-' + data?.blank_count) +
         ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
+      setScanDuplex(side === 'duplex');
       setScanning(scan);
       const res = await api.importPendingPages({
         scan, scan_mode: scanMode, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
@@ -323,7 +348,7 @@ export function Step3GradingView({
     }
   }
 
-  async function handleSavePairing(next = assignments, absent = absentIds) {
+  async function handleSavePairing(next: Record<string, string>, absent?: string[]) {
     if (!activeBatch || pairingLocked) return;
     setBusy(true);
     setError(null);
@@ -332,7 +357,7 @@ export function Step3GradingView({
       if (!mounted.current) return;
       setData(res.batches);
       onStateChange(res.state);
-      setPairingDirty(false);
+      if (absent !== undefined) setPairingDirty(false);
       onNotify('已保存学生名单配对');
       return true;
     } catch (e) {
@@ -376,6 +401,7 @@ export function Step3GradingView({
 
   async function handleGrade(singleOnly: boolean) {
     if (locked) return;
+    setTrial(null);
     if(!data?.layout_approved){onNotify('批改前，请先核对并确认所有题框');onGoStep(1);return}
     if (!activeBatch) return;
     if (!state.model_configured) {
@@ -403,6 +429,12 @@ export function Step3GradingView({
       if (!mounted.current) return;
       onStateChange(nextState);
       if (done.status === 'done') {
+        const sample = done.result?.trial;
+        if (singleOnly && sample && sample.project_id === nextState.project.id &&
+            sample.revision === nextState.project.revision && sample.batch_id === activeBatch.id &&
+            sample.mode === gradeMode && sample.submission_index === selectedSubIdx) {
+          setTrial({ workspace: nextState, sample });
+        }
         onNotify(gradeNotification(done.result));
         const errNotes = [
           ...(done.result?.stop_detail ? [done.result.stop_detail] : []),
@@ -423,6 +455,44 @@ export function Step3GradingView({
       setLaunching(false);
       setTask(null);
     }
+  }
+
+  const [rescan, setRescan] = useState<{batch: string; index: number; id: string; side: number; token?: string; images?: string[]} | null>(null);
+  const target = rescan && rescan.batch === activeBatch?.id
+    ? activeBatch.submissions.find(s=>s.index===rescan.index && s.sheet_id===rescan.id)
+    : undefined;
+  useEffect(()=>{setRescan(null);},[state.project.id,selectedBatchId]);
+
+  async function stageRescan(mode?: ScanMode) {
+    if (!rescan || locked) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const paths = mode ? [] : await pickOpenFiles('选择同一名学生的补扫文件', ['pdf','jpg','jpeg','png']);
+      if (!mode && !paths.length) return;
+      setScanning(!!mode);
+      setScanDuplex(mode==='feeder_duplex');
+      setRescan({...rescan, images:undefined, token:undefined});
+      const r=await api.previewRescan(rescan.batch,rescan.index,{sheet_id:rescan.id,side:rescan.side,scan_mode:mode,paths});
+      setRescan({...rescan,...r});
+    } catch(e) {setError((e as Error).message);}
+    finally {setScanning(false);setBusy(false);}
+  }
+
+  async function applyRescan() {
+    if (!rescan?.token || locked || pairingDirty) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r=await api.confirmRescan(rescan.batch,rescan.index,rescan.token);
+      setData(r.batches);
+      setSelectedSubIdx(rescan.index);
+      setImgVersion(Date.now());
+      setRescan(null);
+      onStateChange(r.state);
+      onNotify('已补扫。请试批选中 1 份。补扫前完整备份：'+r.backup);
+    } catch(e) {setError((e as Error).message);}
+    finally {setBusy(false);}
   }
 
   async function handleExclude(subIndex: number, excluded: boolean) {
@@ -447,6 +517,8 @@ export function Step3GradingView({
   );
 
   const sheets = activeBatch?.submissions.filter(s => !s.excluded) ?? [];
+  const suggestions = suggestedPairings(sheets);
+  const suggestionCount = Object.keys(suggestions).length;
   const unmatched = sheets.filter(s => !assignments[s.index]);
   const currentSheet = sheets.find(s => s.index === headerIndex);
   const remaining = unmatched.filter(s => s.index !== headerIndex);
@@ -466,8 +538,10 @@ export function Step3GradingView({
 
   async function confirmHeader() {
     if (!currentSheet || !chosenStudent) return;
-    const next = { ...assignments, [currentSheet.index]: chosenStudent };
-    if (await handleSavePairing(next, absentIds.filter(id => id !== chosenStudent))) {
+    if (await handleSavePairing({ [currentSheet.index]: chosenStudent })) {
+      // 保留名单面板里尚未保存的其他改动。
+      setAssignments(prev => ({ ...prev, [currentSheet.index]: chosenStudent }));
+      setAbsentIds(prev => prev.filter(id => id !== chosenStudent));
       if (remaining.length) showHeader(remaining[0].index);
       else setHeaderIndex(null);
     }
@@ -478,6 +552,34 @@ export function Step3GradingView({
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
+      {rescan && target && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-3">
+        <div role="dialog" aria-label="单张补扫" className="max-h-[95vh] w-full max-w-4xl overflow-auto rounded-xl bg-white p-4 text-sm">
+          <h2 className="font-bold">补扫原纸 {target.sheet_no} · {target.student_name || target.name}</h2>
+          <p className="my-2 text-slate-600">请确认同一学生和正背顺序。确认后备份整个项目，仅此份需重新批改。原教师改判保存在备份中，请核对后再归档。</p>
+          <div className="flex flex-wrap items-center gap-2">
+            {target.page_count===2 && <select disabled={busy} className="rounded border p-2" value={rescan.side}
+              onChange={e=>setRescan({...rescan,side:Number(e.target.value),token:undefined,images:undefined})}>
+              <option value={0}>正背两面</option><option value={1}>只换正面</option><option value={2}>只换背面</option>
+            </select>}
+            <button disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan()}>导入 PDF / 图片</button>
+            {target.page_count===2 && !rescan.side ?
+              <button disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan('feeder_duplex')}>双面扫描</button> :
+              scanSources.filter(s=>s.mode).map(s=><button key={s.mode} disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan(s.mode)}>{s.label}扫描</button>)}
+            {scanning && <button className="text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+          </div>
+          {error && <p role="alert" className="py-2 text-red-700">{error}</p>}
+          {busy && <p className="p-2">{scanMessage || '正在处理，请稍候…'}</p>}
+          {[1,2].slice(0,target.page_count).map(side=><div key={side} className="my-3 grid grid-cols-2 gap-3">
+            <div>原卷 · {pageName(side)}<img className="max-h-[45vh] w-full object-contain" src={submissionMediaUrl(backend,target.index,target.mapping.indexOf(side),mediaVer)}/></div>
+            <div>{rescan.side && rescan.side!==side?'保留':'补扫'} · {pageName(side)}{rescan.images && <img className="max-h-[45vh] w-full object-contain" src={rescan.images[side-1]}/>}</div>
+          </div>)}
+          <div className="sticky bottom-0 flex justify-end gap-3 bg-white py-2">
+            <button disabled={busy} onClick={()=>{setRescan(null);setError(null);}}>取消</button>
+            <button className="rounded bg-teal-700 p-2 text-white disabled:opacity-40" disabled={locked || !rescan.token || pairingDirty}
+              onClick={()=>void applyRescan()}>已核对同一学生，备份并替换本份</button>
+          </div>
+        </div>
+      </div>}
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -583,6 +685,9 @@ export function Step3GradingView({
       </div>
 
       {/* Status Warnings / SSE Progress */}
+      {!locked && trial?.workspace === state && trial.sample.batch_id === activeBatch?.id && trial.sample.mode === gradeMode && (
+        <GradeTrialNotice sample={trial.sample} onOpenModels={onOpenModels} onDismiss={() => setTrial(null)} />
+      )}
       {data && !data.questions_ready && (
         <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
           <span>参考答案尚未全部确认，开始批改前需先完成第 2 步答案与题框核对。</span>
@@ -689,7 +794,8 @@ export function Step3GradingView({
                           <div className="text-[11px] text-slate-400">{sub.page_count} 面
                             {activeRoom && !sub.excluded && <button type="button" disabled={pairingLocked} onClick={()=>showHeader(sub.index)}
                               className={'ml-2 text-xs font-medium underline '+(chosenSid?'text-teal-700':'text-amber-800')}>
-                              {chosenSid?'看卷头 / 改配':'未配对 · 看卷头选姓名'}
+                              {!chosenSid ? '未配对 · 看卷头选姓名'
+                                : chosenSid === suggestions[sub.index] ? '自动建议 · 待确认' : '看卷头 / 改配'}
                             </button>}
                           </div>
                         </td>
@@ -757,6 +863,12 @@ export function Step3GradingView({
                             </button>
                             <button
                               type="button"
+                              hidden={booklet || sub.excluded || !sub.sheet_id}
+                              className="rounded border px-2 py-1 text-xs text-teal-700 disabled:opacity-40"
+                              disabled={locked || pairingDirty}
+                              onClick={()=>{setError(null);setRescan({batch:activeBatch.id,index:sub.index,id:sub.sheet_id!,side:0});}}
+                            >补扫</button>
+                            <button type="button"
                               disabled={locked || pairingDirty}
                               onClick={() => void handleExclude(sub.index, !sub.excluded)}
                               className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40"
@@ -826,6 +938,17 @@ export function Step3GradingView({
                   onClick={()=>showHeader((unmatched[0] ?? sheets[0]).index)}>
                   {unmatched.length ? '看卷头配姓名 · '+unmatched.length+' 份未配对' : '查看卷头与姓名'}
                 </button>
+                {!pairingDirty && suggestionCount > 0 && (
+                  <button type="button" disabled={pairingLocked}
+                    className="mt-2 shrink-0 rounded-lg border border-teal-600 px-2 py-2 text-xs font-semibold text-teal-800 disabled:opacity-50"
+                    onClick={() => {
+                      if (window.confirm(`已核对本批次全部 ${suggestionCount} 份自动建议？确认后将用于实名成绩单和学情归档。`)) {
+                        void handleSavePairing(suggestions);
+                      }
+                    }}>
+                    确认本批全部自动建议（{suggestionCount} 份）
+                  </button>
+                )}
                 <div className="mt-4 flex items-center justify-between text-xs text-slate-500">
                   <span>未配对名单（{unassignedStudents.length} 人）</span>
                   <span>勾选标记缺交</span>
@@ -833,7 +956,7 @@ export function Step3GradingView({
 
                 <div className="mt-2 min-h-16 flex-1 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-2">
                   {unassignedStudents.length === 0 ? (
-                    <div className="py-6 text-center text-xs text-emerald-600">全班名单已全部配对</div>
+                    <div className="py-6 text-center text-xs text-emerald-600">{suggestionCount ? '请核对自动建议后再归档' : '全班名单已全部配对'}</div>
                   ) : (
                     unassignedStudents.map((st) => {
                       const absent = absentIds.includes(st.id);
@@ -867,10 +990,10 @@ export function Step3GradingView({
                   <button
                     type="button"
                     disabled={pairingLocked}
-                    onClick={() => void handleSavePairing()}
+                    onClick={() => void handleSavePairing(pairingEdits(sheets, assignments), absentIds)}
                     className="sticky bottom-0 mt-3 w-full shrink-0 rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
                   >
-                    保存名单配对
+                    仅保存名单修改
                   </button>
                 )}
               </>
@@ -892,8 +1015,11 @@ export function Step3GradingView({
         onClose={() => void updateDraft(undefined, true)}
         footer={
           <>
-            {scanning && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
-              onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>}
+            {scanning && <>
+              <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '扫描中，请等进纸停止后再整理纸张。'}</span>
+              <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
+                onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
+            </>}
             {data?.pending.active && (
               <button
                 type="button"
@@ -940,6 +1066,7 @@ export function Step3GradingView({
       >
         <div className="space-y-4">
           {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+          {scanning && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>

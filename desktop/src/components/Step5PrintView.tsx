@@ -15,8 +15,12 @@ import {
 import { api, pickFolder, pickOpenFile, pickSaveFile } from '../api';
 import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
+import { ReportPreviewModal } from './ReportPreviewModal';
+import { readReportPage, type ReportPage } from '../reportPreview';
 
 interface Step5PrintViewProps {
+  activeBatchId: string;
+  setActiveBatchId: React.Dispatch<React.SetStateAction<string>>;
   state: WorkspaceState;
   onStateChange: (next: WorkspaceState) => void;
   onNotify: (msg: string) => void;
@@ -39,6 +43,7 @@ function selectPrintNumbers(available: number[], text: string) {
 }
 
 export function Step5PrintView({
+  activeBatchId, setActiveBatchId,
   state,
   onStateChange,
   onNotify,
@@ -46,7 +51,7 @@ export function Step5PrintView({
   onOpenLearning,
 }: Step5PrintViewProps) {
   const [data, setData] = useState<PrintState | null>(null);
-  const [batchId, setBatchId] = useState('');
+  const batchId = activeBatchId, setBatchId = setActiveBatchId;
   const [numbers, setNumbers] = useState('');
   const [printNumbers, setPrintNumbers] = useState('');
   const [compensate, setCompensate] = useState(false);
@@ -65,21 +70,29 @@ export function Step5PrintView({
 
   // Report options
   const [blankPath, setBlankPath] = useState<string | null>(null);
-  const [previewId, setPreviewId] = useState<string>();
+  const [reportPage, setReportPage] = useState<(ReportPage & { source: string }) | null>(null);
   const needsPreview = Boolean(data?.needs_report_background || blankPath);
   useEffect(() => {
     setBlankPath(null);
-    setPreviewId(undefined);
+    setReportPage(null);
   }, [state.project.id, state.project.revision]);
   const [repAnswers, setRepAnswers] = useState(true);
   const [repChoices,setRepChoices]=useState(false);
   const [repAttendance,setRepAttendance]=useState(false);
   const [repRates, setRepRates] = useState(true);
   const [repSummary, setRepSummary] = useState(true);
+  const reportSource = JSON.stringify([state.project.id, state.project.revision, state.project.counts, state.project.paper,
+    batchId, scope, reportGroup, blankPath, repAnswers, repChoices, repAttendance, repRates, repSummary]);
+  useEffect(() => { setReportPage(null); }, [reportSource]);
 
   // Calibration modal
   const [calOpen, setCalOpen] = useState(false);
   const [calSide, setCalSide] = useState(1);
+  const [fixedOrigin, setFixedOrigin] = useState(false);
+  const [cropSide, setCropSide] = useState<number | null>(null);
+  const [edges, setEdges] = useState(['', '', '', '']);
+  const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {label: string}) | null>(null);
+  const [zoom, setZoom] = useState(false);
 
 
   // Archive modal
@@ -113,7 +126,7 @@ export function Step5PrintView({
 
   useEffect(() => {
     void load(batchId || undefined);
-  }, [load, state.project.id, state.project.revision, state.devices.printer_name, state.devices.print_exe, state.devices.scanner_profile]);
+  }, [load, state.project.id, state.project.revision, state.devices.printer_name, state.devices.print_exe, state.devices.scanner_profile, JSON.stringify(state.marks)]);
 
   useEffect(() => {
     setNumbers('');
@@ -122,6 +135,8 @@ export function Step5PrintView({
     setGroup(batchId ? [batchId] : []);
     setReverseFace({ 1: false, 2: false });
     setDuplexReverse(false);
+    setProof(null);
+    setCropSide(null);
   }, [batchId, state.project.id]);
 
   async function runAction(fn: () => Promise<void>) {
@@ -179,7 +194,7 @@ export function Step5PrintView({
       duplex ? '请确认打印机支持该纸型自动双面。' : compensate ? '打印机先印末页，已为单面直印反序补偿。' : '',
       data.omitted.length ? `请取出不参与套印的原纸 ${data.omitted.join('、')}。` : '',
       swapped.length ? `请将 ${swapped.join('、')} 号翻至与整叠同向。` : '',
-      order.length > 1 && !data.position_confirmed ? '首次套印建议先试印一张，确认位置。' : '',
+      order.length > 1 ? '请确认本批首张已按实际大小试印，左右两端和页脚的批注均对准，双面须分别核对。' : '',
       '请核对纸张数量和进纸方向，关闭跳过空白页。确认打印吗？',
     ].filter(Boolean).join('\n'));
   }
@@ -269,12 +284,18 @@ export function Step5PrintView({
     });
   }
 
-  async function handleStatReport(action: 'preview' | 'export' | 'print') {
-    if (action !== 'preview' && needsPreview && !previewId) {
-      await handleStatReport('preview');
-      return;
-    }
-    if (action !== 'preview' && needsPreview && !window.confirm('已查看讲评卷并确认底图没有残留学生笔迹，题目和答案位置正确？')) return;
+  async function chooseReportBlank() {
+    await runAction(async () => {
+      const file = await pickOpenFile('仅用于讲评的同版空白稿，多页请选择 PDF', ['pdf', 'jpg', 'jpeg', 'png']);
+      if (file) {
+        setReportPage(null);
+        setBlankPath(file);
+      }
+    });
+  }
+
+  async function handleStatReport(requested: 'preview' | 'export' | 'print', confirmedId?: string) {
+    const action = needsPreview && !confirmedId ? 'preview' : requested;
     if (action === 'print' && !window.confirm(`确认用白纸打印讲评卷至 ${data?.printer_name}？`)) return;
     let path: string | null = null;
     if (action === 'export') {
@@ -283,18 +304,18 @@ export function Step5PrintView({
       if (!path) return;
     }
     await runAction(async () => {
-      if (action === 'preview') setPreviewId(undefined);
-      setProgress(action === 'preview' && needsPreview ? (blankPath ? '正在核对空白稿页数与位置…' : '正在本机合成空白讲评底图…') : '正在生成讲评卷…');
+      setProgress(action === 'preview' && needsPreview ? '正在准备讲评卷预览…' : '正在生成讲评卷…');
+      setReportPage(null);
       const res = await api.statReport({
-        blank_path: blankPath, preview_id: previewId,
+        blank_path: blankPath, preview_id: confirmedId,
         batch_id: reportBatch, batch_ids: reportGroup,
-        action,
-        path,
-        answers: repAnswers,
-        rates: repRates, choices:repChoices, attendance:repAttendance,
-        summary: repSummary,
+        action, path, answers: repAnswers, rates: repRates, choices: repChoices,
+        attendance: repAttendance, summary: repSummary,
       });
-      if (action === 'preview' && typeof res.detail.preview_id === 'string') setPreviewId(res.detail.preview_id);
+      if (action === 'preview' && (needsPreview || res.detail.preview_id)) {
+        setReportPage({ ...readReportPage(res.detail), source: reportSource });
+        return;
+      }
       onNotify(action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`);
     });
   }
@@ -305,12 +326,22 @@ export function Step5PrintView({
     setScoreTitle(activeBatch?.name || '');
     setScoreAction(action);
   }
-  async function setupPaper(action:string) {
+  async function previewProof(side: number, reverse: boolean) {
+    if (!validRange) return;
+    const first = selected[reverse ? selected.length - 1 : 0];
+    await runAction(async () => {
+      const result = await api.firstSheetProof(batchId, side, String(first), reverse);
+      setZoom(false);
+      setProof({...result, label: data?.faces.find(f => f.side === side)?.label || '第 ' + side + ' 面'});
+    });
+  }
+  async function setupPaper(action:string, side=calSide, crop?: number[]) {
     await runAction(async()=>{
-      const res=await api.paperSetup(action,calSide,batchId || '');
+      const res=await api.paperSetup(action,side,batchId || '',null,crop,action === 'student' ? printNumbers.trim() : '',!!crop && fixedOrigin);
       if(res.print) setData(res.print);
       if(res.state) onStateChange(res.state);
       setCalOpen(false);
+      setCropSide(null);
       onNotify(res.message);
     });
   }
@@ -404,7 +435,7 @@ export function Step5PrintView({
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-auto px-7 py-6">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-5">
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
+        <div role="alert" className="sticky top-0 z-10 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
       {busy && <div role="status" className="sticky top-0 z-10 rounded-lg bg-teal-50 px-4 py-2 text-sm text-teal-900">
         {progress || '正在处理，请稍候…'}
@@ -516,7 +547,7 @@ export function Step5PrintView({
                     placeholder="例如 1,3-5" className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2 py-1.5" />
                   <button type="button" disabled={!data.printable.length} onClick={() => setPrintNumbers(String(data.printable[0]))}
                     className="rounded-lg bg-teal-50 px-2 py-1.5 font-medium text-teal-800">仅选首张试印</button>
-                  <button type="button" className="rounded-lg border px-2 py-1.5" onClick={() => setPrintNumbers('')}>全部</button>
+                  <button type="button" className="rounded-lg border px-2 py-1.5" disabled={!data.printable.length} onClick={() => setPrintNumbers(data.printable.join(','))}>全部</button>
                 </div>
                 {validRange ? <p>已选 {selected.length} 张 · {selected.slice(0, 6).join('、')}{selected.length > 6 ? '…' + selected[selected.length - 1] : ''} 号，按原纸编号排序</p>
                   : partial && <p className="text-red-700">请检查编号。已移除或不参与套印的原纸请分段跳过。</p>}
@@ -566,6 +597,11 @@ export function Step5PrintView({
                     </div>
                   </div>
                   <div className="mt-2.5 flex flex-wrap gap-2">
+                    {[1, 2].map(side => <button key={side} type="button" disabled={busy || !validRange || loading}
+                      className="rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs text-teal-900 disabled:opacity-40"
+                      onClick={() => void previewProof(side, duplexReverse)}>
+                      双面首张叠图 · {side === 1 ? '正面' : '背面'}
+                    </button>)}
                     <button
                       type="button"
                       disabled={busy || !duplexReady}
@@ -611,7 +647,7 @@ export function Step5PrintView({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <span className="text-sm font-semibold text-slate-900">{face.label}（单面）</span>
+                        <span className="text-sm font-semibold text-slate-900">{face.label}</span>
                         <span className="ml-2 text-xs text-slate-500">
                           {partial && validRange ? `已选 ${selected.length} 张，输出前核对所选原纸` : face.ready ? `${face.count} 张已就绪` : face.reason || '需先完成核对'}
                         </span>
@@ -628,7 +664,27 @@ export function Step5PrintView({
                         逆序输出
                       </label>
                     </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      <button type="button" disabled={busy || loading || !batchId || !validRange}
+                        className="rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 font-medium text-teal-800 disabled:opacity-40"
+                        onClick={() => void setupPaper('student',face.side)}>
+                        按学生原卷重新定位
+                      </button>
+                      <button type="button" disabled={busy || loading || !validRange}
+                        className="rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 font-medium text-teal-800 disabled:opacity-40"
+                        onClick={() => {setError(null); setEdges(['', '', '', '']); setFixedOrigin(false); setCropSide(face.side);}}>
+                        裁边补偿
+                      </button>
+                      <span className="text-slate-600">
+                        {face.student_scan ? '已按学生原卷逐张定位，请先试印首张。' : '缩印请重新定位。扫描裁边时须实测四边，无法确定请保留全边重扫。只调整所选原纸的这一面。'}
+                      </span>
+                    </div>
                     <div className="mt-2.5 flex flex-wrap gap-2">
+                      <button type="button" disabled={busy || loading || !validRange}
+                        onClick={() => void previewProof(face.side, !!reverseFace[face.side])}
+                        className="rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-xs font-medium text-teal-800 disabled:opacity-40">
+                        首张叠图校版
+                      </button>
                       <button
                         type="button"
                         disabled={busy || loading || !validRange || (!partial && !face.ready)}
@@ -691,19 +747,18 @@ export function Step5PrintView({
           <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
             <div className="flex flex-wrap items-center gap-2">
               <strong>讲评底图</strong>
-              <span className="break-all">{blankPath ? blankPath.split(/[\\/]/).pop() : data?.needs_report_background ? '从已对齐的作业自动合成空白页' : '使用现有空白试题'}</span>
-              <button type="button" disabled={busy} className="font-medium text-teal-800 underline" onClick={() => void runAction(async () => {
-                const file = await pickOpenFile('仅用于讲评的同版空白稿，多页请选择 PDF', ['pdf','jpg','jpeg','png']);
-                if (file) { setBlankPath(file); setPreviewId(undefined); }
-              })}>另选空白 PDF 或图片</button>
-              {blankPath && <button type="button" disabled={busy} onClick={() => {setBlankPath(null);setPreviewId(undefined);}}>恢复自动</button>}
+              <span className="break-all">{blankPath ? blankPath.split(/[\\/]/).pop() : data?.needs_report_background ? '学生卷合成底图' : '使用现有空白试题'}</span>
+              <button type="button" disabled={busy} className="font-medium text-teal-800 underline"
+                onClick={() => void chooseReportBlank()}>另选空白 PDF 或图片</button>
+              {blankPath && <button type="button" disabled={busy} onClick={() => setBlankPath(null)}>恢复自动</button>}
             </div>
             <p className="mt-1 leading-relaxed text-slate-600">
-              {blankPath ? '自动核对页数和位置，不改变批改结果。' : data?.needs_report_background ? '每面至少需要 5 份已对齐的学生卷。样卷不足可直接另选空白稿，无需返回第 1 步。' : '另选底图仅用于讲评，不影响批改。'}
-              {needsPreview && (previewId ? '请确认预览没有残留手写内容。' : '首次输出会先打开预览，核对后再导出或打印。')}
+              {blankPath ? '自动核对空白稿页数和位置，不改变批改结果。' : data?.needs_report_background ?
+                '合成底图可能保留相似笔迹。样卷不足或有残留时，请另选同版空白稿，不影响批改。' : '另选底图仅用于讲评，不影响批改。'}
+              {needsPreview && '每次导出或打印前，请逐页核对卷头和作答区。'}
             </p>
           </div>
-          <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-700">
+          <fieldset disabled={busy} className="mt-3 flex flex-wrap gap-4 text-xs text-slate-700">
             <button type="button" className="font-medium text-teal-800" onClick={() => {setRepAnswers(true);setRepRates(true);setRepChoices(true);setRepAttendance(true);setRepSummary(true);}}>五项全选</button>
             <label className="flex cursor-pointer items-center gap-1.5">
               <input type="checkbox" checked={repAnswers} onChange={(e) => setRepAnswers(e.target.checked)} className="accent-[#0D9488]" />
@@ -723,7 +778,8 @@ export function Step5PrintView({
               <input type="checkbox" checked={repSummary} onChange={(e) => setRepSummary(e.target.checked)} className="accent-[#0D9488]" />
               角落印总分汇总
             </label>
-          </div>
+          </fieldset>
+          {repAttendance && <p className="mt-2 text-xs text-amber-800">未交名单可能含姓名，公开讲评前请取消勾选。</p>}
           <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
@@ -904,6 +960,12 @@ export function Step5PrintView({
         </div>
       )}
 
+      {reportPage?.source === reportSource && (
+        <ReportPreviewModal key={reportPage.id} page={reportPage} busy={busy} attendance={repAttendance}
+          printerReady={!!data?.printer_ready} onClose={() => setReportPage(null)}
+          onChooseBlank={() => void chooseReportBlank()}
+          onConfirm={(action, id) => void handleStatReport(action, id)} />
+      )}
       <Modal open={!!scoreAction} title="确认成绩单上的作业名称" onClose={()=>setScoreAction(null)}
         footer={<button disabled={busy || !scoreTitle.trim()} className="rounded-lg bg-teal-600 px-4 py-2 text-white disabled:opacity-40"
           onClick={()=>scoreAction && void handleScorecard(scoreAction)}>
@@ -912,17 +974,53 @@ export function Step5PrintView({
           value={scoreTitle} onChange={e=>setScoreTitle(e.target.value)} /></label>
         <button className="text-sm text-teal-700" onClick={()=>setScoreTitle(activeBatch?.name || '')}>使用批次名</button>
       </Modal>
+      <Modal open={cropSide !== null} title={'裁边补偿 · ' + data?.faces.find(f => f.side === cropSide)?.label}
+        onClose={() => setCropSide(null)}
+        footer={<button disabled={busy || !validRange || edges.slice(0,fixedOrigin ? 2 : 4).some(v => !v.trim() || !Number.isFinite(+v) || Math.abs(+v) > 8)}
+          className="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white disabled:opacity-40"
+          onClick={() => cropSide && void setupPaper('student',cropSide,edges.slice(0,fixedOrigin ? 2 : 4).map(Number))}>
+          确认所选 {selected.length} 张{fixedOrigin ? '左上进纸边相同' : '裁边相同'}并重新定位</button>}>
+        <div className="space-y-3 text-sm">
+          <p>{data?.paper.join(' × ')} mm · {partial ? '原纸 ' + printNumbers : '本批全部可印原纸'}。进纸边不同时请按原纸编号分组。</p>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={fixedOrigin}
+            onChange={e => {setFixedOrigin(e.target.checked); setError(null);}} />按同一进纸边逐张适配</label>
+          {fixedOrigin && <p>仅限左边和上边固定的扫描件。填写这两边的实测值，按每张扫描尺寸计算右边和下边。居中裁切请取消勾选。</p>}
+          <p>对照同印次完整纸面，按扫描图方向填写每边裁掉的毫米数。未裁填 0，多扫的边填负数，每边最多 8 mm。请勿猜测或均分差值。</p>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {['左','上','右','下'].slice(0,fixedOrigin ? 2 : 4).map((name,i) => <label key={name}>{name}边（mm）
+              <input type="number" step="0.01" min="-8" max="8" className="mt-1 w-full rounded border p-2"
+                value={edges[i]} onChange={e => setEdges(edges.map((v,j) => j === i ? e.target.value : v))} />
+            </label>)}
+          </div>
+          <p className="text-amber-800">题区缺失或纸边位置不明，请关闭自动裁边并重扫。补偿后请查看首张叠图，再用复印件试印。</p>
+          {error && <p role="alert" className="text-red-700">{error}</p>}
+        </div>
+      </Modal>
+      <Modal open={!!proof} widthClass="max-w-5xl" onClose={() => setProof(null)}
+        title={`首张叠图校版 · 原纸 ${proof?.sheet_no} · ${proof?.label}`}
+        subtitle="检查红色笔画是否压住邻题，尤其注意两侧和页脚。叠图无法验证裁边方向或走纸偏差，仍需用复印件按 100% 试印。">
+        {proof && <>
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+            <button className="rounded border px-3 py-1 text-teal-800" onClick={() => setZoom(!zoom)}>{zoom ? '适应宽度' : '放大查看'}</button>
+            <span>{proof.calibrated ? '红色笔画含打印机校准偏移' : '未应用打印机校准'}</span>
+            {proof.crop_mm && <span>左 / 上 / 右 / 下补偿 {proof.crop_mm.map(v => +v.toFixed(2)).join(' / ')} mm</span>}
+          </div>
+          <div className="overflow-x-auto border"><img alt="本面实际输出笔画叠加扫描原卷"
+            className={zoom ? 'w-[200%] max-w-none' : 'w-full'} src={'data:image/png;base64,' + proof.image} /></div>
+        </>}
+      </Modal>
       {/* Calibration Modal */}
       <Modal
         open={calOpen}
         title="本批原卷缩放与纸张校准" onClose={()=>setCalOpen(false)}>
         <div className="space-y-4 text-sm">
           <button className="rounded bg-teal-700 px-4 py-2 text-white" onClick={()=>{setCalOpen(false);onOpenEquipment();}}>打开设备与纸张 · 一次校准正反面</button>
-          <p>仅当本批原卷经过缩印，且扫描保留整张纸边，才需额外匹配本批版面。此操作替换所选面的纸面基准，不改变设备校准。</p>
+          <p>缩印请在「原纸套印」下按学生原卷重新定位。扫描裁边请先实测并填写「裁边补偿」。下方的整批匹配会让本面共用一个比例和偏移。恢复默认会清除本面的补偿。</p>
+          {error && <p role="alert" className="text-red-700">{error}</p>}
           {activeBatch?.duplex && <select value={calSide} onChange={e=>setCalSide(Number(e.target.value))}>
             <option value={1}>匹配正面版式</option><option value={2}>匹配背面版式</option></select>}
           <button disabled={busy||!batchId} className="mx-4 font-bold text-teal-800" onClick={()=>void setupPaper('match')}>匹配本批实扫纸面</button>
-          <button disabled={busy||!batchId} onClick={()=>void setupPaper('reset')}>恢复模板比例</button>
+          <button disabled={busy||!batchId} onClick={()=>void setupPaper('reset')}>恢复默认定位</button>
         </div>
       </Modal>
 

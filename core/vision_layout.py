@@ -28,7 +28,7 @@ def route(config,key):
     if config.get('url') and not uses_dashscope_official(config.get('url')):
         return None
     init_request_runtime(config)
-    keys=('max_calls','token_stop','timeout_seconds','_privacy_names','_progress','_cache_write')
+    keys=('max_calls','token_stop','timeout_seconds','_privacy_names','_progress','_cache_write','_cancel_event')
     shared={k:v for k,v in config.items() if k in keys or k in (
         '_request_lock','_request_slots','_meter','_inflight','_cache','_api_pools','_relay_cooldowns')}
     shared['timeout_seconds']=min(120,int(shared.get('timeout_seconds') or 120))
@@ -211,6 +211,8 @@ def primary_layout(qs,pages,work,progress,teacher=False,samples=None):
     elif teacher:
         for side,page in enumerate(pages,1):
             prepare_page(page,(samples or {}).get(side,()))
+    from core.fraction_symbols import refine_layout
+    refine_layout(out,pages)
     report=[]
     for side in range(1,len(pages)+1):
         items=[q for q in out if q['page']==side]

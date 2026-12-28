@@ -14,11 +14,39 @@ def check(cancel):
         raise ScanStopped()
 
 
-def console(args, cancel, timeout, **kwargs):
-    if cancel is None:
+def console(args, cancel, timeout, *, on_line=None, **kwargs):
+    if cancel is None and on_line is None:
         return subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
     check(cancel)
     deadline=time.monotonic()+timeout
+    if on_line is not None:
+        import threading
+        stdout_chunks=[]
+        stderr_chunks=[]
+        with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,**kwargs) as proc:
+            def read_stdout():
+                for line in proc.stdout:
+                    stdout_chunks.append(line)
+                    on_line(line.decode('utf-8',errors='replace').rstrip('\r\n'))
+            def read_stderr():
+                for chunk in iter(lambda:proc.stderr.read(4096),b''):
+                    stderr_chunks.append(chunk)
+            out_reader=threading.Thread(target=read_stdout,daemon=True)
+            err_reader=threading.Thread(target=read_stderr,daemon=True)
+            out_reader.start();err_reader.start()
+            try:
+                while proc.poll() is None:
+                    check(cancel)
+                    if time.monotonic()>=deadline:raise subprocess.TimeoutExpired(args,timeout)
+                    time.sleep(.1)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:proc.kill()
+                out_reader.join(timeout=2);err_reader.join(timeout=2)
+            check(cancel)
+            return subprocess.CompletedProcess(args,proc.returncode,b''.join(stdout_chunks),b''.join(stderr_chunks))
     with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,**kwargs) as proc:
         try:
             while True:

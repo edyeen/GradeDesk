@@ -40,6 +40,8 @@ bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不�
         if any(not isinstance(q, dict) or type(q.get('page')) is not int or q['page'] != page_no for q in items):
             raise ValueError(f'第{page_no}页返回了其他页的题目，已停止合并，请查看调用记录；不会自动重试')
         if items:
+            for item in items:
+                item.pop('context_status_error', None)  # 仅本地校验可设置此标记
             obj = engine.validate_questions(obj, blank_count)
             for q in obj['questions']:
                 q = copy.deepcopy(q)
@@ -82,7 +84,20 @@ def open_answer_rubric(q,text):
            '写出范围外具体物品判错。参考答案是示例，接受合理简短回答及同义表述。'
 
 
-def confirm_rubric(q):
+def can_bulk_confirm(q, *, override=False):
+    return bool(not q.get('context_status_error') and (override or not q.get('needs_context'))
+                and q.get('answer','').strip() and q.get('rubric','').strip())
+
+
+def confirm_rubric(q, *, individual=False):
+    if q.get('context_status_error'):
+        if not individual or q.get('needs_context') is not False or not q.get('answer','').strip():
+            raise ValueError('资料状态异常，请核对后单独保存并确认此题。')
+        if not effective_rubric(dict(q,confirmed=True)):
+            raise ValueError('请填写实际评分规则。')
+        q['teacher_override_note']=q.get('context_note') or q['context_status_error']
+        q.pop('context_status_error')
+        q.pop('context_note',None)
     q['confirmed']=True
     q['rubric']=effective_rubric(q)
 
@@ -133,6 +148,11 @@ def fill_missing_answers(config, pages, questions, record, instructions=''):
                 evidence=list(dict.fromkeys(p for p in sources if isinstance(p,str) and p in tags)) if isinstance(sources,list) else []
                 updates[key]=dict(answer=answer.strip(),rubric=rubric.strip(),needs_context=False,
                                   context_note='',evidence_pages=evidence,confirmed=False)
+    for q in questions:
+        if q.get('context_status_error') and q['id'] in updates:
+            change=updates[q['id']]
+            note=change.get('context_note','')
+            change.update(needs_context=True,context_note=(q['context_status_error']+' '+note).strip())
     return updates
 
 

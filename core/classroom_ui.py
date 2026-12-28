@@ -1,15 +1,19 @@
 """Desktop windows for class management and roster import."""
 
 from collections import Counter
-from pathlib import Path
-import shutil
 import sqlite3
 from core import dialog_ui
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import zipfile
 
-from core.classrooms import read_roster, reconcile_students, roster_rows
+from core.classrooms import (
+    plan_batch_class_import,
+    read_roster,
+    reconcile_students,
+    roster_rows,
+    write_roster_template,
+)
 
 
 def save_roster_template(parent):
@@ -18,10 +22,13 @@ def save_roster_template(parent):
         defaultextension='.xlsx', filetypes=[('Excel 工作簿', '*.xlsx')])
     if not path:
         return
-    source = Path(__file__).resolve().parents[1] / 'assets' / 'roster-template.xlsx'
     try:
-        shutil.copyfile(source, path)
-        messagebox.showinfo('模板已保存', '在「名单」工作表填写姓名和学号，再回到班级管理导入。', parent=parent)
+        saved = write_roster_template(path)
+        messagebox.showinfo(
+            '模板已保存',
+            f'已保存到 {saved}\n单班导入可直接填写「名单」页；多班批量导入可将工作表重命名为班级名并复制多个工作表后点击「批量导入班级」。',
+            parent=parent,
+        )
     except OSError as exc:
         messagebox.showerror('无法保存模板', str(exc), parent=parent)
 
@@ -38,7 +45,9 @@ class ClassroomWindow(tk.Toplevel):
         header = ttk.Frame(body)
         header.pack(fill='x', pady=(0, 10))
         ttk.Label(header, text='班级管理', style='Title.TLabel').pack(side='left')
-        ttk.Button(header, text='下载名单模板', command=lambda: save_roster_template(self)).pack(side='right')
+        ttk.Button(header, text='批量导入班级', style='Primary.TButton',
+                   command=self.batch_import_classes).pack(side='right')
+        ttk.Button(header, text='下载名单模板', command=lambda: save_roster_template(self)).pack(side='right', padx=(0, 6))
         self.archived = tk.BooleanVar(self)
         ttk.Checkbutton(header, text='显示已归档班级', variable=self.archived,
                         command=self.refresh).pack(side='right', padx=10)
@@ -223,4 +232,119 @@ class ClassroomWindow(tk.Toplevel):
         dialog.protocol('WM_DELETE_WINDOW', close)
         dialog.bind('<Escape>', lambda e: close())
         check_sheet()
+        dialog.grab_set()
+
+    def batch_import_classes(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title='选择包含多个班级工作表的 Excel 文件',
+            filetypes=[('Excel 工作簿', '*.xlsx')],
+        )
+        if not path:
+            return
+        try:
+            sheets = read_roster(path)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, ImportError) as exc:
+            messagebox.showerror('无法读取名单', str(exc), parent=self)
+            return
+        if not sheets:
+            messagebox.showerror('无法读取名单', '文件里没有可用的工作表。', parent=self)
+            return
+        try:
+            existing = self.app.class_register.list(include_archived=True)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            messagebox.showerror('无法读取现有班级', str(exc), parent=self)
+            return
+        plan = plan_batch_class_import(sheets, existing)
+        self.preview_batch_import(plan, source=(path, sheets))
+
+    def preview_batch_import(self, plan, *, source=None):
+        dialog = tk.Toplevel(self)
+        dialog.title('批量导入班级预览')
+        dialog.transient(self)
+        dialog.geometry('680x500')
+        body = dialog_ui.form(dialog, 14)
+        ttk.Label(body, text='按工作表名称批量创建班级并导入学生名单', style='Title.TLabel').pack(anchor='w')
+        ready = [item for item in plan if item['status'] == 'ready']
+        created = sum(1 for item in ready if item['action'] == 'create')
+        updated = sum(1 for item in ready if item['action'] == 'update')
+        conflicts = [item for item in ready if item['conflicts']]
+        summary = (
+            f'共识别 {len(plan)} 个工作表：可导入 {len(ready)} 个（新建 {created} 班、更新 {updated} 班），'
+            f'共 {sum(item["count"] for item in ready)} 名学生。'
+        )
+        ttk.Label(body, text=summary, wraplength=620, justify='left').pack(anchor='w', pady=(6, 0))
+        tree = self.app.tree(
+            body,
+            ['sheet', 'action', 'count', 'detail'],
+            ['工作表 / 班级', '操作', '人数', '说明'],
+            [150, 90, 60, 290],
+        )
+        tree.configure(height=6)
+        action_labels = {'create': '新建班级', 'update': '更新已有', 'skip': '已忽略', 'error': '无法导入'}
+        for item in plan:
+            if item['reason']:
+                detail = item['reason']
+            elif item['conflicts']:
+                detail = f'含 {len(item["conflicts"])} 处学号冲突'
+            else:
+                detail = '、'.join(
+                    f'{s["number"]} {s["name"]}' if s['number'] else s['name']
+                    for s in item['samples'][:4]
+                )
+            tree.insert('', 'end', values=(
+                item['class_name'] or item['sheet_name'],
+                action_labels.get(item['action'], item['action']),
+                item['count'] if item['status'] == 'ready' else '-',
+                detail,
+            ))
+
+        allow_conflicts = tk.BooleanVar(dialog, value=False)
+        if conflicts:
+            ttk.Checkbutton(
+                body,
+                text=f'已核对 {len(conflicts)} 个冲突班级的学号，确认按新名单覆盖',
+                variable=allow_conflicts,
+                command=lambda: update_button(),
+            ).pack(anchor='w', pady=(8, 0))
+
+        footer = dialog_ui.action_bar(dialog)
+
+        def close():
+            dialog.destroy()
+            self.grab_set()
+
+        def update_button():
+            can_run = bool(ready) and (not conflicts or allow_conflicts.get())
+            confirm.configure(state='normal' if can_run else 'disabled')
+
+        def commit():
+            if not ready:
+                return
+            try:
+                if source is not None:
+                    path, sheets = source
+                    if read_roster(path) != sheets:
+                        raise ValueError('名单文件在预览后发生变化，请重新预览。整批未导入。')
+                results = self.app.class_register.batch_import_classes(
+                    ready, allow_conflicts=allow_conflicts.get(),
+                )
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                messagebox.showerror('批量导入失败', str(exc), parent=dialog)
+                return
+            first_id = results[0]['id'] if results else None
+            self.refresh(first_id)
+            close()
+            messagebox.showinfo(
+                '批量导入完成',
+                f'已导入 {len(results)} 个班级，共 {sum(r["count"] for r in results)} 名学生。',
+                parent=self,
+            )
+
+        ttk.Button(footer, text='取消', command=close).pack(side='left')
+        confirm = ttk.Button(footer, text='确认批量导入', style='Primary.TButton', command=commit)
+        confirm.pack(side='right')
+        dialog.protocol('WM_DELETE_WINDOW', close)
+        dialog.bind('<Escape>', lambda e: close())
+        update_button()
         dialog.grab_set()

@@ -11,6 +11,7 @@ from core.auto_review import (_certain, _text as _normalized_text, review_plan, 
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
 from core.spending import SpendingStop
+from core.model_response import request_failure_reason
 
 SCOPES={'risk':'复核选择、疑点、扣分和高风险题','issues':'只审核有疑点的题','all':'审核全部可复读题'}
 STATUS={'agreed':'一致','resolved':'复判解决','conflict':'两模型分歧','uncertain':'仍有疑点','missing':'未取得复判'}
@@ -115,6 +116,7 @@ def compact(row, *, default_model=None):
     if not row:return None
     keys=('read_model','choice_in_place_candidate','id','page','label','transcription','verdict','reason','is_blank','uncertain','geometry_review','position_pending','mark_box','note',
           'read_box','review_read_box','ink_bbox','answer_bbox','final_answer_bbox','source_answer_bbox','source_location_conflict',
+          'final_source_conflict','inserted_text','single_choice',
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
           'spelling_checked','score_ratio','revision','literal_chars','possible_reading','fallback_model')
     out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
@@ -153,7 +155,9 @@ def pending_plan(run,questions,reviewer,scope):
                                  scope='all',independent=True)
         plan={k:initial_plan.get(k,v) for k,v in plan.items()}
     if old.get('reviewer')==model_info(reviewer):
-        done={k for k,v in old.get('items',{}).items() if v.get('state')!='missing' and not v.get('legacy_layout')}
+        done={k for k,v in old.get('items',{}).items()
+              if v.get('state') in ('resolved','agreed','conflict','uncertain') and not v.get('legacy_layout')
+              and v.get('first') and v.get('second') and not v['second'].get('model_request_failed')}
         for row in rows:
             key=row['id'];item=old.get('items',{}).get(key,{})
             if key in plan and row.get('model_request_failed') and 'recovery' not in item:
@@ -207,6 +211,20 @@ def _same_retained_region(left,right):
     row_tolerance=max(.014,min(.020,max(a[3]-a[1],b[3]-b[1])/2))
     return (max(fraction(a,b),fraction(b,a))>=.55
             and abs((a[1]+a[3]-b[1]-b[3])/2)<=row_tolerance)
+
+
+def review_locations_disagree(first,new,q):
+    """Compare reported handwriting, never the fallback print position."""
+    from core.ownership import fraction
+    if not first or not new:return False
+    if final_locations_disagree(first,new):return True
+    left,right=_reported_location(first),_reported_location(new)
+    if not left or not right or _same_retained_region(first,new):return False
+    # A local OCR retry can tighten the box around the same single glyph.
+    return not (first.get('single_choice') and new.get('local_choice_confirmed')
+                and first.get('revision_state') is None and new.get('revision_state') is None
+                and _text(first,q)==_text(new,q) and fraction(left,right)>0
+                and not final_locations_disagree({'final_answer_bbox':left},{'final_answer_bbox':right}))
 
 
 def _wrong_at_one_location(*rows):
@@ -345,10 +363,76 @@ def _spelling_pair(first,new,q,review_model,initial_model=None):
     return None
 
 
-def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None):
+def _boundary_spelling_pair(first,second,q,initial_model,review_model):
+    """Return None outside the single-word comma/period case; never infer a letter."""
+    from core.spelling import clear_spelling_read, spelling_spec, spelling_verdict
+    a,b=((row.get('transcription') or '').strip() for row in (first,second))
+    if (a.casefold()==b.casefold() or a.strip('.,').casefold()!=b.strip('.,').casefold()
+            or not all(re.fullmatch(r'[.,]?[A-Za-z]+[.,]?',s) for s in (a,b))):
+        return None
+    spec=spelling_spec(q)
+    if not spec or len(spec[0])!=1 or not re.fullmatch('[A-Za-z]+',spec[0][0]):
+        return None
+    instruction=' '.join(q.get(field) or '' for field in ('type','prompt','rubric'))
+    if re.search(r'拼音|音标|标点|句号|逗号|句点|\b(?:punctuation|comma|period|full stop)\b',instruction,re.I):
+        return False
+    from core.model_registry import canonical_model_key
+    models=set()
+    for row,model in ((first,initial_model),(second,review_model)):
+        models.add(canonical_model_key(row.get('fallback_model') or row.get('read_model') or model))
+        if (row.get('id')!=q.get('id') or row.get('verdict')!='correct' or row.get('spelling_checked') is not True
+                or row.get('score_ratio',1)!=1
+                or row.get('uncertain') is not False or row.get('is_blank') is not False
+                or not clear_spelling_read(row) or not _ready(row)
+                or any(row.get(k) for k in ('teacher_verdict','teacher_transcription','manual_mark',
+                                             'rejected_read','ink_review_reason','possible_reading'))
+                or spelling_verdict(q,row,spec,isolated=True)['verdict']!='correct'):
+            return False
+    return len(models)==2 and all(models) and _same_retained_region(first,second)
+
+
+def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,precise=False):
     r=deepcopy(first)
     if not new:return r,'missing'
     if new.get('model_request_failed'):return r,'missing'
+    def hold(reason,state='uncertain'):
+        r.update(verdict='needs_review',reviewed=False,reason=reason)
+        r.pop('auto_approved',None)
+        return r,state
+    if first.get('comparison_hold') or new.get('comparison_hold'):
+        r.update(comparison_hold=True,uncertain=True)
+        return hold('比较符号笔迹或位置证据不足，请教师核对原卷')
+    revisions={row.get('revision_state') for row in (first,new)}
+    if 'cancelled' in revisions and revisions!={'cancelled'}:
+        return hold('两遍对原答是否已全部作废判断不一致，请检查附近补写','conflict')
+    if 'inserted' in revisions:
+        if (_text(first,q)!=_text(new,q) or first.get('verdict')!=new.get('verdict')):
+            return hold('两遍对插入补写后的完整答案或得分判断不一致','conflict')
+        if not all(_ready(row) and _uncontested(row) for row in (first,new)) or not _same_retained_region(first,new):
+            return hold('插入补写的归属或位置尚未确认')
+        return deepcopy(first if first.get('revision_state')=='inserted' else new),'agreed'
+    if precise:
+        if first.get('model_request_failed') and not recovery:return r,'missing'
+        if not _legible(new) or new.get('verdict') not in DECIDED:
+            return hold('复判未能确认有效作答和判分，请核对原卷')
+        if (new.get('source_location_conflict') or new.get('final_source_conflict')
+                or new.get('crop_suspect') or new.get('rejected_read')
+                or first.get('final_source_conflict') or not location_evidence_confirmed(first,new)
+                or 'ambiguous' in revisions
+                or any(_multiple_answers(row) for row in (first,new))):
+            return hold('两遍未能确认唯一的保留答案和位置，请核对原卷')
+        if (not first.get('crop_suspect') and not first.get('source_location_conflict')
+                and review_locations_disagree(first,new,q)):
+            return hold('两遍定位到不同笔迹，请确认本题实际保留的作答')
+        if first.get('verdict') in DECIDED and first['verdict']!=new['verdict']:
+            return hold(f'初判{VERDICTS[first["verdict"]]}，复判{VERDICTS[new["verdict"]]}，请核对原卷与评分规则','conflict')
+        if new['verdict']=='correct' and not recovery:
+            boundary=_boundary_spelling_pair(first,new,q,initial_model,review_model)
+            if boundary is True:
+                r['reason']='两遍逐字核对同一处单词均正确，仅首尾句点或逗号不同'
+                return r,'agreed'
+            if boundary is False:
+                return hold('单词首尾标点读数不同，尚不能确认两遍拼写和位置，请核对原卷','conflict')
     agreement=both_wrong(first,new,q)
     if agreement:return agreement,'resolved'
     if first.get('other_choice_box') or new.get('other_choice_box'):
@@ -376,9 +460,6 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None):
             return r,'conflict'
         if not location_evidence_confirmed(new,recovery):return r,'uncertain'
         return deepcopy(new),'resolved'
-    if new.get('revision_state')=='cancelled' and new.get('is_blank') and (first.get('transcription') or '').strip():
-        r.update(verdict='needs_review',reviewed=False,reason='初判看见作答，复判认为全部划掉，需再核对保留字迹')
-        return r,'conflict'
     if (first.get('crop_suspect') and first.get('read_box')==new.get('read_box')
         and not new.get('crop_ink_checked')):
         return r,'uncertain'
@@ -436,11 +517,14 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None):
 
 def pending_ties(run,questions,breaker):
     old=run.get('precision_review',{})
-    completed={qid for qid,item in old.get('items',{}).items() if item['state']!='missing' and not item.get('legacy_layout')} if old.get('model')==model_info(breaker) else set()
+    completed={qid for qid,item in old.get('items',{}).items()
+               if item.get('state')!='missing' and item.get('third') and not item['third'].get('model_request_failed')
+               and not item.get('legacy_layout')} if old.get('model')==model_info(breaker) else set()
     byid={q['id']:q for q in questions}
     audits=run.get('dual_review',{}).get('items',{})
     held=locked_choice_conflicts(run,questions)
     return {r['id']:'arbiter' for r in run['results'] if r['id'] not in completed|held
+            and not r.get('comparison_hold')
             and review_issue(r) and not any(r.get(k) for k in ('tf_status','revision_expert','glyph_expert','reviewed','teacher_verdict','manual_mark'))
             and valid_box(byid.get(r['id'],{}).get('write_box'))
             and audits.get(r['id'],{}).get('state') in ('conflict','uncertain')
@@ -452,6 +536,13 @@ def pending_ties(run,questions,breaker):
 def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_model=None):
     """Confirm agreement with additional complete, attributable image evidence."""
     if not third or third.get('model_request_failed'):return current,'missing'
+    if third.get('source_location_conflict') or third.get('final_source_conflict'):
+        return current,'uncertain'
+    if any(row and row.get('revision_state')=='cancelled' for row in (first,second,third)):
+        if not all(row and row.get('revision_state')=='cancelled' and row.get('is_blank')
+                   and not row.get('uncertain') and not row.get('model_request_failed')
+                   and not (row.get('transcription') or '').strip() for row in (first,second,third)):
+            return current,'uncertain'
     if any(row and row.get('other_choice_box') for row in (current,first,second,third)):
         if third.get('revision_state')!='replaced' or not valid_box(third.get('final_answer_bbox')):
             return current,'uncertain'
@@ -478,16 +569,23 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
             return settled,'resolved'
     if not _ready(third) or not _text(third,q) or third.get('crop_suspect'):
         return current,'uncertain'
+    # If earlier readers located any ink, the reader supporting this verdict
+    # must also support its location. Do not use the other reader's box.
+    located=any(_reported_location(r) for r in (first,second) if r)
+    def supports_position(prior):
+        return bool(prior and (not located or _reported_location(prior))
+                    and not review_locations_disagree(prior,third,q))
+
     if _wider_correct(first,second,third,q):
         return deepcopy(third),'resolved'
     from core.spelling import spelling_spec
     spec=spelling_spec(q)
     if (spec and _low_wrong_pair(first,second,spec[0]) and _low_wrong_pair(second,third,spec[0])):
         return deepcopy(third),'resolved'
-    if (first and third['verdict'] in ('correct','partial')
+    if (supports_position(first) and third['verdict'] in ('correct','partial')
             and _spelling_pair(first,third,q,third.get('fallback_model') or arbiter_model,initial_model) is third):
         return {**third,'reason':third.get('reason','')+'（精确复核确认字符）'},'resolved'
-    if (first and first.get('verdict') in ('incorrect','needs_review') and second
+    if (first and first.get('verdict') in ('incorrect','needs_review') and supports_position(second)
             and _spelling_pair(second,third,q,None) is third):
         from core.spelling import clear_spelling_read
         if clear_spelling_read(first) and not final_locations_disagree(second,third):
@@ -496,7 +594,7 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
         if not prior or not _legible(prior) or prior.get('crop_suspect') or prior.get('model_request_failed'):continue
         if first and first.get('crop_suspect') and first.get('read_box')==third.get('read_box'):continue
         if (prior.get('verdict')!=third['verdict'] or _text(prior,q)!=_text(third,q)
-                or not location_evidence_confirmed(prior,third)):continue
+                or not supports_position(prior) or not location_evidence_confirmed(prior,third)):continue
         # Two readings from the same family may corroborate a credit award;
         # an automatic deduction also needs the independent first reader.
         if third['verdict']=='incorrect' and prior is not first:
@@ -520,20 +618,12 @@ def precision_verify(grader,breaker,run,questions,templates,submission,paper,rec
     plan=pending_ties(run,questions,breaker)
     items=run.get('dual_review',{}).get('items',{})
     breaker_key=canonical_model_key(breaker.get('model',''))
-    if grader.get('_adaptive_stage'):
-        # A second call to the same Max model is not independent arbitration.
-        plan={k:v for k,v in plan.items() if canonical_model_key((items[k].get('second') or {}).get('read_model') or '')!=breaker_key}
-    elif breaker_key:
-        # Never allow the same underlying model (even via a different gateway/OpenRouter) to vote twice in arbitration.
-        rev_default=canonical_model_key(((run.get('dual_review') or {}).get('reviewer') or {}).get('model') or '')
-        prim_default=canonical_model_key(grader.get('model') or '')
-        plan={
-            k:v for k,v in plan.items()
-            if breaker_key not in {
-                canonical_model_key((items.get(k,{}).get('first') or {}).get('read_model') or '') or prim_default,
-                canonical_model_key((items.get(k,{}).get('second') or {}).get('read_model') or '') or rev_default,
-            }
-        }
+    def reader(key,role,default):
+        read=items[key].get(role) or {}
+        return canonical_model_key(read.get('fallback_model') or read.get('read_model') or default)
+    reviewer=(run.get('dual_review',{}).get('reviewer') or {}).get('model')
+    readers={key:{reader(key,'first',grader.get('model')),reader(key,'second',reviewer)} for key in plan}
+    plan={key:mode for key,mode in plan.items() if breaker_key and breaker_key not in readers[key]}
     if not plan:return run
     old=run.get('precision_review',{})
     info=model_info(breaker)
@@ -545,18 +635,30 @@ def precision_verify(grader,breaker,run,questions,templates,submission,paper,rec
             lambda rec:record({**rec,'model_role':'review','stage':'精确复核'}),progress,
             only_ids=set(plan),review_modes=plan,prepared=prepared,paper_frames=paper_frames,evidence_cache=evidence_cache,review_floor=review_read_floor(run))
     except (ValueError,OSError,SpendingStop) as exc:
-        tie_error=str(exc)
+        tie_error=request_failure_reason('仲裁',exc)
         checked={'results':[]}
     byid={q['id']:q for q in questions}; third={r['id']:r for r in checked['results']}
+    if not tie_error:
+        tie_error=next((r['reason'] for r in third.values() if r.get('model_request_failed') and r.get('reason')),None)
     audits=run['dual_review']['items']; rows=[]; fixed=0
     for current in run['results']:
         key=current['id']
         if key in plan:
             item=audits[key]
-            current,state=reconcile_tie(current,item['first'],item['second'],third.get(key),byid[key],
-                                        arbiter_model=breaker.get('model'),initial_model=item['first'].get('read_model') or grader.get('model'))
+            answer=third.get(key) or {}
+            actual=canonical_model_key(answer.get('fallback_model') or answer.get('read_model') or breaker_key)
+            if actual in readers[key] and not answer.get('model_request_failed'):
+                current={**current,'verdict':'needs_review','reviewed':False,
+                         'reason':'实际仲裁模型与初判或复判相同，请教师核对'}
+                state='uncertain'
+            else:
+                current,state=reconcile_tie(current,item['first'],item['second'],third.get(key),byid[key],
+                                            arbiter_model=breaker.get('model'),initial_model=item['first'].get('read_model') or grader.get('model'))
             if state=='missing':
-                current={**current,'verdict':'needs_review','reviewed':False}
+                reason=answer.get('reason') or tie_error or '请核对调用记录'
+                if '仲裁' not in reason:reason='仲裁未完成。'+reason
+                current={**current,'verdict':'needs_review','reviewed':False,'is_blank':False,'reason':reason}
+                current.pop('score_ratio',None)
                 current.pop('auto_approved',None)
             details[key]={'state':state,'third':compact(third.get(key),default_model=breaker.get('model'))}
             fixed+=state=='resolved'
@@ -573,7 +675,7 @@ def precision_verify(grader,breaker,run,questions,templates,submission,paper,rec
 
 
 def _multiple_answers(row):
-    return bool(re.search(r'多个未划掉|两个未划|两个仍保留|two uncrossed',row.get('note') or '',re.I))
+    return bool(re.search(r'多个未划|两个未划|两个仍保留|两处作答|two uncrossed|multiple answers',row.get('note') or '',re.I))
 
 
 def verify(grader,reviewer,initial,questions,templates,submission,paper,record,progress,*,
@@ -596,14 +698,15 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
                                   rewrite_ids={qid for qid,mode in plan.items() if mode=='rewrite'},
                                   evidence_cache=evidence_cache,review_floor=review_read_floor(initial))
             replies={r['id']:r for r in result['results']}
-        except (ValueError,OSError,SpendingStop) as exc:error=str(exc)
+        except (ValueError,OSError,SpendingStop) as exc:error=request_failure_reason('复判',exc)
     byid={q['id']:q for q in questions};rows=[];resolved=0
     original={r['id']:r for r in initial.get('original_results',())}
     failed_ids={r['id'] for r in initial['results'] if r.get('model_request_failed')
                 or original.get(r['id'],{}).get('model_request_failed')}
     from core.score_agreement import fallback
+    is_precise=(grader.get('_grading_mode')=='precise' or initial.get('grading_mode')=='precise')
     recovery_plan={key:plan[key] for key,new in replies.items()
-                   if key in failed_ids and not fallback(original.get(key,{}),new,byid[key]) and _ready(new) and not any(new.get(k) for k in ('other_choice_box','crop_suspect','revision_state'))
+                   if key in failed_ids and (is_precise or not fallback(original.get(key,{}),new,byid[key])) and _ready(new) and not any(new.get(k) for k in ('other_choice_box','crop_suspect','revision_state'))
                    and _text(new,byid[key])}
     recovery={}
     if recovery_plan:
@@ -616,7 +719,7 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
                                      prepared=prepared,paper_frames=paper_frames,evidence_cache=evidence_cache,
                                      review_floor=review_read_floor(initial))
             recovery={r['id']:r for r in recovered['results']}
-        except (ValueError,OSError,SpendingStop) as exc:error=str(exc)
+        except (ValueError,OSError,SpendingStop) as exc:error=request_failure_reason('补读',exc)
     for first in initial['results']:
         qid=first['id']
         if qid not in plan:
@@ -624,23 +727,29 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
         base=original.get(qid,first) if qid in prior.get('items',{}) or first.get('auto_review') else first
         second=replies.get(qid)
         read_model=(second or {}).get('fallback_model') or (second or {}).get('read_model') or reviewer.get('model')
-        merged,state=_merge(base,second,byid[qid],recovery=recovery.get(qid),
+        merged,state=_merge(base,second,byid[qid],recovery=recovery.get(qid),precise=is_precise,
                             review_model=read_model,initial_model=base.get('read_model') or grader.get('model'))
         if merged.get('spacing_confirmed') or merged.get('score_basis'):
             from core.layout import place_mark
             place_mark(merged,byid[qid],paper)
         if state=='missing':
             merged=deepcopy(first)
-            is_precise=(grader.get('_grading_mode')=='precise' or initial.get('grading_mode')=='precise')
-            if first.get('other_choice_box'):
+            failed_read=next((r for r in (second,recovery.get(qid)) if r and r.get('model_request_failed')),None)
+            if (failed_read or (error and (is_precise or grader.get('_grading_mode')))) and not first.get('teacher_verdict'):
+                reason=(failed_read or {}).get('reason') or error or '独立复判请求未完成，请核对调用记录'
+                merged.update(verdict='needs_review',reviewed=False,is_blank=False,reason=reason)
+                merged.pop('score_ratio',None)
+            elif first.get('revision_state')=='inserted':
+                merged.update(verdict='needs_review',reviewed=False,reason='插入补写未完成复读，请核对完整原答')
+            elif first.get('other_choice_box'):
                 merged.update(verdict='needs_review',reviewed=False,reason='框内外疑似有两处作答，复判未完成')
             elif first.get('revision_state')=='cancelled':
                 merged.update(verdict='needs_review',reviewed=False,reason='划掉的答案尚未完成扩大范围复核，请确认是否另写了新答案')
             elif deduction_requires_review(first,byid[qid]) or (initial.get('grading_mode') and first['verdict']=='incorrect' and not first.get('is_blank') and not clear_deduction(first)):
                 merged.update(verdict='needs_review',reviewed=False,reason='拟扣分的作答未完成复读，请核对原字迹后判分')
             elif is_precise and not first.get('teacher_verdict'):
-                merged.update(verdict='needs_review',reviewed=False,reason='精确模式独立复判未完成（可能达到请求或 Token 上限），请教师复核或继续批改')
-                merged.pop('auto_approved',None)
+                merged.update(verdict='needs_review',reviewed=False,reason='精确模式独立复判未完成，请教师复核或继续批改')
+            if merged.get('verdict')=='needs_review':merged.pop('auto_approved',None)
         details[qid]={
             'state':state,
             'first':compact(base,default_model=base.get('read_model') or grader.get('model')),
@@ -654,7 +763,7 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
                  conflicts=sum(v['state']=='conflict' for v in details.values()),
                  unavailable=sum(v['state']=='missing' for v in details.values()))
     if not error and summary['unavailable']:
-        error=next((str(log['error']) for log in reversed(logs) if log.get('error')),None)
+        error=next((r['reason'] for r in replies.values() if r.get('model_request_failed') and r.get('reason')),None)
     if error:summary['error']=error
     if plan:
         progress(f'双模型复判：收到 {len(replies)}/{len(plan)} 题，{summary["conflicts"]} 题存在分歧')

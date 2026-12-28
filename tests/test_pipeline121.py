@@ -35,7 +35,7 @@ def row(read,verdict,**fields):
 
 
 class Pipeline121Tests(unittest.TestCase):
-    def test_relay_transport_ssl_502_html_and_empty(self):
+    def test_relay_does_not_resend_ambiguous_failures(self):
         for trouble in (OSError('socket closed'),
                         ('<html>Gateway</html>',dict(http_status=502,content_type='text/html')),
                         ('<!doctype html><title>Gateway</title>',dict(http_status=200)),
@@ -51,9 +51,11 @@ class Pipeline121Tests(unittest.TestCase):
                         return trouble
                     return '{}',dict(http_status=200)
                 with patch('core.engine._call_model_network',side_effect=send):
-                    self.assertEqual(call_model(c,'one',[])[1]['fallback_model'],'qwen3.7-plus')
-                    self.assertTrue(call_model(c,'two',[])[1]['fallback_cooldown'])
-                self.assertEqual([x[1] for x in seen],['relay','official-a','official-b'])
+                    if isinstance(trouble,Exception):
+                        with self.assertRaises(OSError):call_model(c,'one',[])
+                    else:
+                        self.assertNotIn('fallback_model',call_model(c,'one',[])[1])
+                self.assertEqual([x[1] for x in seen],['relay'])
 
     def test_wider_arbiter_crop_draws_a_thin_green_target_without_touching_source(self):
         original=np.full((101,201,3),255,np.uint8)

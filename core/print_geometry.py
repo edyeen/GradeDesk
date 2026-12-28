@@ -117,5 +117,5 @@ def check_print_frame(run,template,side,paper):
             w,h=template['pdf_mm']
             raise ValueError(f'第{side}面教师卷扫描尺寸 {w:.1f} × {h:.1f} mm，所选纸型 {paper[0]:g} × {paper[1]:g} mm。请核对纸型和裁边，或用学生原卷重新对齐套印。')
         if reg.get('alignment_checked'):
-            raise ValueError('电子模板与实际打印纸尺寸不同。要套印，请在第1步用同批空白原卷或「电子 PDF ＋ 学生原卷」确定实际纸面。')
+            raise ValueError('模板与输出纸型不同。请在第 5 步「原纸套印」选择「按学生原卷重新定位」，无需替换模板或重新批改。')
         raise ValueError('这一面的原模板与实际纸型不同；旧批注未映射到实际纸面。请用新版重新批改后再导出。')

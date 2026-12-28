@@ -158,6 +158,26 @@ class WebScanTests(unittest.TestCase):
         self.assertEqual([sent[1][k] for k in ('duplex','pixeltype','resolution','rotation','typefile','multidoc')],
                          [1,2,300,0,1,0])
 
+    def test_twain_driver_preserves_returned_png_and_distinct_blank_backs(self):
+        self.ws.recv.side_effect=['@HWDevice@'+TWAIN_DEVICE,self.image,self.image,'@HWStateInfo@-1']
+        pages=_read_scan(self.ws,self.folder,self.paper,True,self.progress,driver_ui=True)
+        sent=[json.loads(c.args[0]) for c in self.ws.send.call_args_list]
+        self.assertEqual([s['command'] for s in sent],['GetDeviceList','scan'])
+        self.assertEqual([sent[1][k] for k in ('showui','scannerdefaultsettings','typefile','multidoc')],[1,1,1,0])
+        self.assertEqual([base64.b64decode(page['image']) for page in pages],[self.data,self.data])
+        self.assertTrue(all(p['scan_source']=='Hanvon WebScan TWAIN' for p in pages))
+        self.assertNotIn('scan_enhanced',pages[0])
+
+    def test_twain_driver_rejects_wrong_preset_before_publish(self):
+        file=self.folder/'GradeDesk000000.png'
+        file.write_bytes(self.data)
+        for event in (self.image,'@HWPathInfo@'+str(file)):
+            notify=Mock()
+            self.ws.recv.side_effect=['@HWDevice@'+TWAIN_DEVICE,event,'@HWStateInfo@-1']
+            with self.assertRaisesRegex(ValueError,'300 DPI'):
+                _read_scan(self.ws,self.folder,[210,297],False,self.progress,notify,driver_ui=True)
+            notify.assert_not_called()
+
     def test_path_and_image_events_not_double_counted(self):
         paths=[self.folder/f'GradeDesk{i}.png' for i in range(2)]
         for path in paths:path.write_bytes(self.data)

@@ -14,7 +14,7 @@ _KEYCHAIN_INLINE_LIMIT = 3000
 
 
 DEVICE_PAIRS = (('print_exe','printer_name'),('scanner_exe','scanner_profile'))
-DEVICE_FIELDS = ('scan_dpi',)
+DEVICE_FIELDS = ('scan_dpi', 'hanvon_quality')
 MODEL_FIELDS = (
     'provider','url','model','key','qwen_stream',
     'rev_provider','rev_url','rev_model','rev_key','rev_output','rev_stream','dual_enabled','dual_scope',

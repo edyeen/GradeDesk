@@ -59,6 +59,8 @@ class TaskManager:
 
         def report(message: str, progress: float | None = None):
             with self._lock:
+                if rec.kind == 'analyze' and rec.cancel_event.is_set():
+                    return
                 rec.message = str(message)
                 if progress is not None:
                     rec.progress = max(0.0, min(1.0, float(progress)))
@@ -163,11 +165,13 @@ class TaskManager:
             yield f'event: error\ndata: {json.dumps({"detail": "找不到任务"}, ensure_ascii=False)}\n\n'
             return
         while True:
-            snap = rec.snapshot()
+            # Clear before sampling so cancellation during a yielded event isn't lost.
+            with self._lock:
+                rec.changed_event.clear()
+                snap = rec.snapshot()
             yield f'data: {json.dumps(snap, ensure_ascii=False)}\n\n'
             if snap['status'] in ('done', 'error', 'cancelled'):
                 break
-            rec.changed_event.clear()
             rec.changed_event.wait(timeout=1.0)
 
     def shutdown(self):

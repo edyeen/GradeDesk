@@ -54,12 +54,12 @@ _POSITION_LOCK = Lock()
 _INDEX_LOCK = Lock()
 _RUNTIME = OrderedDict()
 _INDEX_LIMIT = 128
-_RENDER_VERSION = 1
+_RENDER_VERSION = 2
 
 
 def build_print_signature(plan, side, paper, offset, calibration):
     """Fingerprint the actual order, marks and printer transform."""
-    fields = ('id', 'page', 'verdict', 'mark_box', 'check_style', 'check_mm', 'score',
+    fields = ('id', 'page', 'verdict', '_display_box', 'mark_box', 'check_style', 'check_mm', 'score',
               'score_text', 'score_annotation', 'score_annotations',
               'answer_bbox', 'number_bbox', 'is_blank', 'reviewed', 'position_pending', 'geometry_review')
     sheets = [
@@ -139,6 +139,21 @@ def print_artifact(plan, side, paper, offset, folder, calibration=None):
     output = write_face_pdf(plan, side, paper, offset, folder, calibration)
     remember_print_pdf(side, signature, output)
     return output, False
+
+
+def proof_png(item, side, paper, offset, calibration, crop_mm):
+    """Render the actual output strokes over the raw scan, only in memory."""
+    from core.image_store import pdf_image_bytes
+    left, top, right, bottom = crop_mm
+    mm = 72 / 25.4
+    with fitz.open() as doc:
+        draw_overlay_pages(doc, deepcopy(item['rows']), [side], *paper, *offset,
+                           calibration=calibration, projection=item.get('projection'), marks=item.get('marks'))
+        page = doc[0]
+        area = fitz.Rect(left*mm, top*mm, (paper[0]-right)*mm, (paper[1]-bottom)*mm)
+        page.insert_image(area, stream=pdf_image_bytes(item['scan']), keep_proportion=False, overlay=False)
+        scale = min(3, 2800 / max(page.rect.width, page.rect.height))
+        return page.get_pixmap(matrix=fitz.Matrix(scale, scale)).tobytes('png')
 
 
 def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=None):

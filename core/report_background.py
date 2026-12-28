@@ -4,8 +4,9 @@ import copy
 import cv2
 import numpy as np
 
-from core.geometry import encode
+from core.geometry import decode, encode
 from core.image_store import cached_rgb, image_base64_hash
+from core.marks import valid_box
 
 MIN_PAPERS = 5
 MAX_PAPERS = 20
@@ -14,6 +15,33 @@ MAX_PAPERS = 20
 def needs_background(page):
     return bool((page.get('answer_mode') and not page.get('student_consensus'))
                 or (page.get('report_teacher_sheet') and not page.get('clean_reference')))
+
+
+def requires_review(page):
+    # Older projects can already contain a "clean" image made from student sheets.
+    return needs_background(page) or any(
+        source.get('student_consensus') or source.get('teacher_layout') == 'consensus'
+        for source in (page, page.get('clean_reference') or {}))
+
+
+def _report_copy(pixels, template, name):
+    """Remove identity pixels before PDF embedding. Never cover them with a PDF overlay."""
+    from core.card_layout import header_region
+    from core.scan_alignment import _label_header
+
+    regions = [box for box in (template.get('header_box'), _label_header(template), header_region(pixels))
+               if valid_box(box)]
+    height, width = pixels.shape[:2]
+    if not regions:
+        pixels[:int(np.ceil(height * .14))] = 255
+    for x, y, right, bottom in regions:
+        # Include the edges of strokes that extend outside a marked field.
+        pixels[max(0, int((y - .01) * height)):int(np.ceil((bottom + .01) * height)),
+               max(0, int((x - .01) * width)):int(np.ceil((right + .01) * width))] = 255
+    clean = encode(pixels, name)
+    clean['pdf_mm'] = (template.get('clean_reference') or {}).get('pdf_mm') or template.get('pdf_mm')
+    clean['report_only'] = True
+    return clean
 
 
 def aligned_candidates(project):
@@ -72,12 +100,17 @@ def report_image(template, candidates, side):
         shared = (strip < 198).sum(axis=0) >= int(np.ceil(n * .70))
         strip.partition((mid, white), axis=0)
         out[y:y+96] = np.where(shared, strip[mid], strip[white])
-    clean = encode(out, f'第 {side} 面讲评底图（{n} 份合成）')
-    clean['pdf_mm'] = template.get('pdf_mm')
-    clean['report_only'] = True
-    return clean
+    return _report_copy(out, template, f'第 {side} 面讲评底图（{n} 份合成）')
 
 
 def report_templates(templates, candidates):
-    return [report_image(t, candidates.get(str(side), []), side) if needs_background(t) else t
-            for side, t in enumerate(templates, 1)]
+    result = []
+    for side, template in enumerate(templates, 1):
+        if needs_background(template):
+            result.append(report_image(template, candidates.get(str(side), []), side))
+        elif requires_review(template):
+            source = template.get('clean_reference') or template
+            result.append(_report_copy(decode(source), template, f'第 {side} 面讲评底图'))
+        else:
+            result.append(template)
+    return result

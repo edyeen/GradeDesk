@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "gradedesk-desktop"
-version = "3.0.0-alpha.8"
+version = "3.0.0-alpha.10"
 dependencies = [
  "serde",
  "serde_json",

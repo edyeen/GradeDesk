@@ -67,7 +67,8 @@ def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numb
                     label, reason = pending[0]
                     raise ValueError(f"{name}第 {side} 面有 {len(pending)} 道题待核对（{label}，{reason}）。"
                                      "请到第 4 步核对，或先导出不带批注的原卷。")
-                draw_overlay_pages(doc,copy.deepcopy(rows),[side],*paper,backgrounds=[_compact_jpeg(page)],marks=marks)
+                from core.marks import output_rows
+                draw_overlay_pages(doc,output_rows(rows,project,marks,paper,run=run),[side],*paper,backgrounds=[_compact_jpeg(page)],marks=marks)
         if not len(doc):raise ValueError('没有可导出的作业')
         with tempfile.NamedTemporaryFile(dir=path.parent,delete=False,suffix='.pdf') as f:
             temp=Path(f.name)
