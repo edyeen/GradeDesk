@@ -25,6 +25,28 @@ from core import theme
 from core.app_state import new_assignment_path, working_class_index
 from core.project_store import clear_draft,has_content,project_id,write_project,clear_review_edits,write_review_edits,review_file_signature
 
+
+def classic_output_rows(rows, project, options, paper, run):
+    """旧界面仅展开自动涂卡的绘制副本。普通题和手调框仍由原绘图器处理。"""
+    from core.marks import output_rows
+    from core.omr_marks import automatic
+    cards={q['id']:q for q in project.get('questions',()) if q.get('omr_boxes')}
+    if not cards:return rows
+    result=[]
+    for row in rows:
+        if '_display_box' not in row and automatic(row,cards.get(row['id'])):
+            result.extend(output_rows([row], project, options, paper, run=run))
+        else:
+            result.append(row)
+    return result
+
+
+def _classic_plan(project, bid, plan, options, paper):
+    runs=latest_runs(project,bid)
+    return [dict(item,marks=options,rows=classic_output_rows(
+        item['rows'],project,options,paper,runs[item['submission']])) for item in plan]
+
+
 class Workflow:
     def settings(self):return self.project.setdefault('settings',{'paper':[195,270],'printer_offset':[0,0],'batch_offsets':{}})
     def device_settings(self,settings=None):
@@ -1581,7 +1603,10 @@ class Workflow:
             self.worker(job,done)
         except Exception as e:messagebox.showerror('暂不能整批导出',str(e))
     def write_batch_face(self,bid,side,plan,folder):
+        if not plan:raise ValueError('没有可输出的作业。')
         paper=self.paper_size();xy=offset_for(self.project,bid,side)
+        options=plan[0].get('marks') or mark_options(getattr(self,'mark_options',None))
+        plan=_classic_plan(self.project,bid,plan,options,paper)
         correction=saved_calibration(self.device_settings(),side,paper)
         signature=build_print_signature(plan,side,paper,xy,correction)
         output=write_face_pdf(plan,side,paper,xy,Path(folder),correction)
@@ -1604,17 +1629,19 @@ class Workflow:
         # Read Tk state here. Only the background worker builds the expensive plan.
         reverse=self._reverse_face(side)
         options=mark_options(getattr(self,'mark_options',None))
-        return lambda:self._build_face(bid,side,reverse,False,options)
+        paper=self.paper_size()
+        return lambda:self._build_face(bid,side,reverse,False,options,paper)
 
     def _face_plan(self,bid,side,require_calibration=True):
         return self._build_face(bid,side,self._reverse_face(side),require_calibration,
-                                mark_options(getattr(self,'mark_options',None)))
+                                mark_options(getattr(self,'mark_options',None)),self.paper_size())
 
-    def _build_face(self,bid,side,reverse,require_calibration,options):
+    def _build_face(self,bid,side,reverse,require_calibration,options,paper=None):
         plan=print_plan(self.project,bid,side,reverse,require_calibration)
-        printable=[dict(item,marks=options) for item in plan if not self.project['submissions'][item['submission']].get('teacher_scored')]
+        printable=[item for item in plan if not self.project['submissions'][item['submission']].get('teacher_scored')]
         if not printable:raise ValueError('本批全部是教师已批卷，无需套印。')
-        return printable
+        paper=paper or self.project.get('settings',{}).get('paper',[195,270])
+        return _classic_plan(self.project,bid,printable,options,paper)
 
     def class_scores(self,mode):
         if self.locked():return

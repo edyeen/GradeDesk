@@ -7,7 +7,7 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
 from core.engine import *
 from core.review import ReviewPane
-from core.workflow import Workflow
+from core.workflow import Workflow, classic_output_rows
 from core.batching import offset_for
 from core.viewer import PageViewer
 from core.layout import seed_layout
@@ -1572,7 +1572,8 @@ class App(Workflow):
    offsets={side:offset_for(self.project,bid,side) for side in sub['mapping']}
    from core.print_calibration import saved_calibration
    cals={side:(None if preview else saved_calibration(self.device_settings(),side,[w,h])) for side in sub['mapping']}
-   marks=self.mark_options
+   marks=copy.deepcopy(self.mark_options)
+   layout={'questions':copy.deepcopy(self.project.get('questions',[]))}
    def job():
     from core.engine import draw_overlay_pages
     from core.print_geometry import prepare_print_pdf
@@ -1581,6 +1582,7 @@ class App(Workflow):
       self.events.put(('progress',f'正在生成第 {idx+1}/{len(sub_copy["mapping"])} 页 PDF…'))
       projection,by_scan=sheet_projection(blanks[side-1],run_copy,sub_copy,side,[w,h],card_mode,frames[side])
       rows=[r for r in run_copy['results'] if r['page']==side]
+      rows=classic_output_rows(rows,layout,marks,[w,h],run_copy)
       bgs=[run_copy.get('review_pages',{}).get(str(side),sub_copy['pages'][idx])] if preview else None
       if preview and projection is not None:bgs=[sub_copy['pages'][idx]]
       draw_overlay_pages(doc,rows,[side],w,h,*offsets[side],backgrounds=bgs,marks=marks,calibration=cals[side],projection=projection)
