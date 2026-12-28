@@ -1479,7 +1479,7 @@ def run_scan_request(scan_id,fn):
 
 
 def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_card_side=False,
-            check_card_faces=False):
+            check_card_faces=False, on_pages=None, cancel_event=None):
     import sys
     import threading
     from core.scan_capture import capture_scan, normalize_scan_mode
@@ -1499,7 +1499,7 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_
             if (sys.platform != 'win32' or (settings.get('scanner_profile') or PROFILE) not in (PROFILE, DRIVER_UI)
                     or not duplex or mode != 'feeder_duplex'):
                 raise ValueError('自动选正面仅支持 Windows 汉王 WebScan 双面采集。')
-        event=session.scan_stop=threading.Event()
+        event=session.scan_stop=cancel_event if cancel_event is not None else threading.Event()
         event.scan_id=job.scan_id if job else None
         event.defer_webscan_cleanup=True
         session.scan_message='正在连接扫描仪…'
@@ -1507,6 +1507,8 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_
         progress=lambda msg:setattr(session,'scan_message',msg)
         def scan_notify(pages):
             session.scan_message=f'已扫描 {len(pages)} 面'
+            if on_pages:
+                on_pages(pages)
         settings['_notify_pages']=scan_notify
         if sys.platform == 'darwin':
             from core.mac_scanner import profile_value, scan_pages
@@ -1577,7 +1579,8 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
         raise ValueError('不支持的导入面参数。')
     if not paths and not scan:
         raise ValueError('请至少选择一个文件。')
-    with session.project_operation() as (target_project, target_gen, target_pid, _op_token):
+    from core.scan_staging import ScanStaging
+    with session.project_operation() as (target_project, target_gen, target_pid, _op_token), ScanStaging(enabled=scan) as stage:
         with session._lock:
             blank_count = len(session.project.get('blank', []))
             if blank_count<1:
@@ -1601,8 +1604,9 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
                 if classroom is None:
                     raise ValueError('所选班级不存在或已归档，请重新选择班级。')
         if scan:
-            files = [('扫描件', capture(session, paper, side == 'duplex', scan_mode=scan_mode,
-                                      hanvon_batch_driver=hanvon_batch_driver))]
+            scanned = capture(session, paper, side == 'duplex', scan_mode=scan_mode,
+                              hanvon_batch_driver=hanvon_batch_driver, on_pages=stage.push)
+            files = [('扫描件', stage.finish(scanned))]
         elif is_photos:
             ordered = photo_order(paths)
             files = [('照片', read_photos(ordered, paper))]
@@ -1624,29 +1628,36 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
                 batch,subs=split_books(files, mapping, blank_count, batch_name)
                 if classroom:
                     batch['classroom'] = {'id': classroom['id'], 'name': classroom['name']}
-                session.project.setdefault('batches', []).append(batch)
-                session.project.setdefault('submissions', []).extend(subs)
-                session.project.pop('pending_scan', None)
-                _checkpoint(session)
+                _install_import(session,batches=[*session.project.get('batches',[]),batch],
+                                submissions=[*session.project.get('submissions',[]),*subs])
                 return {'batch_id': batch['id'], 'count': len(subs),
                         'batches': get_batches_state(session), 'state': session.state_summary()}
-            pending = session.project.setdefault(
-                'pending_scan',
-                {
-                    'fronts': [],
-                    'backs': [],
-                    'reverse': False,
-                    'name': '批次' + time.strftime('%m%d_%H%M'),
-                    'class_id': session.local_preferences.working_class_id() or '',
-                },
-            )
+            current = session.project.get('pending_scan') or {}
+            pending = dict(current,fronts=list(current.get('fronts',[])),backs=list(current.get('backs',[])),
+                           reverse=bool(current.get('reverse')))
             if side == 'duplex':
                 append_duplex_pdf(pending, pages)
             else:
                 append_scan_pages(pending[side], pages)
             pending.update(name=batch_name, class_id=cid)
-            _checkpoint(session)
+            _install_import(session,pending_scan=pending)
         return {'batches': get_batches_state(session), 'state': session.state_summary()}
+
+
+def _install_import(session, **fields):
+    """Only publish references to staged scans after the manifest is written."""
+    project = session.project
+    old,dirty = project.copy(),session.dirty
+    try:
+        if 'batches' in fields:
+            project.pop('pending_scan',None)
+        project.update(fields)
+        _checkpoint(session)
+    except Exception:
+        project.clear()
+        project.update(old)
+        session.dirty = dirty
+        raise
 
 
 def update_pending_options(session, *, name: str | None = None, class_id: str | None = None, reverse: bool | None = None):
@@ -1923,11 +1934,16 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
 
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                      submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True,
-                     question_id: str | None = None):
+                     question_id: str | None = None, scan_batch=None):
     if mode not in MODE_LABELS:
         raise ValueError('无效的批改模式。')
     with session._lock:
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
+        if scan_batch is not None:
+            if batch or full or question_id is not None or submission_index is not None:
+                raise ValueError('边扫边批只能用于新批次。')
+            scan_batch.preflight(session)
+            batch = scan_batch.batch
         if batch is None:
             raise FileNotFoundError('找不到对应批次。')
         qs = copy.deepcopy(session.project.get('questions', []))
@@ -1952,12 +1968,14 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         from core.subjects import apply_rules
         qs = apply_rules(session.project, qs)
         grader, reviewer, scope = _build_grade_connections(session, mode)
-        if question_id is None and session.project.get('layout_engine_version', 0) < 86:
+        if scan_batch is None and question_id is None and session.project.get('layout_engine_version', 0) < 86:
             _invalidate(session)
             session.project['calibrations'] = {}
             session.project['layout_engine_version'] = 86
 
-        if question_id is not None:
+        if scan_batch is not None:
+            requested = []
+        elif question_id is not None:
             if full or submission_index is not None or not any(q['id']==question_id for q in qs):
                 raise ValueError('请选择有效的单道题。')
             requested=[(i,r,{question_id}) for i,r in latest_runs(session.project,batch_id).items()
@@ -1969,7 +1987,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 'card' if grader.get('_card_judge') else grader.get('_grading_mode'),
                 selected=submission_index, full=full,
             ))
-        if not requested:
+        if not requested and scan_batch is None:
             raise ValueError('所选范围没有需要继续批改的题目。')
 
         keys = grader.get('_pool_key_count')
@@ -2054,9 +2072,11 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             if s_obj.get('batch_id') == batch_id and not s_obj.get('excluded') and prev_r.get('revision') != rev:
                 latest_prior_rev_runs[s_idx] = copy.deepcopy(prev_r)
         paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        subs = copy.deepcopy(session.project['submissions'])
+        subs = list(session.project['submissions']) if scan_batch else copy.deepcopy(session.project['submissions'])
         work_items = [(i, copy.deepcopy(old), targets) for i, old, targets in requested]
         _checkpoint(session)
+        if scan_batch:
+            scan_batch.bind(session, rev, paper, len(subs))
 
     def work(report, cancel):
         failures = []
@@ -2073,6 +2093,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
 
         def save_partial_run(run_obj, touched_ids: set[str] | None = None):
             nonlocal trial_run
+            if scan_batch:
+                return scan_batch.save_run(run_obj)
             with session._lock:
                 if not _same_project_target(session, target_project, target_gen, target_pid):
                     cancel.set()
@@ -2353,6 +2375,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 )
             label = subs[idx]['name']
             announce = lambda msg: report(f'第 {ordinal}/{len(work_items)} 份 · {label}：{msg}', completed / max(1, len(work_items)))
+            if scan_batch:
+                announce = lambda msg: scan_batch.progress(report, ordinal, msg)
             local = {**grader}
             try:
                 prepared = None
@@ -2605,6 +2629,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 cache_len = len(session.project.get('response_cache') or {})
                 return (len(cur_runs), good_reads, done_duals, done_precs, cache_len)
 
+        if scan_batch:
+            return scan_batch.run(session, subs, work_items, process, grader, workers, records_buf,
+                                  report, cancel, cache_dirty)
         initial_fp = _progress_fingerprint()
         # A stopped worker may have cached a new reading without finishing its
         # score. Keep the sheet's saved progress even if it wasn't scheduled.
@@ -2745,6 +2772,16 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         return summary
 
     return _submit_project_task(session, tasks, 'grade', work)
+
+
+def scan_thumbnail(raw):
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(raw)) as im:
+        im.thumbnail((240,320),Image.Resampling.BILINEAR)
+        buf = BytesIO()
+        im.convert('RGB').save(buf,format='JPEG',quality=83)
+        return buf.getvalue(),'image/jpeg'
 
 
 def read_extra_media(session, kind: str, a: int, b: int | None = None):

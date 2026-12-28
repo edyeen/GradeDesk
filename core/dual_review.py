@@ -76,7 +76,7 @@ def shared_reviewer(grader,reviewer):
             '_progress':grader.get('_progress',lambda _:None),'rewrite_second_look':False,
             '_parallel_choice_pages':grader.get('_parallel_choice_pages',False),
             '_parallel_grade_groups':grader.get('_parallel_grade_groups',False),
-            **{k:grader[k] for k in ('_inflight','_request_slots','_api_pools','_relay_cooldowns','_pool_progress','_pool_key_count','_cache_namespace','grading_max_workers','parallel_limit') if k in grader}}
+            **{k:grader[k] for k in ('_inflight','_request_slots','_api_pools','_relay_cooldowns','_pool_progress','_pool_key_count','_cache_namespace','grading_max_workers','parallel_limit','_cancel_event') if k in grader}}
 
 
 def read_status(r):
@@ -118,7 +118,7 @@ def compact(row, *, default_model=None):
           'read_box','review_read_box','ink_bbox','answer_bbox','final_answer_bbox','source_answer_bbox','source_location_conflict',
           'final_source_conflict','inserted_text','single_choice',
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
-          'spelling_checked','score_ratio','revision','literal_chars','possible_reading','fallback_model')
+          'spelling_checked','card_spelling_evidence','score_ratio','revision','literal_chars','possible_reading','fallback_model')
     out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
     if default_model and not out.get('read_model'):
         out['read_model']=default_model
@@ -426,6 +426,11 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
             return hold('两遍定位到不同笔迹，请确认本题实际保留的作答')
         if first.get('verdict') in DECIDED and first['verdict']!=new['verdict']:
             return hold(f'初判{VERDICTS[first["verdict"]]}，复判{VERDICTS[new["verdict"]]}，请核对原卷与评分规则','conflict')
+        # 复判单独报空白不能覆盖初读的问号，两段拼写也必须核对同一份转录。
+        if first.get('card_spelling_evidence') or new.get('card_spelling_evidence'):
+            if (first.get('card_spelling_evidence') != new.get('card_spelling_evidence')
+                    or not _ready(first) or not _ready(new) or _text(first,q) != _text(new,q)):
+                return hold('两遍未能一致确认本行留空或同一处单词拼写，请核对原卷')
         if new['verdict']=='correct' and not recovery:
             boundary=_boundary_spelling_pair(first,new,q,initial_model,review_model)
             if boundary is True:

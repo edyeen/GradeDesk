@@ -8,6 +8,11 @@ from core.geometry import decode, encode
 from core.scan_size import measurement
 
 
+class ScanFrame(dict):
+    """仅供单个增强线程使用。临时像素不放入项目字段，也不跨页缓存。"""
+    rgb = None
+
+
 def _edge(strip, min_width=10):
     # Driver inserts white padding outside the black backing. Ignore the white
     # border, then trace the first long dark band from the outside in.
@@ -100,13 +105,21 @@ def fit_hanvon_page(page, paper):
     rgb = decode(page)
     if list(size) != [rgb.shape[1], rgb.shape[0]]:
         return page
+    # 未检出可靠纸边也要复用这次解码。常规文件导入仍返回可独立保存的页面。
+    if isinstance(page, ScanFrame):
+        page.rgb = rgb
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     for detected in options:
         window = _sheet_window(gray, detected, dpi)
         if window:
             break
     else:
-        return dict(page, hanvon_paper_check=True) if target in options else page
+        if target not in options:
+            return page
+        if isinstance(page, ScanFrame):
+            page['hanvon_paper_check'] = True
+            return page
+        return dict(page, hanvon_paper_check=True)
     box, angle = window
     x, y, r, b = box
     if angle:
@@ -115,10 +128,16 @@ def fit_hanvon_page(page, paper):
         canvas = cv2.warpAffine(rgb, matrix, detected, borderValue=(255,255,255))
     else:
         canvas = rgb[y:b, x:r]
-    fitted = dict(page)
+    fitted = page if isinstance(page, ScanFrame) else dict(page)
     for key in ('image_ref', 'image_mime', 'local_ocr', 'native_fields', 'native_size', 'hanvon_paper_check'):
         fitted.pop(key, None)
-    fitted.update(encode(canvas, page.get('name', '汉王扫描')))
+    if isinstance(fitted, ScanFrame):
+        # 只在裁边和增强之间传像素，禁止将旧 A4 图像当作裁后的工作页。
+        fitted.pop('image', None)
+        fitted.rgb = canvas
+        fitted.setdefault('name', '汉王扫描')
+    else:
+        fitted.update(encode(canvas, page.get('name', '汉王扫描')))
     fitted.update(measurement(detected, paper, (dpi, dpi)))
     fitted.update(hanvon_crop_px=list(box), hanvon_canvas_px=list(size), hanvon_rotation=round(angle,6))
     if detected != target:

@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import copy,json,math
 from concurrent.futures import ThreadPoolExecutor
-from core import engine
+from core import card_spelling, engine
 from core.geometry import decode,encode
 from core.scan_alignment import prepare_submission
 from core.layout import seed_layout,place_mark,ink_location_needs_review
@@ -266,7 +266,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             if frame is not None or a is None:raise ValueError('涂卡需要完整对齐的标准模板原图')
             gray=omr_cv.cvtColor(a,omr_cv.COLOR_RGB2GRAY)
             baseline=omr_cv.cvtColor(ref,omr_cv.COLOR_RGB2GRAY) if ref is not None else None
-            for q in local:results.append(grade_omr(q,gray,reg,paper,baseline,questions=peers))
+            blank_evidence = (physical and not projected and reference is template and not template.get('student_consensus')
+                              and not template.get('teacher_layout') and not template.get('answer_mode'))
+            for q in local:
+                results.append(grade_omr(q,gray,reg,paper,baseline,questions=peers,physical_blank=blank_evidence))
             progress(f'第{page_no}面：本地识别 {len(local)} 道涂卡题')
             qs=[q for q in qs if not q.get('omr_boxes')]
             if not qs:continue
@@ -319,6 +322,12 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         tf_ids={q['id'] for q in tf}
         regular=[q for q in qs if q['id'] not in spelling and q['id'] not in tf_ids]
         literal=[q for q in qs if q['id'] in spelling and q['id'] not in tf_ids]
+        card_words=set()
+        if physical and guided and not projected and not template.get('student_consensus') and virtual is None:
+            card_words={q['id'] for q in literal if q['id'] not in rewrite_ids and q['id'] not in competing
+                        and (review_modes is None or (config.get('_grading_mode')=='precise'
+                             and review_modes.get(q['id'])=='line'))
+                        and card_spelling.eligible(q,spelling[q['id']],reg)}
         parallel=bool(config.get('_parallel_grade_groups') and aligned is not None)
         # A compact objective response can fit more options per network request.
         choice_only=guided and physical and regular and all(has_choice_rubric(q) for q in regular)
@@ -393,6 +402,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     ink_only=(key in dense and e.get('_owned_pixels') and e.get('ink_state')=='ink'
                               and key not in rewrite_ids and mode not in ('rewrite','arbiter')
                               and valid_box(owned) and not neighbor_owns(owned,q,peers,ink))
+                    full_line=ink_only and key in card_words and card_spelling.needs_full_line(q,e)
+                    if full_line:
+                        b=focused_window(q,padded(q['write_box'],.026,.007),peers,{})
+                        ink_only=False
                     if ink_only:
                         b=padded(owned,.006,.005)
                         ink_only_ids.add(key)
@@ -440,7 +453,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                         return [(box[0]*w-x0)/(x1-x0),(box[1]*h-y0)/(y1-y0),
                                 (box[2]*w-x0)/(x1-x0),(box[3]*h-y0)/(y1-y0)]
                     if not strict or physical:desc['target_box_in_crop']=in_crop(owned if ink_only else wb)
-                    if physical and (e.get('ink_state')=='ink' or e.get('ink_review_reason')=='minor_overlap') and valid_box(e.get('ink_bbox')):
+                    if physical and not full_line and (e.get('ink_state')=='ink' or e.get('ink_review_reason')=='minor_overlap') and valid_box(e.get('ink_bbox')):
                         hint=[max(0,min(1,z)) for z in in_crop(e['ink_bbox'])]
                         if valid_box(hint):desc['ink_hint_in_crop']=hint
                     pixels=send_a[y0:y1,x0:x1]
@@ -460,7 +473,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     if (strict or mode=='glyph') and pixels.shape[0]<80:
                         factor=min(3,80/pixels.shape[0])
                         pixels=cv2.resize(pixels,None,fx=factor,fy=factor,interpolation=cv2.INTER_CUBIC)
-                    if (review_modes is not None and strict and key in dense and not cropped_ink
+                    if (review_modes is not None and strict and key in dense and not cropped_ink and not full_line
                             and mode!='arbiter' and e.get('ink_state')=='ink' and valid_box(owned)
                             and not neighbor_owns(owned,q,peers,ink)):
                         # Keep the complete image, with the student-specific target in crop coordinates.
@@ -625,6 +638,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     byid[q['id']]=dict(id=q['id'],verdict='needs_review',reason=request_failures[q['id']])
                     continue
                 e=ink.get(q['id'],{})
+                t.pop('card_spelling_evidence',None)
+                if q['id'] in card_words:t.pop('local_blank_confirmed',None)
                 kind=revision_state(t)
                 if kind=='inserted':
                     # The insertion belongs to the full answer, not a separate replacement.
@@ -691,11 +706,18 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                                       'reason':'改写后的作答位置无法确认，请核对本题实际答案'}
                         continue
                     corrections[q['id']]=(kind,final)
+                # 必须在差分逻辑改写 is_blank / uncertain 之前检查原始转录。
+                card_word=q['id'] in card_words and not kind
+                card_empty=(card_word and q['id'] not in crop_risks
+                            and q['id'] not in ink_only_ids and q['id'] in rects
+                            and card_spelling.confirmed_empty(q,t,e,rect,a,ref,reg))
                 if physical:
                     e=ink.get(q['id'],{});state=e.get('ink_state')
                     text=t.get('transcription','').strip()
                     if projected and text:t['is_blank']=False
-                    if not projected and valid_box(e.get('ink_bbox')) and (t.get('is_blank') is True or not text):
+                    if card_word and not text and not card_empty:
+                        t.update(is_blank=False,uncertain=True,note=t.get('note') or '本行留空证据不足，请核对原卷')
+                    elif not projected and valid_box(e.get('ink_bbox')) and (t.get('is_blank') is True or not text):
                         t.update(is_blank=False,uncertain=True,note='本地找到墨迹，模型未读出可靠答案')
                     elif not projected and state=='no_ink' and not q.get('auto_layout_note') and not t.get('uncertain') and not text:
                         t.update(is_blank=True,note='本地未见有效墨迹，模型也没有转录出作答')
@@ -711,9 +733,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 if (strict and not projected and not kind and q['id'] not in request_failures
                         and q['id'] in recognized and not (t.get('transcription') or '').strip()
                         and not t.get('literal_chars') and not t.get('local_transcription_rejected')
-                        and confirm_empty_spelling(q,e,a,ref,peers)):
+                        and (card_empty if card_word else confirm_empty_spelling(q,e,a,ref,peers))):
                     t.update(is_blank=True,uncertain=False,note='本地对照空白底图确认未作答',
                              local_blank_confirmed=True)
+                    if card_empty:t['card_spelling_evidence']='blank'
                 if strict:
                     if t.get('is_blank') and not t.get('local_blank_confirmed') and (
                             valid_box(ink.get(q['id'],{}).get('ink_bbox')) or (q.get('auto_layout_note') and not reliable_question(q))):
@@ -844,6 +867,9 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 if r.get('local_blank_confirmed'):
                     r.update(answer_bbox=None,ink_bbox=None,ink_state='no_ink',geometry_review=False,
                              print_number_bbox=q.get('number_bbox') or q.get('write_box'))
+                    if r.get('card_spelling_evidence')=='blank':
+                        r.update(mapping_note='书写行与空白底图相符，按印刷题号标注')
+                        r.pop('candidate_source',None);r.pop('candidate_bbox',None)
                 slot=q.get('write_box') if q.get('answer_slot') else None
                 if r['is_blank'] and not q.get('answer_slot') and (
                         physical or (reliable_question(q) and not q.get('auto_layout_note') and not q.get('native_multi_review'))):
@@ -891,6 +917,9 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                              mapping_note='答题笔迹靠近裁图边缘，可能有遗漏，请核对整份原卷')
                 if q['id'] in request_failures:
                     mark_request_failed(r,request_failures[q['id']])
+                elif q['id'] in card_words and card_spelling.clearly_wrong(q,r,spelling[q['id']]):
+                    r.update(verdict='incorrect',card_spelling_evidence='split',
+                             reason='逐字母与整词转录一致，两段分别核对及连写均与可接受拼写不符')
                 place_mark(r,mark_q,paper)
                 if config.get("model"):r["read_model"]=config["model"]
                 group_results.append(r)

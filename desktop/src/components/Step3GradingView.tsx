@@ -21,6 +21,7 @@ import {
 import { scanHint } from '../hanvon';
 import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
+import { scanGradeBlocker, scanGradeOutcome, type ScanGradeResult } from '../scanGrade';
 import type { GradeTrial } from '../gradeTrial';
 import { GradeTrialNotice } from './GradeTrialNotice';
 import { pairingEdits, suggestedPairings } from '../pairingChanges';
@@ -83,8 +84,14 @@ export function Step3GradingView({
 
   // Modals & Preview
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [confirmScanGrade, setConfirmScanGrade] = useState(false);
+  const [scanGradePhase, setScanGradePhase] = useState<'running' | 'stopping' | null>(null);
   const [pendingName, setPendingName] = useState('');
   const [pendingClassId, setPendingClassId] = useState('');
+  const pendingClass = classes.find(c => c.id === pendingClassId);
+  const scanGradeReason = scanGradeBlocker(info, state, data) ||
+    (pendingClassId && !pendingClass ? '关联班级不可用，请重新选择班级或选择不关联。' : '');
+  useEffect(() => { setConfirmScanGrade(false); }, [visible, state.project.revision, gradeMode, scanGradeReason]);
   const [bookletPages, setBookletPages] = useState('');
   const {scanning, setScanning, scanMessage, stopScan, stopping} = useScanProgress();
   const webScanHint = scanHint(info.platform, state.devices, state.project.paper, info.papers);
@@ -101,6 +108,8 @@ export function Step3GradingView({
   const [busy, setBusy] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [task, setTask] = useState<TaskSnapshot | null>(null);
+  const stoppingTask = useRef('');
+  useEffect(() => { stoppingTask.current = ''; }, [task?.id]);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(false);
   const loadVersion = useRef(0);
@@ -144,6 +153,7 @@ export function Step3GradingView({
   function openWizard() {
     if (locked || pairingDirty || !data) return;
     setError(null);
+    setConfirmScanGrade(false);
     setExpandedRow(null);
     setBookletPages(booklet ? '1-' + data.blank_count : '');
     setPendingName(data.pending.name);
@@ -274,7 +284,7 @@ export function Step3GradingView({
           <button type="button" title={expanded ? '收起' : '放大查看'} aria-expanded={expanded}
             className={expanded ? 'w-full cursor-zoom-out' : 'flex min-w-0 flex-1 cursor-zoom-in items-center gap-2'}
             onClick={() => setExpandedRow(expanded ? null : row)}>
-            <img src={mediaUrl(backend, front ? 'pending_front' : 'pending_back', row, mediaVer)}
+            <img src={mediaUrl(backend, front ? 'pending_front' : 'pending_back', row, mediaVer, !expanded)}
               alt={label} loading="lazy" className={'rounded border border-slate-200 object-contain ' + (expanded ? 'w-full' : 'h-12 w-9')}/>
             <span className="block truncate text-slate-700">{page.name}</span>
           </button>
@@ -384,6 +394,63 @@ export function Step3GradingView({
     } finally {
       setLaunching(false);
       setTask(null);
+    }
+  }
+
+  async function handleScanGrade() {
+    if (!wizardOpen || !confirmScanGrade || locked || pairingDirty || scanGradeReason) return;
+    setConfirmScanGrade(false);
+    setWizardOpen(false);
+    setTrial(null);
+    setError(null);
+    // Keep old batches read-only until the scanner has committed the new batch.
+    setBusy(true);
+    setScanGradePhase('running');
+    onGrading(true);
+    try {
+      const started = await api.startScanGrade({
+        mode: gradeMode, name: pendingName, class_id: pendingClassId, confirmed: true,
+      });
+      if (!mounted.current) return;
+      setTask(started);
+      const done = await subscribeTask<ScanGradeResult>(started.id, (s) => setTask(s));
+      if (!mounted.current) return;
+      const outcome = scanGradeOutcome(done);
+      if (outcome.warning) setError(outcome.warning);
+      if (outcome.message) onNotify(outcome.message);
+      if (outcome.batchId) {
+        setSelectedBatchId(outcome.batchId);
+        setSelectedSubIdx(null);
+        setExpandedRow(null);
+        // Unlocking below reloads the batch list, preserving this exact ID.
+        const next = await api.projectState();
+        if (!mounted.current || next.project.id !== state.project.id) return;
+        onStateChange(next);
+      }
+    } catch (e) {
+      if (mounted.current) setError(`${(e as Error).message}\n请先核对扫描状态及批次，勿重复进纸。`);
+    } finally {
+      if (mounted.current) {
+        setTask(null);
+        setScanGradePhase(null);
+        setBusy(false);
+        onGrading(false);
+      }
+    }
+  }
+
+  async function stopTask() {
+    if (!task || scanGradePhase === 'stopping' || stoppingTask.current === task.id) return;
+    stoppingTask.current = task.id;
+    if (scanGradePhase) setScanGradePhase('stopping');
+    try {
+      await api.cancelTask(task.id);
+    } catch (e) {
+      if (!mounted.current || stoppingTask.current !== task.id) return;
+      setScanGradePhase((phase) => phase === 'stopping' ? 'running' : phase);
+      setError(`停止请求未确认，请检查进度。${(e as Error).message}`);
+    } finally {
+      if (stoppingTask.current === task.id) stoppingTask.current = '';
     }
   }
 
@@ -594,7 +661,8 @@ export function Step3GradingView({
             className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50/70 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100/70 disabled:opacity-50"
           >
             <FilePlus2 className="h-3.5 w-3.5" />
-            {data?.pending.active ? `继续配对草稿（${data.pending.front_count} 张）` : '导入新批次学生卷'}
+            {data?.pending.active ? `继续配对草稿（${data.pending.front_count} 张）` :
+              scanGradeReason ? '导入新批次学生卷' : '导入新批次 / 边扫边批'}
           </button>
         </div>
 
@@ -656,7 +724,7 @@ export function Step3GradingView({
             onClick={() => void handleGrade(false)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-[#0F766E] disabled:opacity-50"
           >
-            {task?.kind === 'grade' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            {grading && !scanGradePhase ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
             批改当前批次
           </button>
           {(state.project.counts.runs > 0 || sheets.some(s => s.graded)) && (
@@ -689,13 +757,16 @@ export function Step3GradingView({
         </div>
       )}
 
+      {scanGradePhase && !task && <p role="status" className="bg-teal-50 px-5 py-2 text-xs text-teal-900">正在启动边扫边批…</p>}
       {task && (
         <div className="flex items-center justify-between gap-4 border-b border-teal-200 bg-teal-50 px-5 py-2.5 text-xs text-teal-950">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 font-medium">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
-              <span className="truncate">{task.message}</span>
-              {grading && <span className="shrink-0 text-teal-700">可核对名单和已批作业</span>}
+              <span role="status" className={scanGradePhase ? 'min-w-0 break-words' : 'truncate'}>
+                {scanGradePhase === 'stopping' ? '已请求停止，请等滚轮停止和任务回执。' : task.message || (scanGradePhase && '正在边扫边批…')}
+              </span>
+              {grading && !scanGradePhase && <span className="shrink-0 text-teal-700">可核对名单和已批作业</span>}
             </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-teal-200/70">
               <div
@@ -706,21 +777,24 @@ export function Step3GradingView({
           </div>
           <button
             type="button"
-            onClick={() => void api.cancelTask(task.id)}
+            disabled={scanGradePhase === 'stopping' || !['pending', 'running'].includes(task.status)}
+            onClick={() => void stopTask()}
             className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-xs font-medium text-teal-900 hover:bg-teal-100"
           >
             <Square className="h-3 w-3" />
-            停止
+            {scanGradePhase === 'stopping' ? '停止中' : '停止'}
           </button>
         </div>
       )}
 
       {error && (
-        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700 whitespace-pre-line break-words">{error}</div>
+        <div role="alert" className="max-h-32 overflow-y-auto border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700 whitespace-pre-line break-words">{error}</div>
       )}
 
       {/* Main Content */}
-      {!activeBatch ? (
+      {scanGradePhase && !activeBatch ? (
+        <p className="p-6 text-center text-sm text-slate-600">扫描结束并保存后，新批次会显示在这里。</p>
+      ) : !activeBatch ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
             <Upload className="h-6 w-6" />
@@ -728,7 +802,7 @@ export function Step3GradingView({
           <h2 className="text-base font-semibold text-slate-900">尚未导入学生作业批次</h2>
           <p className="max-w-md text-sm text-slate-500">
             {data?.blank_count
-              ? `当前试题模板为 ${data.blank_count} 页（${data.blank_count > 2 ? '按册分组' : data.blank_count === 2 ? '双面' : '单面'}）。点击下方按钮导入整班 PDF 或照片并自动配对。`
+              ? `当前试题模板为 ${data.blank_count} 页。可扫描、导入 PDF 或照片${scanGradeReason ? '。' : '，也可选择边扫边批。'}`
               : '请先在第 1 步导入试题，再到第 2 步核对答案。'}
           </p>
           {data && data.blank_count > 0 && (
@@ -995,7 +1069,31 @@ export function Step3GradingView({
 
       {/* Import & Pairing Wizard Modal */}
       <Modal
-        open={wizardOpen}
+        open={wizardOpen && confirmScanGrade}
+        title="确认边扫边批"
+        widthClass="max-w-md"
+        onClose={() => setConfirmScanGrade(false)}
+      >
+        <div className="space-y-3 break-words text-sm leading-6 text-slate-700">
+          <p>汉王 WebScan · 输稿器单面 · 免调图 · {info.mode_labels[gradeMode]}</p>
+          <p>直接新建批次「{pendingName.trim() || '自动命名'}」，
+            {pendingClass ? `关联「${pendingClass.name}」` : '不关联班级'}。
+            跳过事前配对，完成后可核对名单。</p>
+          <p className="rounded-lg bg-amber-50 p-3 text-amber-950">
+            扫描时将按所选模式批改，发给模型的请求可能计费。停止或扫描中断时不提交本次成绩，已收到的扫描页保留在恢复目录。
+          </p>
+          {scanGradeReason && <p role="alert" className="text-amber-800">{scanGradeReason}</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" className="rounded-lg border px-3 py-2" onClick={() => setConfirmScanGrade(false)}>返回</button>
+            <button type="button" disabled={locked || pairingDirty || !!scanGradeReason}
+              className="rounded-lg bg-teal-700 px-3 py-2 text-white disabled:opacity-40" onClick={() => void handleScanGrade()}>
+              确认开始边扫边批
+            </button>
+          </div>
+        </div>
+      </Modal>
+      <Modal
+        open={wizardOpen && !confirmScanGrade}
         title={booklet ? "导入多页学生作业" : "导入学生作业与正反面配对"}
         subtitle={
           booklet ? '每个 PDF 内按学生顺序连续排列，散页图片按所选顺序排列。页数不同请分批导入。' : data?.pending.duplex
@@ -1005,7 +1103,7 @@ export function Step3GradingView({
         widthClass="max-w-4xl"
         onClose={() => void updateDraft(undefined, true)}
         footer={
-          <>
+          <div className="flex w-full flex-wrap items-center justify-end gap-2">
             {scanning && <>
               <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '正在连接扫描仪…'}</span>
               <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
@@ -1052,12 +1150,12 @@ export function Step3GradingView({
             >
               已核对，完成配对并导入
             </button>}
-          </>
+          </div>
         }
       >
         <div className="space-y-4">
           {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 whitespace-pre-line break-words">{error}</p>}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>
               <input
@@ -1077,6 +1175,7 @@ export function Step3GradingView({
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
               >
                 <option value="">不选班级</option>
+                {pendingClassId && !pendingClass && <option disabled value={pendingClassId}>班级不可用，请重选</option>}
                 {classes.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -1105,7 +1204,15 @@ export function Step3GradingView({
                 disabled={busy} onClick={() => void handlePendingImport('duplex', false, true, 'feeder_duplex')}>
                 输稿器{booklet ? '双面连续扫描' : '双面扫描'}
               </button>}
+              <button type="button" disabled={locked || pairingDirty || !!scanGradeReason}
+                className="inline-flex items-center gap-1 rounded-lg border border-teal-500 bg-teal-50 px-3 py-2 text-sm font-medium text-teal-900 disabled:opacity-50"
+                aria-describedby="scan-grade-hint" onClick={() => setConfirmScanGrade(true)}>
+                <Sparkles className="h-4 w-4" />边扫边批 · {info.mode_labels[gradeMode]}
+              </button>
             </div>
+            <p id="scan-grade-hint" className="text-xs leading-5 text-slate-600">
+              {scanGradeReason || '边扫边批将直接新建批次，确认后开始。需先核对页序请选单面扫描。'}
+            </p>
             {data?.pending.duplex && <div className="flex flex-wrap items-center gap-2">
               {scanSources.map(({ mode, label }) => (
                 <button key={label} type="button" className="rounded-lg bg-teal-700 px-3 py-2 text-sm text-white disabled:opacity-40"

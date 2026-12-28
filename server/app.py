@@ -217,6 +217,13 @@ class AutoPairBody(BaseModel):
     refresh_unlocked: bool = False
 
 
+class ScanGradeBody(BaseModel):
+    mode: str
+    name: str = ''
+    class_id: str = ''
+    confirmed: StrictBool = False
+
+
 class GradeBatchBody(BaseModel):
     question_id: str | None = None
     mode: str = 'fast'
@@ -673,16 +680,20 @@ def create_app(
     _media_headers = {'Cache-Control': 'no-store, no-cache, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0'}
 
     @app.get('/api/media/{kind}/{index}')
-    def media_page(kind: str, index: int):
+    def media_page(kind: str, index: int, thumbnail: bool = False):
         if kind in ('pending_front', 'pending_back'):
             raw, media_type = _run(lambda: wf.read_extra_media(session, kind, index))
+            if thumbnail:
+                raw, media_type = _run(lambda: wf.scan_thumbnail(raw))
         else:
             raw, media_type = _run(lambda: session.page_image(kind, index))
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/submission/{sub_index}/{page_index}')
-    def media_submission_page(sub_index: int, page_index: int):
+    def media_submission_page(sub_index: int, page_index: int, thumbnail: bool = False):
         raw, media_type = _run(lambda: wf.read_extra_media(session, 'submission', sub_index, page_index))
+        if thumbnail:
+            raw, media_type = _run(lambda: wf.scan_thumbnail(raw))
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/review/{run_index}/{side}')
@@ -920,6 +931,12 @@ def create_app(
             online=body.online,
             refresh_unlocked=body.refresh_unlocked,
         ))
+
+    @app.post('/api/batches/scan-grade')
+    def scan_and_grade(body: ScanGradeBody):
+        from server.scan_grade import start
+        return _run(lambda: start(session,tasks,mode=body.mode,name=body.name,
+                                  class_id=body.class_id,confirmed=body.confirmed))
 
     @app.post('/api/batches/{batch_id}/grade')
     def batches_grade(batch_id: str, body: GradeBatchBody):

@@ -41,6 +41,7 @@ def scan_problem(pages,*,teacher=False):
     for side,page in enumerate(pages,1):
         if not isinstance(page,dict):continue
         if page.get('suspect_feed'):return '疑似粘纸，核对原纸后补扫。'
+        if page.get('scan_grade_hold'):return f'第 {side} 面{page["scan_grade_hold"]}，请核对并补扫。'
         state=page.get('scan_policy')
         if state=='rescan' or (teacher and state=='verify'):
             return f'第 {side} 面图像尺寸为 {dimensions(page)}，请核对纸型或只补扫这张纸。'

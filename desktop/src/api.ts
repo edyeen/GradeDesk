@@ -155,10 +155,12 @@ export function mediaUrl(
   kind: 'blank' | 'context' | 'pending_front' | 'pending_back',
   index: number,
   cacheBust?: number | string,
+  thumbnail = false,
 ): string {
   const params = new URLSearchParams();
   if (config.token) params.set('token', config.token);
   if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  if (thumbnail) params.set('thumbnail', 'true');
   const qs = params.toString();
   return `${config.url}/api/media/${kind}/${index}${qs ? `?${qs}` : ''}`;
 }
@@ -516,6 +518,8 @@ export const api = {
     }),
   startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
     request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
+  startScanGrade: (body: { mode: 'fast' | 'precise'; name: string; class_id: string; confirmed: true }) =>
+    request<TaskSnapshot>('/api/batches/scan-grade', { method: 'POST', body: JSON.stringify(body) }),
   startGradeBatch: (
     batchId: string,
     body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string },

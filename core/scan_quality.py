@@ -4,25 +4,28 @@ from copy import deepcopy
 import cv2
 import numpy as np
 from core.geometry import decode,encode
+from core.hanvon_paper import ScanFrame
 from core.scan_control import check, ScanStopped
 
 def enhance(page):
     if page.get('scan_enhanced'):
         return page
-    rgb=decode(page)
-    gray=cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY)
+    rgb=page.rgb if isinstance(page,ScanFrame) and page.rgb is not None else decode(page)
     # Random scanner noise is strong even on clear paper. Preserve coloured strokes.
-    sample=gray[::3,::3].copy()
+    sample=cv2.cvtColor(rgb[::3,::3],cv2.COLOR_RGB2GRAY)
     noisy=np.percentile(cv2.absdiff(sample,cv2.medianBlur(sample,3)),65)>16
     base=cv2.medianBlur(rgb,3) if noisy else rgb
     if noisy:
         base=cv2.GaussianBlur(base,(5,5),1.05)
-    r,g,b=cv2.split(base)
-    chroma=cv2.subtract(cv2.max(r,cv2.max(g,b)),cv2.min(r,cv2.min(g,b)))
     white=195 if noisy else 232
     lut=np.clip((np.arange(256)-32)*255/(white-32),0,255).astype('uint8')
     result=cv2.LUT(base,lut)
-    cv2.copyTo(base,cv2.compare(chroma,54 if noisy else 28,cv2.CMP_GT),result)
+    # 逐带保留彩笔，避免两个增强线程同时拆分整页三通道并分配多张掩码。
+    for y in range(0,len(base),256):
+        strip=base[y:y+256]
+        r,g,b=cv2.split(strip)
+        chroma=cv2.subtract(cv2.max(r,cv2.max(g,b)),cv2.min(r,cv2.min(g,b)))
+        cv2.copyTo(strip,cv2.compare(chroma,54 if noisy else 28,cv2.CMP_GT),result[y:y+256])
     if not noisy:return dict(page,image=encode(result)['image'],image_mime='image/png',
                              scan_source='Hanvon WebScan SDK',scan_enhanced=True,raw_scan=dict(page))
     import base64
@@ -47,7 +50,7 @@ def enhanced_scan(scan,directory,paper,duplex,progress,notify,cancel):
                 # 不可用时沿用原始尺寸与 scan_policy，不能把 A4 强记为目标纸型。
                 from core.hanvon_paper import fit_hanvon_page
                 try:
-                    working = fit_hanvon_page(deepcopy(page), paper) or page
+                    working = fit_hanvon_page(ScanFrame(deepcopy(page)), paper) or page
                 except ScanStopped:
                     raise
                 except (ValueError, ArithmeticError, cv2.error):
@@ -75,5 +78,6 @@ def enhanced_scan(scan,directory,paper,duplex,progress,notify,cancel):
             ready.append(f.result())
             check(cancel)
             if notify:notify(ready)
+            progress(f'汉王扫描已收齐 · 已增强 {len(ready)}/{len(pages)} 面')
         progress(f'汉王 SDK 已增强 {len(ready)} 面，原始图像已保留')
         return ready
