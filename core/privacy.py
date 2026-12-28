@@ -58,10 +58,24 @@ def optional_edge_mask(settings):
     # opt-in enables them in a grading request.
     if not settings.get('privacy_mask_enabled'):
         return {}
-    bands=settings.get('privacy_bands',[0,0,0,0])
-    if len(bands)==4 and all(type(value) is int and 0<=value<=40 for value in bands):
+    bands=settings.get('privacy_bands')
+    if (isinstance(bands, (tuple, list)) and len(bands)==4
+            and all(type(value) is int and 0<=value<=40 for value in bands)):
         return {'_privacy_bands':tuple(bands)}
-    return {}
+    raise ValueError('已启用四边遮罩，但尺寸设置不完整。请检查遮罩的四个百分比（0 到 40）后再试。')
+
+
+def masked_source_page(page, config):
+    """Only mask uncropped full-page inputs. Never change the local image or its reference."""
+    bands = config.get('_privacy_bands')
+    if not bands or not any(bands):
+        return page
+    from core.geometry import decode, encode
+    # A PDF text layer or an original image reference would defeat a visible mask.
+    result = encode(mask_bands(decode(page), bands), '已遮罩页面')
+    if page.get('tag'):
+        result['tag'] = page['tag']
+    return result
 
 
 def mask_aligned(image, registration, bands, questions, evidence=None):
@@ -74,7 +88,7 @@ def mask_aligned(image, registration, bands, questions, evidence=None):
     matrix = registration.get('homography') or registration.get('matrix')
     size = registration.get('target_size') or registration.get('scan_size')
     if not matrix or not size:
-        return image
+        raise ValueError('纸面配准信息不足，无法按设置遮罩。该页未发送，请核对扫描方向和纸面定位。')
     if registration.get('rotation')==180:
         top,bottom,left,right=bands
         bands=(bottom,top,right,left)

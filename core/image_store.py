@@ -5,9 +5,11 @@ from functools import lru_cache
 import gzip
 import hashlib
 import io
+from itertools import chain
 import os
 from pathlib import Path
 import re
+import secrets
 import stat as filetype
 import tempfile
 from threading import RLock
@@ -47,6 +49,19 @@ class _TemporaryImageRef(ImageRef):
     """Do not retain a temporary import bitmap in the shared preview cache."""
 
 
+class ScanPage(dict):
+    """Track an unstaged scan's newly created assets for import rollback."""
+
+
+class _ScanImageRef(_TemporaryImageRef):
+    """A private spool file, always backed by the immutable scanner output."""
+
+    def __new__(cls, relative, root, encoded, digest, stamp):
+        ref = super().__new__(cls, relative, root)
+        ref.encoded, ref.digest, ref.stamp = encoded, digest, stamp
+        return ref
+
+
 def asset_directory(project):
     project = Path(project).resolve()
     return project.with_name(project.name + '.assets')
@@ -74,10 +89,10 @@ def _missing(path, label):
     )
 
 
-def _file_stamp(path, label):
+def _file_stamp(path, label, *, single_link=False):
     try:
         stat = path.lstat()
-        if filetype.S_ISLNK(stat.st_mode):
+        if filetype.S_ISLNK(stat.st_mode) or (single_link and stat.st_nlink != 1):
             raise ImageAssetError('项目资源不能指向其他文件。')
         if not stat.st_size or not filetype.S_ISREG(stat.st_mode):
             raise _missing(path, label)
@@ -105,6 +120,8 @@ def image_fields(page):
 
 def image_bytes(page):
     inline = page.get('image')
+    if inline is None and isinstance(ref := page.get('image_ref'), _ScanImageRef):
+        inline = ref.encoded
     if inline is not None:
         try:
             return base64.b64decode(inline)
@@ -122,6 +139,8 @@ def image_base64(page):
     inline = page.get('image')
     if inline is not None:
         return inline
+    if isinstance(ref := page.get('image_ref'), _ScanImageRef):
+        return ref.encoded
     return base64.b64encode(image_bytes(page)).decode('ascii')
 
 
@@ -133,8 +152,8 @@ def _file_base64_hash(path, stamp):
 def image_base64_hash(page):
     """Preserve the hashes used by existing OCR, request and print caches."""
     inline = page.get('image')
-    if inline is not None:
-        return hashlib.sha256(inline.encode('ascii')).hexdigest()
+    if inline is not None or isinstance(page.get('image_ref'), _ScanImageRef):
+        return hashlib.sha256(image_base64(page).encode('ascii')).hexdigest()
     path = _ref_path(page)
     try:
         return _file_base64_hash(path, _file_stamp(path, page.get('name')))
@@ -234,12 +253,88 @@ def _image_suffix(data, label):
     raise ImageAssetError(f'项目图片「{label or "未命名"}」的格式无法识别。')
 
 
+def _scan_chunks(encoded):
+    # Bound extra memory and time holding the GIL for large colour scans.
+    chunk = 512 * 1024
+    for start in range(0, len(encoded), chunk):
+        end = start + chunk
+        if end < len(encoded) and encoded[end-1] == '=':
+            raise ImageAssetError('扫描图片编码无效。')
+        yield base64.b64decode(encoded[start:end], validate=True)
+
+
+def stage_scan_image(root, encoded):
+    """Spool only our own decoded bytes. Never accept a driver or recovery path."""
+    if not _directory_is_local(root):
+        raise ImageAssetError('扫描暂存目录位置无效。')
+    chunks = _scan_chunks(encoded)
+    first = next(chunks, b'')
+    suffix = _image_suffix(first, None)
+    relative = f'assets/{secrets.token_hex(8)}.{suffix}'
+    source = asset_path(root, relative)
+    digest = hashlib.sha256()
+    stream = source.open('xb')
+    try:
+        with stream:
+            for data in chain((first,), chunks):
+                digest.update(data)
+                stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            size = stream.tell()
+        # Check readability and the header on the writer thread. Opening each
+        # newly written file for the first time can be expensive on Windows.
+        stamp = _file_stamp(source, None, single_link=True)
+        with source.open('rb') as stream:
+            if stamp[0] != size or stream.read(12) != first[:12]:
+                raise ImageAssetError('扫描暂存图片写入不完整。')
+    except Exception:
+        source.unlink(missing_ok=True)
+        raise
+    ref = _ScanImageRef(relative, root, encoded, digest.hexdigest(), stamp)
+    return {'image_ref': ref, 'image_mime': _IMAGE_MIMES[suffix]}
+
+
+def _install_scan_once(target, ref, label):
+    """Verify the private file before installing. Never replace an existing asset."""
+    source = asset_path(ref.root, ref)
+    try:
+        if not _directory_is_local(ref.root) or _file_stamp(source, label, single_link=True) != ref.stamp:
+            raise ImageAssetError('扫描暂存文件已变化。')
+        with source.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if digest != ref.digest or _file_stamp(source, label, single_link=True) != ref.stamp:
+            raise ImageAssetError('扫描暂存图片校验失败。')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == 'nt':
+                # Unlike POSIX rename, Windows rename refuses an existing target.
+                # This also works where creating hard links is disallowed.
+                os.rename(source, target)
+                return True
+            os.link(source, target)
+        except FileExistsError:
+            return False
+    except (OSError, ImageAssetError):
+        # Different volume, no hard links, or the temporary file disappeared.
+        return _write_chunks_once(target, _scan_chunks(ref.encoded))
+    try:
+        source.unlink()
+    except OSError:
+        pass  # The staging context retries removal on exit.
+    return True
+
+
 def _write_once(path, payload):
+    return _write_chunks_once(path, (payload,))
+
+
+def _write_chunks_once(path, chunks):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.asset-', suffix='.tmp', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            stream.write(payload)
+            stream.writelines(chunks)
             stream.flush()
             os.fsync(stream.fileno())
         try:
@@ -318,12 +413,15 @@ class AssetWriter:
     def _asset_for_pixels(self, data, label, *, importing=False):
         suffix = _image_suffix(data, label)
         digest = hashlib.sha256(data).hexdigest()
+        return self._asset_for_digest(suffix, digest, label, lambda path: _write_once(path, data), importing)
+
+    def _asset_for_digest(self, suffix, digest, label, install, importing):
         for stem in (digest[:16], digest):
             name = f'{stem}.{suffix}'
             target = self.root / name
             known = self._written.get(name)
             if known is None:
-                if not target.exists() and _write_once(target, data):
+                if not target.exists() and install(target):
                     known = digest
                     if importing:
                         self._imported[target] = _file_stamp(target, label)
@@ -341,9 +439,14 @@ class AssetWriter:
             # Multiple views may refer to the same in-memory Base64 string.
             key = id(page['image'])
             if key not in self._inline:
-                self._inline[key] = self._asset_for_pixels(image_bytes(page), page.get('name'))
+                self._inline[key] = self._asset_for_pixels(
+                    image_bytes(page), page.get('name'), importing=isinstance(page, ScanPage))
             return self._inline[key]
         ref = page['image_ref']
+        if isinstance(ref, _ScanImageRef):
+            return self._asset_for_digest(
+                Path(ref).suffix[1:], ref.digest, page.get('name'),
+                lambda path: _install_scan_once(path, ref, page.get('name')), True)
         if isinstance(ref, ImageRef) and ref.root == self.root:
             source = asset_path(self.root, ref)
             if source.name not in self.keep:

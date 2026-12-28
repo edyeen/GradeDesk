@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dragOrigin, dragPatch, translateMark } from '../src/markDrag.ts';
+import { dragOrigin, dragPatch, hasMultipleMarks, hitMark, translateMark } from '../src/markDrag.ts';
 
 const item = { mark_box: [.01,.02,.09,.07], symbol: { box: [.48,.54,.6,.62] } };
+
+test('多选题的各个符号均可点选，不把多个批注误写成一个位置', () => {
+  const other = [.7,.54,.8,.62];
+  const multi = { ...item, symbol: { ...item.symbol, boxes: [item.symbol.box,other] } };
+  assert.ok(hasMultipleMarks(multi));
+  assert.ok(hitMark(multi,.52,.57));
+  assert.ok(hitMark(multi,.74,.57));
+  assert.ok(!hitMark(multi,.65,.57));
+  assert.equal(dragPatch(multi,item.symbol.box,other), null);
+  assert.ok(!hasMultipleMarks(item));
+});
 
 test('从可见批注起拖，缩放画布后仍按同一纸面位移提交，不按旧落点限位', () => {
   const start = dragOrigin(item);

@@ -11,6 +11,28 @@ from core.app_log import format_exception_safe, get_logger
 _LOG = get_logger('server.tasks')
 
 
+class TaskStop(Event):
+    """Coordinate a cancellation request with the start of an atomic save."""
+    def __init__(self):
+        super().__init__()
+        self._gate = Lock()
+        self._saving = False
+
+    def begin_save(self):
+        with self._gate:
+            if self.is_set():
+                return False
+            self._saving = True
+            return True
+
+    def request(self):
+        with self._gate:
+            if self._saving:
+                return False
+            self.set()
+            return True
+
+
 @dataclass
 class TaskRecord:
     id: str
@@ -22,7 +44,7 @@ class TaskRecord:
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
-    cancel_event: Event = field(default_factory=Event)
+    cancel_event: TaskStop = field(default_factory=TaskStop)
     changed_event: Event = field(default_factory=Event)
 
     def snapshot(self):
@@ -152,7 +174,8 @@ class TaskManager:
             rec = self._tasks.get(task_id)
             if not rec:
                 return None
-            rec.cancel_event.set()
+            if rec.status in ('done','error','cancelled') or not rec.cancel_event.request():
+                return rec.snapshot()
             rec.message = '正在取消…'
             rec.updated_at = time.time()
             rec.changed_event.set()

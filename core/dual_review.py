@@ -10,6 +10,7 @@ from core.auto_review import (_certain, _text as _normalized_text, review_plan, 
                              deduction_requires_review, final_locations_disagree)
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
+from core.review_position import hold_disputed_readings, hold_final_position
 from core.spending import SpendingStop
 from core.model_response import request_failure_reason
 
@@ -76,7 +77,7 @@ def shared_reviewer(grader,reviewer):
             '_progress':grader.get('_progress',lambda _:None),'rewrite_second_look':False,
             '_parallel_choice_pages':grader.get('_parallel_choice_pages',False),
             '_parallel_grade_groups':grader.get('_parallel_grade_groups',False),
-            **{k:grader[k] for k in ('_inflight','_request_slots','_api_pools','_relay_cooldowns','_pool_progress','_pool_key_count','_cache_namespace','grading_max_workers','parallel_limit') if k in grader}}
+            **{k:grader[k] for k in ('_inflight','_request_slots','_api_pools','_relay_cooldowns','_pool_progress','_pool_key_count','_cache_namespace','grading_max_workers','parallel_limit','_cancel_event') if k in grader}}
 
 
 def read_status(r):
@@ -118,8 +119,12 @@ def compact(row, *, default_model=None):
           'read_box','review_read_box','ink_bbox','answer_bbox','final_answer_bbox','source_answer_bbox','source_location_conflict',
           'final_source_conflict','inserted_text','single_choice',
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
-          'spelling_checked','score_ratio','revision','literal_chars','possible_reading','fallback_model')
+          'spelling_checked','card_spelling_evidence','score_ratio','revision','literal_chars','possible_reading','fallback_model')
     out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
+    if row.get('verdict')=='partial':
+        from core.engine import has_grammar_evidence
+        if has_grammar_evidence(row,row):
+            out.update(meaning_correct=True,grammar_error=row['grammar_error'].strip())
     if default_model and not out.get('read_model'):
         out['read_model']=default_model
     return out
@@ -304,9 +309,12 @@ def _same_spelling_over_line(first,second,third,q):
 
 
 def _spelling_pair(first,new,q,review_model,initial_model=None):
-    from core.spelling import clear_spelling_read, spelling_similarity, spelling_spec, _clean
+    from core.spelling import adjacent_printed_word_issue, clear_spelling_read, spelling_similarity, spelling_spec, _clean
     spec=spelling_spec(q)
     if not spec or not spec[0] or not new or final_locations_disagree(first,new):
+        return None
+    if any(adjacent_printed_word_issue(q, _clean(row.get('transcription') or ''), spec[0], spec[1])
+           for row in (first, new)):
         return None
     from core.evidence17 import both_exclude
     if both_exclude(first,new,q):
@@ -392,13 +400,27 @@ def _boundary_spelling_pair(first,second,q,initial_model,review_model):
 
 
 def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,precise=False):
+    row,state=_merge_answers(first,new,q,recovery=recovery,review_model=review_model,
+                             initial_model=initial_model,precise=precise)
+    # 分数冲突、插入补写和精确模式都可能提前返回，落点分歧须独立保留。
+    if state!='missing':hold_disputed_readings(row,first,new,recovery)
+    return row,state
+
+
+def _merge_answers(first,new,q,*,recovery,review_model,initial_model,precise):
     r=deepcopy(first)
     if not new:return r,'missing'
     if new.get('model_request_failed'):return r,'missing'
     def hold(reason,state='uncertain'):
         r.update(verdict='needs_review',reviewed=False,reason=reason)
         r.pop('auto_approved',None)
+        if first.get('verdict')=='partial':
+            from core.engine import grammar_half_rule
+            if grammar_half_rule(q):r.pop('score_ratio',None)
         return r,state
+    for vote in (first,new,recovery):
+        if _unsupported_grammar_half(q,vote):
+            return hold('语法半对缺少内容达标依据或本次原答错误片段，请核对。')
     if first.get('comparison_hold') or new.get('comparison_hold'):
         r.update(comparison_hold=True,uncertain=True)
         return hold('比较符号笔迹或位置证据不足，请教师核对原卷')
@@ -426,6 +448,11 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
             return hold('两遍定位到不同笔迹，请确认本题实际保留的作答')
         if first.get('verdict') in DECIDED and first['verdict']!=new['verdict']:
             return hold(f'初判{VERDICTS[first["verdict"]]}，复判{VERDICTS[new["verdict"]]}，请核对原卷与评分规则','conflict')
+        # 复判单独报空白不能覆盖初读的问号，两段拼写也必须核对同一份转录。
+        if first.get('card_spelling_evidence') or new.get('card_spelling_evidence'):
+            if (first.get('card_spelling_evidence') != new.get('card_spelling_evidence')
+                    or not _ready(first) or not _ready(new) or _text(first,q) != _text(new,q)):
+                return hold('两遍未能一致确认本行留空或同一处单词拼写，请核对原卷')
         if new['verdict']=='correct' and not recovery:
             boundary=_boundary_spelling_pair(first,new,q,initial_model,review_model)
             if boundary is True:
@@ -495,8 +522,6 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
                         f'复判「{value(new)}」（{VERDICTS.get(new.get("verdict"),"待复核")}）。请以原卷为准。')
         return r,'conflict'
     if final_locations_disagree(first,new):
-        r.update(geometry_review=True,reviewed=False,
-                 mapping_note='两遍对保留答案的定位范围不一致，请确认最终作答的落点')
         return r,'uncertain'
     if (_ready(first) and both and first.get('verdict')==new.get('verdict')
             and bool(first.get('is_blank'))==bool(new.get('is_blank'))
@@ -533,9 +558,26 @@ def pending_ties(run,questions,breaker):
                                                      for role in ('first','second')))}
 
 
+def _unsupported_grammar_half(q,vote):
+    if not vote or vote.get('verdict')!='partial' or vote.get('teacher_verdict'):
+        return False
+    from core.engine import grammar_half_rule,has_grammar_evidence,allows_partial
+    return grammar_half_rule(q) and (not q.get('confirmed') or q.get('needs_context')
+                                     or not allows_partial(q) or not has_grammar_evidence(vote,vote))
+
+
 def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_model=None):
     """Confirm agreement with additional complete, attributable image evidence."""
+    row,state=_reconcile_answers(current,first,second,third,q,arbiter_model=arbiter_model,initial_model=initial_model)
+    # 仲裁可能用第三次读数替换整行。判分达成一致后仍需教师选择补写位置。
+    if state=='resolved' and current.get('final_source_conflict'):
+        hold_final_position(row)
+    return row,state
+
+
+def _reconcile_answers(current,first,second,third,q,*,arbiter_model,initial_model):
     if not third or third.get('model_request_failed'):return current,'missing'
+    if _unsupported_grammar_half(q,third):return current,'uncertain'
     if third.get('source_location_conflict') or third.get('final_source_conflict'):
         return current,'uncertain'
     if any(row and row.get('revision_state')=='cancelled' for row in (first,second,third)):
@@ -592,6 +634,7 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
             return {**third,'reason':third.get('reason','')+'（复判与精确仲裁均判错）'},'resolved'
     for prior in (first,second):
         if not prior or not _legible(prior) or prior.get('crop_suspect') or prior.get('model_request_failed'):continue
+        if _unsupported_grammar_half(q,prior):continue
         if first and first.get('crop_suspect') and first.get('read_box')==third.get('read_box'):continue
         if (prior.get('verdict')!=third['verdict'] or _text(prior,q)!=_text(third,q)
                 or not supports_position(prior) or not location_evidence_confirmed(prior,third)):continue

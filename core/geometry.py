@@ -93,5 +93,7 @@ def check_box(center, paper, size_mm=8):
     return [center[0]-dx,center[1]-dy,center[0]+dx,center[1]+dy]
 
 def paper_ok(page, paper):
-    im=decode(page);ratio=im.shape[1]/im.shape[0]
+    from core.image_store import image_bytes
+    with Image.open(io.BytesIO(image_bytes(page))) as im:
+        ratio=im.width/im.height
     return abs(ratio/(paper[0]/paper[1])-1)<.025

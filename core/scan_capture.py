@@ -29,6 +29,14 @@ def capture_scan(settings, paper, progress, duplex, cancel, *, scan_mode=None):
         from core.hanvon_webscan import DRIVER_UI, PROFILE, capture_webscan
 
         profile = settings.get('scanner_profile', '')
+        if not profile or not profile.strip():
+            raise ValueError('请先在设备设置中选择扫描仪或 NAPS2 配置。')
+        live = settings.get('_naps2_live_folder')
+        if live:
+            if mode!='feeder' or duplex or not profile.startswith(('twain:', 'wia:')):
+                raise ValueError('单面输稿器设置发生变化，已停止扫描。')
+            directory = Path(live)/'driver'
+            directory.mkdir()
         progress('扫描通道 · ' + profile)
         if mode == 'flatbed' and profile in (PROFILE, DRIVER_UI, HANVON_PROFILE):
             raise ValueError('汉王 HW-3125 专用通道仅支持输稿器。请改用输稿器扫描，或先在设备设置中选择带稿台的扫描仪。')
@@ -45,6 +53,7 @@ def capture_scan(settings, paper, progress, duplex, cancel, *, scan_mode=None):
                 settings.get('_notify_pages'),
                 cancel=cancel,
                 flatbed=mode == 'flatbed',
+                **({'live':True} if live else {}),
             )
         out = Path(directory) / 'scan.pdf'
         progress('扫描仪正在工作，等待驱动返回')

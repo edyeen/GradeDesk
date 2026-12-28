@@ -34,6 +34,22 @@ def ocr_rows(page):
             rows.append({'text':text,'score':float(score),'box':[float(lo[0]/w),float(lo[1]/h),float(hi[0]/w),float(hi[1]/h)]})
     page['local_ocr']={'sha256':digest,'rows':rows};return rows
 
+def recognize_number_crops(crops):
+    """Reuse a loaded recognizer only. Never switch the shared page detector off."""
+    with _OCR_LOCK:
+        recognize = getattr(_OCR, 'recognize_txt', None)
+        if not recognize:
+            return []
+        try:
+            result = recognize(crops)
+            if len(result.txts) == len(result.scores) == len(crops):
+                return list(zip(result.txts, result.scores))
+        except Exception:
+            # An unavailable optional OCR pass must leave numbers pending.
+            pass
+    return []
+
+
 def answer_lines(page):
     a=decode(page);h,w=a.shape[:2];gray=cv2.cvtColor(a,cv2.COLOR_RGB2GRAY)
     binary=cv2.threshold(gray,210,255,cv2.THRESH_BINARY_INV)[1]

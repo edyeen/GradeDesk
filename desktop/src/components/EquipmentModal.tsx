@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { api, pickOpenFile } from '../api';
-import type { DeviceDetection, MarkOptions, MarkPreviewGeometry, SystemInfo } from '../types';
-import { driverReference, twainProfile, webScanProfile } from '../hanvon';
+import type { DeviceDetection, MarkOptions, SystemInfo } from '../types';
+import { scanHint, webScanProfile, windowsProfile, windowsScanners } from '../hanvon';
 import { windowsScannerEdit } from '../windowsEquipment';
 import { DeviceCalibration } from './DeviceCalibration';
+import { MarkStyleEditor } from './MarkStyleEditor';
 import { Modal } from './Modal';
 
 interface EquipmentModalProps {
@@ -23,7 +24,6 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [customH, setCustomH] = useState('297');
   const [printerName, setPrinterName] = useState('');
   const [scannerProfile, setScannerProfile] = useState('');
-  const [quality, setQuality] = useState('driver');
   const [scannerExe, setScannerExe] = useState('');
   const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
@@ -33,11 +33,13 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const exeInput = useRef<HTMLInputElement>(null);
   const profileInput = useRef<HTMLInputElement>(null);
   const windows = info.platform === 'windows';
-  const scan = windowsScannerEdit(savedDevices ?? {}, scannerExe, scannerProfile, quality);
+  const scan = windowsScannerEdit(savedDevices ?? {}, scannerExe, scannerProfile);
+  const paper: [number, number] = paperPreset === '__custom__'
+    ? [Number(customW), Number(customH)] : info.papers[paperPreset] ?? [0, 0];
+  const calibrationHint = savedDevices ? scanHint(info.platform, savedDevices, paper, info.papers) : '';
   const needsFix = windows && scan.changed && !!(scan.exeError || scan.profileError);
 
   const [marks, setMarks] = useState<MarkOptions>({ wrong: 'circle', hide_correct: false });
-  const [markPreview, setMarkPreview] = useState<MarkPreviewGeometry | null>(null);
   const [calBusy,setCalBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -48,9 +50,9 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   }, [error]);
 
   function restoreScanner(devices: Record<string, string>) {
-    setScannerProfile(devices.scanner_profile ?? '');
+    const profile = devices.scanner_profile ?? '';
+    setScannerProfile(windows ? windowsProfile(profile) : profile);
     setScannerExe(devices.scanner_exe ?? '');
-    setQuality(devices.hanvon_quality === 'software' ? 'software' : 'driver');
     setScanDpi(devices.scan_dpi ?? '300');
     setError(null);
   }
@@ -80,14 +82,6 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     return () => { cancelled = true; };
   }, [open, info.papers]);
 
-  useEffect(() => {
-    if (!open || tab !== 'marks') return;
-    let cancelled=false;
-    api.markPreview(marks).then((res) => { if (!cancelled) setMarkPreview(res.geometry); })
-      .catch((e: unknown) => { if (!cancelled) setError((e as Error).message); });
-    return () => { cancelled=true; };
-  }, [open, tab, marks]);
-
   function toggleItem(key: string) {
     setItems((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
   }
@@ -97,7 +91,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     setError(null);
     try {
       const res = await api.detectDevices();
-      setDetected(res);
+      setDetected(windows ? { ...res, scanners: windowsScanners(res.scanners) } : res);
       if (res.printers.length > 0) {
         setPrinterName(prev => prev || res.printers[0].name);
       }
@@ -292,31 +286,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             )}
           </div>
 
-          {info.platform === 'windows' && (scannerProfile === webScanProfile || scannerProfile === twainProfile) && (
-            <div className="space-y-2 rounded-xl border border-teal-200 bg-teal-50/50 p-4">
-              <label className="block text-sm font-medium text-teal-950">
-                汉王 HW-3125 · 扫描画质
-                <select
-                  className="mt-2 w-full rounded-lg border border-teal-200 bg-white px-3 py-2 text-sm"
-                  value={scannerProfile === twainProfile ? 'driver' : quality}
-                  onChange={(e) => {
-                    if (e.target.value === 'software') setScannerProfile(webScanProfile);
-                    setQuality(e.target.value);
-                  }}
-                >
-                  <option value="driver">汉王 TWAIN 调图（推荐）</option>
-                  <option value="software">纸羽自动增强（不弹窗）</option>
-                </select>
-              </label>
-              {scannerProfile === twainProfile || quality === 'driver' ? (
-                <p className="text-xs leading-5 text-teal-900">
-                  保存后，每批扫描会打开汉王窗口。首次请调好亮度、对比度并在驱动中保存。{driverReference}
-                  每次核对彩色、300 DPI、纸型和单双面，关闭跳过空白页，保留完整纸边。纸羽直接使用驱动图像。
-                </p>
-              ) : (
-                <p className="text-xs leading-5 text-teal-900">纸羽控制单双面，采集 300 DPI 彩色图像并自动增强，同时保留原图。</p>
-              )}
-            </div>
+          {windows && scannerProfile === webScanProfile && (
+            <p className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 text-xs leading-5 text-teal-900">
+              汉王 WebScan 使用输稿器，单份、整叠、补扫与校准均免调图。扫描时请保留完整纸边。
+            </p>
           )}
 
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
@@ -439,7 +412,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                   className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm outline-none focus:border-teal-500 aria-invalid:border-amber-600"
                 />
                 <p id="equipment-profile-help" aria-live="polite" className={scan.profileError ? 'text-amber-900' : ''}>
-                  {scan.profileError || (scannerProfile === webScanProfile || scannerProfile === twainProfile
+                  {scan.profileError || (scannerProfile === webScanProfile
                     ? '汉王 WebScan 请用输稿器，按实际设备选择单面或双面。'
                     : '配置名要与 NAPS2 中保存的名称一致。检测使用已保存的程序，更换程序后请先保存设置再检测。')}
                 </p>
@@ -457,172 +430,13 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           </div>
           </fieldset>
           <DeviceCalibration
+            scanHint={calibrationHint}
             key={JSON.stringify([printerName.trim(), paperPreset, customW, customH])}
             size={paperPreset==='__custom__' ? customW+'x'+customH : info.papers[paperPreset]?.join('x') || ''}
             printer={printerName.trim()} platform={info.platform} scanCapabilities={info.scan_capabilities} setBusy={setCalBusy} />
         </div>
       ) : (
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 items-center gap-4">
-            <div>
-              <label className="mb-1.5 block text-sm font-medium text-slate-700">正确标记样式</label>
-              <div className="flex gap-3">
-                {[
-                  [false, '留痕'],
-                  [true, '不留痕'],
-                ].map(([val, label]) => (
-                  <label
-                    key={String(val)}
-                    className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-2 text-sm ${
-                      marks.hide_correct === val
-                        ? 'border-teal-400 bg-teal-50/70 text-teal-900'
-                        : 'border-slate-200 bg-white text-slate-700'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="correct-trace"
-                      checked={marks.hide_correct === val}
-                      onChange={() => setMarks((m) => ({ ...m, hide_correct: val as boolean }))}
-                      className="accent-[#0D9488]"
-                    />
-                    {label}
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1.5 block text-sm font-medium text-slate-700">错误标记样式</label>
-              <div className="flex gap-3">
-                {[
-                  ['circle', '红圈（○）'],
-                  ['cross', '红叉（×）'],
-                ].map(([val, label]) => (
-                  <label
-                    key={val}
-                    className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-2 text-sm ${
-                      marks.wrong === val
-                        ? 'border-teal-400 bg-teal-50/70 text-teal-900'
-                        : 'border-slate-200 bg-white text-slate-700'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="wrong-style"
-                      checked={marks.wrong === val}
-                      onChange={() => setMarks((m) => ({ ...m, wrong: val as 'circle' | 'cross' }))}
-                      className="accent-[#0D9488]"
-                    />
-                    {label}
-                  </label>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-sm font-medium text-slate-700">正确与半对勾形</label>
-            <select
-              value={marks.tick ?? ''}
-              onChange={(e) =>
-                setMarks((m) => {
-                  const next = { ...m };
-                  if (e.target.value) next.tick = e.target.value;
-                  else delete next.tick;
-                  return next;
-                })
-              }
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
-            >
-              <option value="">沿用原勾形</option>
-              {info.check_styles.map((style) => (
-                <option key={style} value={style}>
-                  {style}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <label className="block text-sm text-slate-700">
-              批注位置
-              <select className="block w-full rounded-lg border p-2" value={marks.placement ?? ''} onChange={e=>setMarks({...marks,placement:e.target.value})}>
-                <option value="">原批注位置</option>
-                <option value="write_br">书写区右下角</option><option value="write_center">书写区中心</option>
-                <option value="question_br">题框右下角</option><option value="question_center">题框中心</option>
-              </select>
-            </label>
-            <label className="block text-sm text-slate-700">
-              基准大小
-              <select className="block w-full rounded-lg border p-2" value={marks.sizing ?? ''} onChange={e=>setMarks({...marks,sizing:e.target.value})}>
-                <option value="">原批注大小</option><option value="fixed">固定 6 × 4.5 mm</option>
-                <option value="write">匹配书写区</option><option value="question">匹配题框</option>
-              </select>
-            </label>
-            <p className="col-span-2 text-xs text-teal-800">保存后同步到本次已批作业和以后打开的作业，保留手动定位。已导出的 PDF 需重新导出。</p>
-            <label className="block text-sm text-slate-700">
-              勾和半对大小（%）
-              <select
-                value={marks.check_pct ?? 100}
-                onChange={(e) => setMarks((m) => ({ ...m, check_pct: Number(e.target.value) }))}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
-              >
-                {Array.from({ length: 56 }, (_, i) => 25 + i * 5).map((v) => (
-                  <option key={v} value={v}>{v}</option>
-                ))}
-              </select>
-            </label>
-            <label className="block text-sm text-slate-700">
-              错题符号大小（%）
-              <select
-                value={marks.wrong_pct ?? 100}
-                onChange={(e) => setMarks((m) => ({ ...m, wrong_pct: Number(e.target.value) }))}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
-              >
-                {Array.from({ length: 56 }, (_, i) => 25 + i * 5).map((v) => (
-                  <option key={v} value={v}>{v}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <p className="text-xs text-slate-500">100% 时错题画圈贴合整个答题框；对勾与错题打叉大小固定、位于答题框右下角。</p>
-          {markPreview && (
-            <svg viewBox="0 0 360 90" className="w-full rounded-xl border border-slate-200 bg-white">
-              {(['correct', 'partial', 'incorrect'] as const).map((key) => {
-                const item = markPreview[key];
-                return (
-                  <g key={key}>
-                    {item.outline && (
-                      <rect
-                        x={item.outline[0]} y={item.outline[1]}
-                        width={item.outline[2] - item.outline[0]} height={item.outline[3] - item.outline[1]}
-                        fill="none" stroke="#cbd5e1" strokeDasharray="3,2"
-                      />
-                    )}
-                    {item.hide ? (
-                      <text x={item.center} y={30} textAnchor="middle" fontSize="12" fill="#334155">不留痕</text>
-                    ) : item.strokes.map((stroke, i) => {
-                      if (stroke[0] === 'ellipse') {
-                        return <ellipse key={i} cx={stroke[1]} cy={stroke[2]} rx={stroke[3]} ry={stroke[4]}
-                          fill="none" stroke="#dc2626" strokeWidth="2" />;
-                      }
-                      if (stroke[0] === 'line') {
-                        return <line key={i} x1={stroke[1]} y1={stroke[2]} x2={stroke[3]} y2={stroke[4]}
-                          stroke="#dc2626" strokeWidth="2" strokeLinecap="round" />;
-                      }
-                      return <polyline key={i} points={stroke[1].map(([x, y]) => `${x},${y}`).join(' ')}
-                        fill="none" stroke="#dc2626" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />;
-                    })}
-                    <text x={item.center} y={74} textAnchor="middle" fontSize="12" fill="#334155">
-                      {{ correct: '正确', partial: '半对', incorrect: '错误' }[key]}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          )}
-          <p className="text-xs text-slate-500">已导出的 PDF 不会改变，请重新导出。若正确题不留痕，套印时请关闭打印机的「跳过空白页」。</p>
-        </div>
+        <MarkStyleEditor marks={marks} setMarks={setMarks} checkStyles={info.check_styles} />
       )}
     </Modal>
   );

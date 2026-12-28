@@ -14,6 +14,8 @@ def physical_scan(page,paper):
         raise ValueError('纸张尺寸无效')
     size=page.get('pdf_mm')
     if size and (len(size)!=2 or any(abs(a-b)>1.5 for a,b in zip(size,paper))):
+        if page.get('scan_px') and len(size)==2:
+            raise ValueError(f'扫描图为 {size[0]:g}×{size[1]:g} mm，未能确认 {paper[0]:g}×{paper[1]:g} mm 纸边。请检查纸型和进纸方向，保留四边。')
         raise ValueError(f'实物扫描 PDF 必须是完整 {paper[0]:g}×{paper[1]:g} mm 纸面；不要裁白边或选 A4')
     a=decode(page);h,w=a.shape[:2]
     verified_scan=(page.get('scan_policy') in ('normal','fit') and page.get('scan_px')==[w,h]

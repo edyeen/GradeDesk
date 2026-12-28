@@ -33,7 +33,8 @@ def relocate_pending(run,questions,templates,paper,rebuild=False,prepared=False)
         index=int(side)-1
         if not 0<=index<len(templates):continue
         blank=templates[index]
-        if blank.get('paper_reference')!='physical_blank_v093' or needs_paper_frame(blank,paper):continue
+        if (blank.get('student_card_template') or blank.get('paper_reference')!='physical_blank_v093'
+                or needs_paper_frame(blank,paper)):continue
         aligned=run.get('review_pages',{}).get(side)
         if not aligned or reg.get('mode')=='ai_local':continue
         rows=[r for r in run['results'] if r['page']==index+1 and r['id'] in qs]

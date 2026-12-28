@@ -64,6 +64,7 @@ def load_project(path, *, review_notice=None):
         restore_review_edits(path, project, on_conflict=review_notice)
         from core.app_state import invalidate_print_jobs
         from core.layout import enforce_run_review_holds
+        from core.review_position import restore_reliable_positions
         subs = project.get('submissions', ())
         for run in project.get('runs', ()):
             if isinstance(run, dict) and not run.get('comparison_only'):
@@ -73,6 +74,7 @@ def load_project(path, *, review_notice=None):
                         bool(r.get('reviewed')),
                         bool(r.get('incomplete_review_hold')),
                         r.get('mark_box'),
+                        bool(r.get('position_pending') or r.get('geometry_review')),
                     )
                     for r in run.get('results', ())
                     if isinstance(r, dict) and r.get('id')
@@ -81,6 +83,8 @@ def load_project(path, *, review_notice=None):
                     from core.card_judge import restore_verified_cards
                     restore_verified_cards(run,project['questions'],(project.get('settings') or {}).get('paper'))
                 enforce_run_review_holds(run)
+                if run.get('revision') == project['revision']:
+                    restore_reliable_positions(run, project['questions'], (project.get('settings') or {}).get('paper'))
                 changed_faces = set()
                 for r in run.get('results', ()):
                     if not isinstance(r, dict) or not r.get('id'):
@@ -90,6 +94,7 @@ def load_project(path, *, review_notice=None):
                         bool(r.get('reviewed')),
                         bool(r.get('incomplete_review_hold')),
                         r.get('mark_box'),
+                        bool(r.get('position_pending') or r.get('geometry_review')),
                     )
                     if before_sigs.get(r['id']) != after_sig and r.get('page') is not None:
                         changed_faces.add(int(r['page']))
@@ -105,7 +110,7 @@ def load_project(path, *, review_notice=None):
                         faces=changed_faces,
                         batch_ids={sub_bid} if sub_bid else None,
                         revision=run.get('revision'),
-                        reason='项目加载校验发现待人工终审题目，旧打印记录已过期',
+                        reason='项目加载校验发现判分或批注状态变化，旧打印记录已过期',
                     )
         return project
 

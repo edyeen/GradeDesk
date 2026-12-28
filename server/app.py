@@ -4,14 +4,14 @@ from pathlib import Path
 import secrets
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from core.app_log import (
     build_diagnostic_report,
@@ -104,6 +104,7 @@ class PickPathBody(BaseModel):
 
 
 class SetupImportBody(BaseModel):
+    hanvon_batch_driver: StrictBool = False
     scan: bool=False
     duplex: bool=False
     scan_mode: str | None = None
@@ -115,9 +116,12 @@ class SetupImportBody(BaseModel):
     physical: bool = False
     answer_key: bool = False
     teacher_demo: bool = False
+    card_paper: Literal['blank', 'student'] | None = None
 
 
 class StackImportBody(BaseModel):
+    hanvon_batch_driver: StrictBool = False
+    auto_card_side: StrictBool = False
     source: str = 'scan'
     import_id: str | None = None
     paths: list[str] | None = None
@@ -138,6 +142,8 @@ class SetupOptionsBody(BaseModel):
 
 
 class AnalyzeBody(BaseModel):
+    card_retry: str | None = None
+    layout_token: str | None = None
     instructions: str | None = None
     teacher_answers: bool | None = None
     student_answer_source: bool | None = None
@@ -148,6 +154,7 @@ class BulkConfirmBody(BaseModel):
 
 
 class PendingImportBody(BaseModel):
+    hanvon_batch_driver: StrictBool = False
     name: str | None = None
     class_id: str | None = None
     booklet_pages: str | None = None
@@ -208,6 +215,13 @@ class PairingChangesBody(BaseModel):
 class AutoPairBody(BaseModel):
     online: bool = False
     refresh_unlocked: bool = False
+
+
+class ScanGradeBody(BaseModel):
+    mode: str
+    name: str = ''
+    class_id: str = ''
+    confirmed: StrictBool = False
 
 
 class GradeBatchBody(BaseModel):
@@ -407,6 +421,9 @@ def create_app(
         except OSError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    def _scan_run(scan_id,fn):
+        return _run(lambda: wf.run_scan_request(scan_id,fn))
+
     @app.get('/api/health')
     def health():
         return {'ok': True, 'service': 'gradedesk-core'}
@@ -589,6 +606,10 @@ def create_app(
     def clear_model_settings():
         return _run(lambda: session.clear_model_settings())
 
+    @app.put('/api/settings/models/analyze')
+    def select_analyze_model(payload: dict[str, Any]):
+        return _run(lambda: session.select_analyze_model(payload))
+
     @app.post('/api/settings/models/preview')
     def preview_model_settings(payload: dict[str, Any]):
         return _run(lambda: session.preview_model_settings(payload))
@@ -602,8 +623,8 @@ def create_app(
         return _run(lambda: session.discover_models(payload))
 
     @app.post('/api/settings/device-sheet')
-    def device_sheet(body: DeviceSheetBody):
-        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts,body.scan_mode))
+    def device_sheet(body: DeviceSheetBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts,body.scan_mode))
 
     @app.get('/api/subjects')
     def get_subjects():
@@ -659,16 +680,20 @@ def create_app(
     _media_headers = {'Cache-Control': 'no-store, no-cache, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0'}
 
     @app.get('/api/media/{kind}/{index}')
-    def media_page(kind: str, index: int):
+    def media_page(kind: str, index: int, thumbnail: bool = False):
         if kind in ('pending_front', 'pending_back'):
             raw, media_type = _run(lambda: wf.read_extra_media(session, kind, index))
+            if thumbnail:
+                raw, media_type = _run(lambda: wf.scan_thumbnail(raw))
         else:
             raw, media_type = _run(lambda: session.page_image(kind, index))
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/submission/{sub_index}/{page_index}')
-    def media_submission_page(sub_index: int, page_index: int):
+    def media_submission_page(sub_index: int, page_index: int, thumbnail: bool = False):
         raw, media_type = _run(lambda: wf.read_extra_media(session, 'submission', sub_index, page_index))
+        if thumbnail:
+            raw, media_type = _run(lambda: wf.scan_thumbnail(raw))
         return Response(content=raw, media_type=media_type, headers=_media_headers)
 
     @app.get('/api/media/review/{run_index}/{side}')
@@ -679,17 +704,21 @@ def create_app(
     # ── Step 1: Setup & Analyze ──
 
     @app.get('/api/scan/status')
-    def scan_status():
+    def scan_status(scan_id: str | None = None):
         with session._lock:
             event=getattr(session,'scan_stop',None)
-            return {'active':bool(event),'message':getattr(session,'scan_message','') or ''}
+            active=event is not None and scan_id==getattr(event,'scan_id',None)
+            stopping=active and event.is_set()
+            message='已请求停止，请等滚轮停止。正在等待驱动响应…' if stopping else getattr(session,'scan_message','')
+            return {'active':active,'stopping':stopping,'message':message if active else ''}
 
     @app.post('/api/scan/stop')
-    def stop_scan():
+    def stop_scan(scan_id: str | None = None):
         with session._lock:
             event=getattr(session,'scan_stop',None)
-            if event:event.set()
-            return {'active':bool(event)}
+            active=event is not None and scan_id==getattr(event,'scan_id',None)
+            if active:event.set()
+            return {'active':active}
 
     @app.post('/api/setup/template')
     def template_save(body: dict):
@@ -700,15 +729,17 @@ def create_app(
         return wf.get_setup_state(session)
 
     @app.post('/api/setup/import')
-    def setup_import(body: SetupImportBody):
-        return _run(lambda: wf.import_setup_files(
+    def setup_import(body: SetupImportBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: wf.import_setup_files(
             session,
             kind=body.kind,
             paths=body.paths,
             teacher_reference=body.teacher_reference, append=body.append,
             student_answer_source=body.student_answer_source,
             physical=body.physical,
-            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
+            teacher_demo=body.teacher_demo,answer_key=body.answer_key,card_paper=body.card_paper,
+            hanvon_batch_driver=body.hanvon_batch_driver,
+            scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
         ))
 
     @app.post('/api/mobile/start')
@@ -729,11 +760,12 @@ def create_app(
         return {'ok': True}
 
     @app.post('/api/setup/import-stack')
-    def setup_import_stack(body: StackImportBody):
-        return _run(lambda: wf.import_stack(
+    def setup_import_stack(body: StackImportBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: wf.import_stack(
             session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
             duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
-            import_id=body.import_id,
+            import_id=body.import_id, hanvon_batch_driver=body.hanvon_batch_driver,
+            auto_card_side=body.auto_card_side,
         ))
 
     @app.get('/api/setup/import-stack/{import_id}')
@@ -765,6 +797,7 @@ def create_app(
     def setup_analyze(body: AnalyzeBody):
         return _run(lambda: wf.start_analyze_task(
             session, tasks,
+            card_retry=body.card_retry, layout_token=body.layout_token,
             instructions=body.instructions,
             teacher_answers=body.teacher_answers, student_answer_source=body.student_answer_source,
         ))
@@ -795,6 +828,29 @@ def create_app(
     def questions_batch_edit(payload: dict[str, Any]):
         return _run(lambda: wf.edit_question_batch(session, payload))
 
+    @app.post('/api/questions/confirm-card-numbers')
+    def questions_confirm_card_numbers(payload: dict[str, Any]):
+        return _run(lambda: wf.confirm_card_numbers(session, payload.get('layout_token')))
+
+    @app.post('/api/questions/redetect-card')
+    def questions_redetect_card(payload: dict[str, Any]):
+        return _run(lambda: wf.redetect_card(session, payload.get('layout_token')))
+
+    @app.post('/api/questions/ai-layout/preview')
+    def preview_card_layout(payload: dict[str, Any]):
+        from server import card_ai
+        return _run(lambda: card_ai.preview(session, payload.get('layout_token')))
+
+    @app.post('/api/questions/ai-layout')
+    def propose_card_layout(payload: dict[str, Any]):
+        from server import card_ai
+        return _run(lambda: card_ai.start(session, tasks, payload))
+
+    @app.post('/api/questions/ai-layout/apply')
+    def apply_card_layout(payload: dict[str, Any]):
+        from server import card_ai
+        return _run(lambda: card_ai.apply_selected(session, payload))
+
     @app.post('/api/questions/approve-layout')
     def questions_approve_layout():
         return _run(lambda: wf.approve_question_layout(session))
@@ -806,9 +862,10 @@ def create_app(
         return wf.get_batches_state(session)
 
     @app.post('/api/batches/pending/import')
-    def batches_pending_import(body: PendingImportBody):
-        return _run(lambda: wf.import_pending_pages(
+    def batches_pending_import(body: PendingImportBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: wf.import_pending_pages(
             session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,scan_mode=body.scan_mode,
+            hanvon_batch_driver=body.hanvon_batch_driver,
             name=body.name, class_id=body.class_id, booklet_pages=body.booklet_pages,
         ))
 
@@ -837,9 +894,9 @@ def create_app(
         return _run(lambda: wf.set_batch_classroom(session, batch_id, body.class_id))
 
     @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan')
-    def preview_rescan(batch_id: str, sub_index: int, body: RescanBody):
+    def preview_rescan(batch_id: str, sub_index: int, body: RescanBody, scan_id: str | None = None):
         from server import rescan
-        return _run(lambda: rescan.preview(session, batch_id, sub_index, body.sheet_id,
+        return _scan_run(scan_id,lambda: rescan.preview(session, batch_id, sub_index, body.sheet_id,
                                            body.side, body.paths, body.scan_mode))
 
     @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan/confirm')
@@ -874,6 +931,12 @@ def create_app(
             online=body.online,
             refresh_unlocked=body.refresh_unlocked,
         ))
+
+    @app.post('/api/batches/scan-grade')
+    def scan_and_grade(body: ScanGradeBody):
+        from server.scan_grade import start
+        return _run(lambda: start(session,tasks,mode=body.mode,name=body.name,
+                                  class_id=body.class_id,confirmed=body.confirmed))
 
     @app.post('/api/batches/{batch_id}/grade')
     def batches_grade(batch_id: str, body: GradeBatchBody):

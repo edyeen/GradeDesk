@@ -32,7 +32,7 @@ ANSWER_PROMPT += (
 )
 GRADE_PROMPT += (
  '英语表达按本题规则区分内容与语法。内容达标但有明确语法错误且规则给半对时，'
- '返回 partial，另附 meaning_correct=true 和 grammar_error（逐字引用出错的原答片段），'
+ '返回 partial，另附 meaning_correct=true 和 grammar_error（逐字引用出错的原答片段，保留完整单词和错误词尾），'
  '在理由中解释具体错误。不要把合理短答、同义句、风格差异判作语法错误。'
  '答非所问、核心意思错误不能据此给半对。'
 )
@@ -357,7 +357,23 @@ def _call_model_network(config,prompt,pages):
  return record['output'],record
 
 _HALF = r'(?:半对|半分|一半分|部分分|0\.5分)'
-_GRAMMAR_HALF = r'语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[，,]*(?:给|判|计|算|得)?' + _HALF
+_ZH_AWARD = r'(?:给|给予|给出|判|计|算|得|打|评|允许|接受|可给|可判)(?:为)?'
+_GRAMMAR_HALF = (r'(?<!忽略)(?<!无视)语法(?:有|出现)?(?:错误|错|问题)(?:时|的)?[，,:]*(?:则)?'
+                 rf'(?:{_ZH_AWARD})?' + _HALF)
+_EN_PARTIAL = r'\b(?:allow|give|award|accept) partial credit\b'
+_EN_GRAMMAR_ERROR = (r'(?:(?:a|an|the|some|any) )?(?:minor )?'
+                     r'(?:(?:grammar|grammatical) (?:errors?|mistakes?|issues?)|'
+                     r'(?:incorrect|poor|wrong) grammar|grammar is (?:incorrect|wrong))\b')
+# The error must be the condition for the award. A separate instruction to
+# check or ignore grammar does not change a content-only scoring rule.
+_EN_GRAMMAR_HALF = (
+ r'(?:^|\b(?:for|if|when|but|with|despite|has|have|contains?|makes?|are|is|of) )'
+ rf'{_EN_GRAMMAR_ERROR}\s*[,:-]?\s*(?:then )?(?:please )?{_EN_PARTIAL}'
+ rf'|{_EN_PARTIAL} (?:for|with|in case of) {_EN_GRAMMAR_ERROR}'
+ rf'|{_EN_PARTIAL} (?:if|when) '
+ r'(?:(?:the )?(?:meaning|content|answer|response) is (?:correct|clear) but )?'
+ r'(?:(?:(?:the (?:answer|response)|it) )?(?:has|contains) |there (?:is|are) )?'
+ rf'{_EN_GRAMMAR_ERROR}')
 
 def _scoring_text(q, field):
  import unicodedata
@@ -377,42 +393,60 @@ def allows_partial(q):
                    r'(?:老师|教师|人工).{0,8}(?:决定|确定|裁定|判断|核对|复核|确认|处理|裁决|把握)', compact)
       or re.search(_HALF + r'(?:吗|么|呢|需|待|由|仅供)', compact)
       or re.search(_HALF + r'(?:不适用|不允许|不予采用|禁止|不可|无效)', compact)
-      or re.search(r'\b(?:no|not|never|without|deny|disallow)\b[^.;!?]*\bpartial credit\b', text)
+      or re.search(r"\b(?:no|not|never|without|deny|disallow|cannot|(?:do|should|must|ca)n['’]t)\b"
+                   r'[^.;!?]*\bpartial credit\b', text)
       or re.search(r'\bpartial credit (?:is )?(?:not|forbidden|disallowed)\b', text)):
    return False
  # Older projects store the explicit conditional grammar rule beside the key.
  if re.search(_GRAMMAR_HALF, answer.replace(' ', '')):
   return True
- return bool(re.search(r'(?:给|给予|给出|判|计|算|得|打|评|允许|接受|可给|可判)(?:为)?' + _HALF,
-                       rubric.replace(' ', ''))
-             or re.search(r'\b(?:allow|give|award|accept) partial credit\b', rubric))
+ return bool(re.search(_ZH_AWARD + _HALF, rubric.replace(' ', ''))
+             or re.search(_EN_PARTIAL, rubric))
+
+def grammar_half_rule(q):
+ """Identify grammar deductions without granting permission for half credit."""
+ import re
+ kind=q.get('type','')
+ if (not re.search(r'造句|问答|简答|中译英|翻译|开放|写作|作文|表达|仿写|改写|translation|short[ -]answer|open.ended|essay|writing',kind,re.I)
+     or re.search(r'选择|判断|拼写|词形|英译中|英译汉',kind)):
+  return False
+ for field in ('rubric','answer'):
+  text=_scoring_text(q,field)
+  if re.search(_GRAMMAR_HALF,text.replace(' ','')) or re.search(_EN_GRAMMAR_HALF,text):
+   return True
+ return False
+
+def has_grammar_evidence(reading,score):
+ """逐字引用本次转录的完整词，不能靠省掉错误词尾让改正后的答案匹配。"""
+ import re
+ error=score.get('grammar_error')
+ text=reading.get('transcription')
+ if (score.get('meaning_correct') is not True or not isinstance(error,str) or not isinstance(text,str)
+     or reading.get('uncertain') or reading.get('is_blank') or not re.search('[a-zA-Z]',error)):
+  return False
+ quote=error.strip()
+ return quote in text and bool(re.search(r'(?<![A-Za-z])'+re.escape(quote)+r'(?![A-Za-z])',text))
 
 def apply_rubric(q,reading,score):
  """Apply a confirmed grammar rule only to an evidenced English response."""
- import re
  verdict=score['verdict']
- if verdict=='partial' and not allows_partial(q):
+ if verdict not in DECIDED:
+  return score
+ allowed=allows_partial(q)
+ if verdict=='partial' and not allowed:
   pending=dict(score,verdict='needs_review',reason='判为半对但评分规则未允许，请教师确认')
   pending.pop('score_ratio',None)
   return pending
- if (verdict not in DECIDED or not q.get('confirmed') or q.get('needs_context')
-     or reading.get('uncertain') or reading.get('is_blank') or not allows_partial(q)):
+ if not allowed or not grammar_half_rule(q):
   return score
- kind=q.get('type','')
- error=score.get('grammar_error')
- if (not re.search(r'造句|问答|简答|中译英|翻译|开放|写作|作文|表达|仿写|改写|translation|short answer|open.ended',kind,re.I)
-     or re.search(r'选择|判断|拼写|词形|英译中|英译汉',kind)
-     or not any(re.search(_GRAMMAR_HALF,_scoring_text(q,field).replace(' ','')) for field in ('rubric','answer'))):
-  return score
- if (score.get('meaning_correct') is not True or not isinstance(error,str)
-     or not re.search('[a-zA-Z]',error) or error.strip() not in (reading.get('transcription') or '')):
+ if not q.get('confirmed') or q.get('needs_context') or not has_grammar_evidence(reading,score):
   if verdict=='partial':
    pending=dict(score,verdict='needs_review',reason='语法半对缺少内容达标依据或原答错误片段，请核对。')
    pending.pop('score_ratio',None)
    return pending
   return score
  return dict(score,verdict='partial',score_ratio=.5,
-             reason='内容达标，原答「'+error.strip()+'」有语法错误，按规则给半对。'+score['reason'])
+             reason='内容达标，原答「'+score['grammar_error'].strip()+'」有语法错误，按规则给半对。'+score['reason'])
 
 def grade(config,questions,pages,record_callback=lambda r:None):
  from core.choices import choice_verdict
@@ -460,7 +494,7 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
   pg=doc.new_page(width=width*mm,height=height*mm)
   if backgrounds:
    bg=backgrounds[i]
-   pg.insert_image(pg.rect,stream=bytes(bg) if isinstance(bg,(bytes,bytearray)) else pdf_image_bytes(bg))
+   pg.insert_image(pg.rect,stream=bytes(bg) if isinstance(bg,(bytes,bytearray)) else pdf_image_bytes(bg),keep_proportion=False)
   shape=pg.new_shape()
   for r in results:
    if r['page']!=pno:continue

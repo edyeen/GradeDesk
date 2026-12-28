@@ -10,9 +10,15 @@ from core.image_store import cached_rgb
 from core.layout import output_issue
 
 
-def _compact_jpeg(page):
+def _compact_jpeg(page, paper=None, projection=None):
     buf=io.BytesIO()
-    cached_rgb(page).save(buf,format='JPEG',quality=88,optimize=False)
+    if projection is not None:
+        from PIL import Image
+        from core.paper_view import paper_pixels
+        image=Image.fromarray(paper_pixels(page,paper,projection))
+    else:
+        image=cached_rgb(page)
+    image.save(buf,format='JPEG',quality=88,optimize=False)
     return buf.getvalue()
 
 
@@ -30,6 +36,8 @@ def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numb
     items=sheets(project,bid,numbers,current)
     runs={}
     if annotated:
+        from core.paper_view import PaperViews
+        views=PaperViews(project,paper)
         if current is not None:
             if current.get('revision')!=project.get('revision'):
                 raise ValueError('答案已变更，请先重新批改')
@@ -68,7 +76,11 @@ def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numb
                     raise ValueError(f"{name}第 {side} 面有 {len(pending)} 道题待核对（{label}，{reason}）。"
                                      "请到第 4 步核对，或先导出不带批注的原卷。")
                 from core.marks import output_rows
-                draw_overlay_pages(doc,output_rows(rows,project,marks,paper,run=run),[side],*paper,backgrounds=[_compact_jpeg(page)],marks=marks)
+                projection=(run['_paper_planes'].get(str(side)) if '_paper_planes' in run
+                            else views.plane(run,side))
+                draw_overlay_pages(doc,output_rows(rows,project,marks,paper,run=run),[side],*paper,
+                                   backgrounds=[_compact_jpeg(page,paper,projection)],
+                                   projection=projection,marks=marks)
         if not len(doc):raise ValueError('没有可导出的作业')
         with tempfile.NamedTemporaryFile(dir=path.parent,delete=False,suffix='.pdf') as f:
             temp=Path(f.name)

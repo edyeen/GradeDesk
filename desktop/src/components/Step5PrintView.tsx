@@ -16,7 +16,7 @@ import { api, pickFolder, pickOpenFile, pickSaveFile } from '../api';
 import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
 import { ReportPreviewModal } from './ReportPreviewModal';
-import { readReportPage, type ReportPage } from '../reportPreview';
+import { choiceNotice, readReportPage, type ReportPage } from '../reportPreview';
 
 interface Step5PrintViewProps {
   activeBatchId: string;
@@ -91,7 +91,9 @@ export function Step5PrintView({
   const [fixedOrigin, setFixedOrigin] = useState(false);
   const [cropSide, setCropSide] = useState<number | null>(null);
   const [edges, setEdges] = useState(['', '', '', '']);
-  const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {label: string}) | null>(null);
+  const [proof, setProof] = useState<(Awaited<ReturnType<typeof api.firstSheetProof>> & {
+    label: string; offset?: [number, number];
+  }) | null>(null);
   const [zoom, setZoom] = useState(false);
 
 
@@ -316,7 +318,8 @@ export function Step5PrintView({
         setReportPage({ ...readReportPage(res.detail), source: reportSource });
         return;
       }
-      onNotify(action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`);
+      const message = action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`;
+      onNotify([message, choiceNotice(res.detail)].filter(Boolean).join(' · '));
     });
   }
 
@@ -387,7 +390,7 @@ export function Step5PrintView({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-base font-bold text-slate-900">5 · 打印、导出与讲评</h1>
+          <h1 className="text-base font-bold text-slate-900">5 · 打印与讲评</h1>
           {data && data.batches.length > 0 && (
             <select
               value={batchId}
@@ -480,51 +483,7 @@ export function Step5PrintView({
 
       {/* Main Cards Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {/* Card 1: Digital PDF Export */}
-        <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div>
-            <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
-              <FileText className="h-4 w-4 text-teal-600" />
-              导出电子作业 PDF（带原卷）
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              适合电脑查看、发给家长或白纸重印。请勿把带原卷 PDF 套印到学生原纸上。
-            </p>
-            <div className="mt-4">
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                纸张编号范围（留空导出整批，单份填 3，多份填 1,3-5）
-              </label>
-              <input
-                type="text"
-                value={numbers}
-                onChange={(e) => setNumbers(e.target.value)}
-                placeholder="留空导出全部有效试卷"
-                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-teal-500"
-              />
-            </div>
-          </div>
-          <div className="mt-5 flex flex-wrap gap-2.5">
-            <button
-              type="button"
-              disabled={busy || loading || !batchId}
-              onClick={() => void handleExportDigital(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
-            >
-              <Download className="h-4 w-4" />
-              导出原卷 + 红笔批注
-            </button>
-            <button
-              type="button"
-              disabled={busy || loading || !batchId}
-              onClick={() => void handleExportDigital(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            >
-              导出纯扫描原卷
-            </button>
-          </div>
-        </div>
-
-        {/* Card 2: Overlay Printing on Original Papers */}
+        {/* 原纸套印 */}
         <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div>
             <div className="flex items-center justify-between">
@@ -537,7 +496,7 @@ export function Step5PrintView({
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              首次使用此纸型请到「设备与纸张」校准，正反面共用。请在复印件上按实际大小试印一张。
+              首次使用请校准纸型，按实际大小试印一张。
             </p>
             {data && (
               <fieldset disabled={busy} className="mt-3 space-y-2 text-xs text-slate-700">
@@ -676,7 +635,7 @@ export function Step5PrintView({
                         裁边补偿
                       </button>
                       <span className="text-slate-600">
-                        {face.student_scan ? '已按学生原卷逐张定位，请先试印首张。' : '缩印请重新定位。扫描裁边时须实测四边，无法确定请保留全边重扫。只调整所选原纸的这一面。'}
+                        {face.master_note || (face.student_scan ? '已按学生原卷逐张定位。' : '手动调整仅作用于所选原纸的这一面。')}
                       </span>
                     </div>
                     <div className="mt-2.5 flex flex-wrap gap-2">
@@ -719,10 +678,8 @@ export function Step5PrintView({
             </div>
           </div>
         </div>
-      </div>
 
-      {/* Card 3: Class Report, Scorecard & Learning Archive */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {/* 讲评与统计 */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
             <Award className="h-4 w-4 text-teal-600" />
@@ -769,7 +726,7 @@ export function Step5PrintView({
               印逐题正确率
             </label>
             <label className="flex items-center gap-1.5">
-              <input type="checkbox" checked={repChoices} onChange={e=>setRepChoices(e.target.checked)} className="accent-teal-600"/>在每个选项前印选择人数
+              <input type="checkbox" checked={repChoices} onChange={e=>setRepChoices(e.target.checked)} className="accent-teal-600"/>在选项前或上方印人数
             </label>
             <label className="flex items-center gap-1.5">
               <input type="checkbox" checked={repAttendance} onChange={e=>setRepAttendance(e.target.checked)} className="accent-teal-600"/>印未交名单
@@ -833,6 +790,50 @@ export function Step5PrintView({
           </div>
         </div>
 
+        {/* 带原卷的电子版 */}
+        <div className="flex flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+          <div>
+            <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
+              <FileText className="h-4 w-4 text-teal-600" />
+              导出电子作业 PDF（带原卷）
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              带原卷，仅供查看或白纸打印。
+            </p>
+            <div className="mt-4">
+              <label className="mb-1 block text-xs font-medium text-slate-600">
+                纸张编号范围（留空导出整批，单份填 3，多份填 1,3-5）
+              </label>
+              <input
+                type="text"
+                value={numbers}
+                onChange={(e) => setNumbers(e.target.value)}
+                placeholder="留空导出全部有效试卷"
+                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-teal-500"
+              />
+            </div>
+          </div>
+          <div className="mt-5 flex flex-wrap gap-2.5">
+            <button
+              type="button"
+              disabled={busy || loading || !batchId}
+              onClick={() => void handleExportDigital(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <Download className="h-4 w-4" />
+              导出原卷 + 红笔批注
+            </button>
+            <button
+              type="button"
+              disabled={busy || loading || !batchId}
+              onClick={() => void handleExportDigital(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              导出纯扫描原卷
+            </button>
+          </div>
+        </div>
+
         {/* Archive & Print Job History */}
         <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div>
@@ -845,7 +846,7 @@ export function Step5PrintView({
                 type="button"
                 disabled={busy || !activeBatch?.classroom}
                 onClick={() => setArchiveOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
               >
                 <Archive className="h-3.5 w-3.5" />
                 归档到班级学情库
@@ -998,14 +999,15 @@ export function Step5PrintView({
       </Modal>
       <Modal open={!!proof} widthClass="max-w-5xl" onClose={() => setProof(null)}
         title={`首张叠图校版 · 原纸 ${proof?.sheet_no} · ${proof?.label}`}
-        subtitle="检查红色笔画是否压住邻题，尤其注意两侧和页脚。叠图无法验证裁边方向或走纸偏差，仍需用复印件按 100% 试印。">
+        subtitle="红色笔画显示预计印在原纸上的位置。请检查两侧和页脚是否压住邻题，再用复印件按 100% 试印，核对裁边方向和走纸偏差。">
         {proof && <>
           <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
             <button className="rounded border px-3 py-1 text-teal-800" onClick={() => setZoom(!zoom)}>{zoom ? '适应宽度' : '放大查看'}</button>
-            <span>{proof.calibrated ? '红色笔画含打印机校准偏移' : '未应用打印机校准'}</span>
+            {proof.offset?.some(v => v !== 0) && <span>已计入本面微调 X {proof.offset[0]} / Y {proof.offset[1]} mm</span>}
+            <span>{proof.calibrated ? '打印机校准补偿仅用于套印 PDF 和打印' : '未应用打印机校准'}</span>
             {proof.crop_mm && <span>左 / 上 / 右 / 下补偿 {proof.crop_mm.map(v => +v.toFixed(2)).join(' / ')} mm</span>}
           </div>
-          <div className="overflow-x-auto border"><img alt="本面实际输出笔画叠加扫描原卷"
+          <div className="overflow-x-auto border"><img alt="原卷上预期的批注位置"
             className={zoom ? 'w-[200%] max-w-none' : 'w-full'} src={'data:image/png;base64,' + proof.image} /></div>
         </>}
       </Modal>

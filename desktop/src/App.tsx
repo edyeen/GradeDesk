@@ -144,6 +144,8 @@ export default function App() {
     setBusy(true);
     try {
       const next = await api.newProject(discardUnsaved);
+      setActiveBatchId('');
+      setOpenSequence(seq => seq + 1);
       setConflict(null);
       setState(next);
       setView(0);
@@ -551,6 +553,8 @@ export default function App() {
             />
           ) : view === 0 ? (
             <Step1SetupView
+              key={openSequence}
+              onNewProject={handleNewProject}
               backend={backend}
               info={info}
               state={state}

@@ -38,7 +38,7 @@ def anchored_read(q,rect,peers,evidence,scan,ref,candidate):
     return own
 
 def both_exclude(first,second,q):
-    from core.spelling import spelling_spec,clear_spelling_read,spelling_similarity,certainly_wrong
+    from core.spelling import adjacent_printed_word_issue,spelling_spec,clear_spelling_read,spelling_similarity,certainly_wrong
     from core.auto_review import final_locations_disagree
     spec=spelling_spec(q)
     if not spec or not spec[0] or final_locations_disagree(first,second):return False
@@ -46,6 +46,7 @@ def both_exclude(first,second,q):
     for row in (first,second):
         text=row.get('transcription') or ''
         if (row.get('verdict') not in ('incorrect','needs_review') or not clear_spelling_read(row)
+            or adjacent_printed_word_issue(q,text,keys,case)
             or any(row.get(k) for k in ('geometry_review','position_pending','local_transcription_rejected','teacher_verdict'))
             or not valid_box(row.get('answer_bbox')) or not valid_box(row.get('mark_box'))
             or len(text.split())>max(len(k.split()) for k in keys)

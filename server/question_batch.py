@@ -29,8 +29,12 @@ def synced_row(preview, run, row, question):
         if row.get('manual_mark') and not valid_box(row.get('mark_box')):
             raise ValueError(f"题目 {question['id']} 的手动批注位置无效，请先核对。")
         updated.pop('corner_target', None)
+        card = bool(question.get('omr_boxes'))
+        if card and not (row.get('manual_mark') or row.get('teacher_position')):
+            updated.pop('mark_box', None)
         corner_marks(preview, run, [updated])
-        if not valid_box(updated.get('corner_target')):
+        # 涂卡的圈、勾以实涂格为准，不能要求存在普通书写框右下角的坐标。
+        if not valid_box(updated.get('mark_box' if card else 'corner_target')):
             raise ValueError('新书写框无法映射到原纸，请检查位置。尚未修改任何批注。')
         updated['mark_region_version'] = version + 1
     for key in ('verdict_region_version', 'transcription_region_version'):
@@ -102,14 +106,13 @@ def _prepare(project, payload):
     new_qs = [moved.get(q['id'], q) for q in qs]
     latest = {run['submission']: i for i, run in enumerate(project.get('runs', ()))
               if run.get('revision') == project['revision'] and not run.get('comparison_only')}
-    preview = project.copy()
+    preview = dict(project, questions=new_qs)
     changes = []
     for i in latest.values():
         run = project['runs'][i]
         for j, row in enumerate(run['results']):
             if row['id'] in moved:
                 q = moved[row['id']]
-                preview['questions'] = [q]
                 changes.append((i, j, row, synced_row(preview, run, row, q)))
     return new_qs, changes
 

@@ -1,10 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
+import { usesWebScan } from './hanvon.ts';
 import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   BackendConfig,
   BatchImportClassesResponse,
   BatchImportPreviewResponse,
+  AnalyzeModel,
   BatchesState,
+  CardPaper,
+  CardLayoutPreview,
   ClassLearningSummary,
   Classroom,
   DeviceDetection,
@@ -39,10 +43,13 @@ let cachedConfig: BackendConfig | null = null;
 
 export type ScanMode = 'flatbed' | 'feeder' | 'feeder_duplex';
 
+const scanQuery = (id?: string) => id ? '?scan_id=' + encodeURIComponent(id) : '';
+
 /** A named NAPS2 profile can keep its own source by omitting scan_mode. */
 export function singleScanSources(platform: SystemInfo['platform'], profile?: string) {
   const sources: { label: string; mode?: ScanMode }[] = [];
-  const hanvon = platform === 'windows' && (!profile || profile.startsWith('汉王 HW-3125（'));
+  const hanvon = platform === 'windows' && (profile === '汉王 HW-3125（直连）' ||
+    usesWebScan(platform, { scanner_profile: profile ?? '' }));
   if (platform === 'windows' && profile && !hanvon && !/^(twain|wia|mac-ic):/.test(profile)) {
     sources.push({ label: '按 NAPS2 配置' });
   }
@@ -150,10 +157,12 @@ export function mediaUrl(
   kind: 'blank' | 'context' | 'pending_front' | 'pending_back',
   index: number,
   cacheBust?: number | string,
+  thumbnail = false,
 ): string {
   const params = new URLSearchParams();
   if (config.token) params.set('token', config.token);
   if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  if (thumbnail) params.set('thumbnail', 'true');
   const qs = params.toString();
   return `${config.url}/api/media/${kind}/${index}${qs ? `?${qs}` : ''}`;
 }
@@ -298,6 +307,8 @@ export const api = {
     }),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),
+  selectAnalyzeModel: (choice: AnalyzeModel | { reset: true }) =>
+    request<WorkspaceState>('/api/settings/models/analyze', { method: 'PUT', body: JSON.stringify(choice) }),
   saveModelSettings: (fields: Partial<ModelFields>, hub?: ModelHubConfig) =>
     request<ModelSettings>('/api/settings/models', {
       method: 'PUT',
@@ -358,10 +369,11 @@ export const api = {
 
   // Step 1
   getSetupState: () => request<SetupState>('/api/setup/state'),
-  stopScan: () => request<{active:boolean}>('/api/scan/stop', {method:'POST'}),
-  scanStatus: () => request<{active:boolean; message:string}>('/api/scan/status'),
+  stopScan: (id:string) => request<{active:boolean}>('/api/scan/stop' + scanQuery(id), {method:'POST'}),
+  scanStatus: (id:string) => request<{active:boolean; message:string}>('/api/scan/status' + scanQuery(id)),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
+    hanvon_batch_driver?: false;
     scan?: boolean; duplex?: boolean; scan_mode?: ScanMode;
     append?: boolean;
     kind: 'blank' | 'context';
@@ -370,33 +382,53 @@ export const api = {
     student_answer_source?: boolean;
     physical?: boolean;
     answer_key?: boolean; teacher_demo?: boolean;
-  }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+    card_paper?: CardPaper;
+  }, scanId?:string) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import' + scanQuery(scanId), { method: 'POST', body: JSON.stringify(body) }),
   pdfImportStatus: (id: string, cancel = false) =>
     request<{ message: string; cancellable: boolean }>(
       '/api/setup/import-stack/' + encodeURIComponent(id) + (cancel ? '/cancel' : ''),
       cancel ? { method: 'POST' } : {},
     ),
   importStack: (body: {
+    hanvon_batch_driver?: false;
+    auto_card_side?: true;
     import_id?: string;
     source: 'scan' | 'pdf' | 'photos' | 'mobile';
     paths?: string[];
     scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex';
     duplex?: boolean;
-    answer_source?: 'teacher' | 'student' | 'blank';
+    answer_source?: 'teacher' | 'student' | 'blank' | 'student_card';
     name?: string; class_id?: string;
-  }) => request<{ teacher_pages: number; count: number; feed_warnings: string[]; setup: SetupState; state: WorkspaceState }>(
-    '/api/setup/import-stack', { method: 'POST', body: JSON.stringify(body) }),
+  }, scanId?:string) => request<{ teacher_pages: number; count: number; feed_warnings: string[]; setup: SetupState; state: WorkspaceState }>(
+    '/api/setup/import-stack' + scanQuery(scanId), { method: 'POST', body: JSON.stringify(body) }),
   deleteSetupPage: (kind: 'blank' | 'context', index: number) =>
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
   rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}/rotate`, { method: 'POST' }),
   updateSetupOptions: (body: { card_mode?:boolean; pasted?:string; teacher_answers?: boolean; student_answer_source?: boolean; instructions?: string; paper?: [number, number] | string }) =>
     request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/options', { method: 'PUT', body: JSON.stringify(body) }),
-  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean; student_answer_source?: boolean }) =>
+  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean; student_answer_source?: boolean;
+    card_retry?: 'solve' | 'locate_solve'; layout_token?: string }) =>
     request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 2
   getQuestions: () => request<QuestionsState>('/api/questions'),
+  confirmCardNumbers: (body: { layout_token: string }) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/confirm-card-numbers', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  redetectCard: (body: { layout_token: string }) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/redetect-card', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  previewCardLayout: (body: { layout_token: string }) =>
+    request<CardLayoutPreview>('/api/questions/ai-layout/preview', { method: 'POST', body: JSON.stringify(body) }),
+  startCardLayout: (body: { layout_token: string; preview_id: string; consent: true }) =>
+    request<TaskSnapshot>('/api/questions/ai-layout', { method: 'POST', body: JSON.stringify(body) }),
+  applyCardLayout: (body: { layout_token: string; proposal_id: string; ids: string[]; types?: Record<string,string> }) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/ai-layout/apply', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
   editQuestionBatch: (body: { layout_token: string } & (
     | { action: 'move'; page: number; ids: string[]; dx: number; dy: number; sync_marks_only: boolean }
     | { action: 'delete'; page: number; ids: string[]; confirm_delete: true }
@@ -443,8 +475,8 @@ export const api = {
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
-  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }) =>
-    request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import', {
+  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; hanvon_batch_driver?:false; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }, scanId?:string) =>
+    request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import' + scanQuery(scanId), {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -470,8 +502,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ class_id }),
     }),
-  previewRescan: (batchId: string, index: number, body: {sheet_id: string; side: number; paths: string[]; scan_mode?: ScanMode}) =>
-    request<{token: string; images: string[]}>(`/api/batches/${batchId}/submissions/${index}/rescan`,
+  previewRescan: (batchId: string, index: number, body: {sheet_id: string; side: number; paths: string[]; scan_mode?: ScanMode}, scanId?:string) =>
+    request<{token: string; images: string[]}>(`/api/batches/${batchId}/submissions/${index}/rescan` + scanQuery(scanId),
       {method: 'POST', body: JSON.stringify(body)}),
   confirmRescan: (batchId: string, index: number, token: string) =>
     request<{batches: BatchesState; state: WorkspaceState; backup: string}>(`/api/batches/${batchId}/submissions/${index}/rescan/confirm`,
@@ -488,6 +520,8 @@ export const api = {
     }),
   startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
     request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
+  startScanGrade: (body: { mode: 'fast' | 'precise'; name: string; class_id: string; confirmed: true }) =>
+    request<TaskSnapshot>('/api/batches/scan-grade', { method: 'POST', body: JSON.stringify(body) }),
   startGradeBatch: (
     batchId: string,
     body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string },
@@ -575,8 +609,9 @@ export const api = {
     measured=false,
     shifts?:[number,number,number,number]|null,
     scan_mode?:'flatbed'|'feeder',
+    scanId?:string,
   ) =>
-    request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
+    request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet' + scanQuery(scanId), {
       method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
   paperSetup: (action: string, side: number, batch_id: string, path?: string | null, crop_mm?: number[], numbers?: string, fixed_origin = false) =>

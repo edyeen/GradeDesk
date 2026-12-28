@@ -25,6 +25,28 @@ from core import theme
 from core.app_state import new_assignment_path, working_class_index
 from core.project_store import clear_draft,has_content,project_id,write_project,clear_review_edits,write_review_edits,review_file_signature
 
+
+def classic_output_rows(rows, project, options, paper, run):
+    """旧界面仅展开自动涂卡的绘制副本。普通题和手调框仍由原绘图器处理。"""
+    from core.marks import output_rows
+    from core.omr_marks import automatic
+    cards={q['id']:q for q in project.get('questions',()) if q.get('omr_boxes')}
+    if not cards:return rows
+    result=[]
+    for row in rows:
+        if '_display_box' not in row and automatic(row,cards.get(row['id'])):
+            result.extend(output_rows([row], project, options, paper, run=run))
+        else:
+            result.append(row)
+    return result
+
+
+def _classic_plan(project, bid, plan, options, paper):
+    runs=latest_runs(project,bid)
+    return [dict(item,marks=options,rows=classic_output_rows(
+        item['rows'],project,options,paper,runs[item['submission']])) for item in plan]
+
+
 class Workflow:
     def settings(self):return self.project.setdefault('settings',{'paper':[195,270],'printer_offset':[0,0],'batch_offsets':{}})
     def device_settings(self,settings=None):
@@ -142,11 +164,10 @@ class Workflow:
         from core.hanvon_stack import HANVON_PROFILE
         from core.hanvon_webscan import PROFILE,DRIVER_UI,probe
         form=dialog_ui.form(w)
-        ttk.Label(form,text='汉王 WebScan 默认使用 TWAIN 调图，直连需 NAPS2。选择彩色 300 DPI，关闭跳过空白页。',wraplength=690).pack(pady=12)
+        ttk.Label(form,text='汉王 WebScan 使用免窗口扫描，纸羽自动增强并保留原图。直连需 NAPS2。选择彩色 300 DPI，关闭跳过空白页。',wraplength=690).pack(pady=12)
         ttk.Entry(form,textvariable=exe,width=90).pack();ttk.Button(form,text='选择 NAPS2.Console.exe',command=lambda:exe.set(filedialog.askopenfilename(parent=w,filetypes=[('程序','*.exe')]) or exe.get())).pack()
-        ttk.Label(form,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(form,textvariable=profile,values=[HANVON_PROFILE,PROFILE,DRIVER_UI,'GradeDesk'],width=45).pack()
-        software=tk.BooleanVar(value=s.get('hanvon_quality')=='software')
-        ttk.Checkbutton(form,text='WebScan 试用通道改用纸羽自动增强（不弹驱动窗口）',variable=software).pack()
+        if profile.get()==DRIVER_UI:profile.set(PROFILE)
+        ttk.Label(form,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(form,textvariable=profile,values=[HANVON_PROFILE,PROFILE,'GradeDesk'],width=45).pack()
         def check_service(repair=False):
             from core.hanvon_webscan import repair_listener
             if repair and not messagebox.askokcancel('修复汉王连接','请确认已停止进纸，且其他程序没有在使用扫描仪。将重启没有活动连接的汉王后台，不会进纸。',parent=w):return
@@ -177,7 +198,7 @@ class Workflow:
             elif not Path(executable).is_file() or not config:
                 messagebox.showerror('扫描设备配置','请选择有效的 NAPS2.Console.exe，并填写扫描配置名称。',parent=w)
                 return
-            try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config,hanvon_quality='software' if software.get() else 'driver'))
+            try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config,hanvon_quality='software' if config in (PROFILE,DRIVER_UI) else s.get('hanvon_quality','driver')))
             except OSError as exc:messagebox.showerror('无法保存到本机',str(exc),parent=w);return
             self.status.set('已保存本机扫描连接，新项目将沿用。');close()
         foot=dialog_ui.action_bar(w)
@@ -1372,8 +1393,10 @@ class Workflow:
         if run.get('coordinate_space')!='template':messagebox.showinfo('更新结果','旧版使用扫描坐标，请用本版本重新批改。');return
         try:
             frame=print_frames(self.project,bid,side).get(sub.get('id'))
-            sheet_projection(self.project['blank'][side-1],run,sub,side,self.paper_size(),
-                             self.project.get('card_mode'),frame)
+            from core.paper_view import PaperViews
+            if PaperViews(self.project,self.paper_size()).plane(run,side) is None:
+                sheet_projection(self.project['blank'][side-1],run,sub,side,self.paper_size(),
+                                 self.project.get('card_mode'),frame)
         except ValueError as e:messagebox.showerror('请核对套印定位',str(e));return
         active=[i for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid and not s.get('excluded')]
         if not active:return
@@ -1580,7 +1603,10 @@ class Workflow:
             self.worker(job,done)
         except Exception as e:messagebox.showerror('暂不能整批导出',str(e))
     def write_batch_face(self,bid,side,plan,folder):
+        if not plan:raise ValueError('没有可输出的作业。')
         paper=self.paper_size();xy=offset_for(self.project,bid,side)
+        options=plan[0].get('marks') or mark_options(getattr(self,'mark_options',None))
+        plan=_classic_plan(self.project,bid,plan,options,paper)
         correction=saved_calibration(self.device_settings(),side,paper)
         signature=build_print_signature(plan,side,paper,xy,correction)
         output=write_face_pdf(plan,side,paper,xy,Path(folder),correction)
@@ -1603,17 +1629,19 @@ class Workflow:
         # Read Tk state here. Only the background worker builds the expensive plan.
         reverse=self._reverse_face(side)
         options=mark_options(getattr(self,'mark_options',None))
-        return lambda:self._build_face(bid,side,reverse,False,options)
+        paper=self.paper_size()
+        return lambda:self._build_face(bid,side,reverse,False,options,paper)
 
     def _face_plan(self,bid,side,require_calibration=True):
         return self._build_face(bid,side,self._reverse_face(side),require_calibration,
-                                mark_options(getattr(self,'mark_options',None)))
+                                mark_options(getattr(self,'mark_options',None)),self.paper_size())
 
-    def _build_face(self,bid,side,reverse,require_calibration,options):
+    def _build_face(self,bid,side,reverse,require_calibration,options,paper=None):
         plan=print_plan(self.project,bid,side,reverse,require_calibration)
-        printable=[dict(item,marks=options) for item in plan if not self.project['submissions'][item['submission']].get('teacher_scored')]
+        printable=[item for item in plan if not self.project['submissions'][item['submission']].get('teacher_scored')]
         if not printable:raise ValueError('本批全部是教师已批卷，无需套印。')
-        return printable
+        paper=paper or self.project.get('settings',{}).get('paper',[195,270])
+        return _classic_plan(self.project,bid,printable,options,paper)
 
     def class_scores(self,mode):
         if self.locked():return
@@ -2237,7 +2265,7 @@ class Workflow:
         for var,label in zip(show,('打印标准答案','打印每题正确率','打印平均分与成绩分布')):
             ttk.Checkbutton(checks,text=label,variable=var).pack(side='left',padx=(0,14))
         ttk.Checkbutton(checks,text='附未交名单',variable=show_attendance).pack(side='left')
-        ttk.Checkbutton(body,text='在每个选项前打印选择人数（例如 3人 A）',variable=show_choices).pack(anchor='w')
+        ttk.Checkbutton(body,text='在选项前或上方印人数',variable=show_choices).pack(anchor='w')
         colors=ttk.Frame(body);colors.pack(fill='x',pady=8)
         def pick(var,swatch):
             _,value=colorchooser.askcolor(color=var.get(),parent=win,title='选择打印颜色')
@@ -2307,7 +2335,7 @@ class Workflow:
                 def ready(detail):
                     if not win.winfo_exists():return
                     summary=f'{detail["pages"]} 页 · '+(f'{detail["appendix"]} 道题的部分内容在附表。' if detail['appendix'] else '没有附表。')
-                    if detail.get('choice_fallback'):summary+=f" {detail['choice_fallback']} 道题无可靠选项位置，人数见附表。"
+                    if detail.get('choice_skipped'):summary+=f" {detail['choice_skipped']} 道题没有合适的选项标注位置，已略过人数。"
                     if detail['paper']:summary+=f' 原卷纸型：{detail["paper"][0]:g} × {detail["paper"][1]:g} mm。'
                     result.set(('已提交到打印机。' if mode=='print' else '已生成。')+summary)
                     if mode=='preview':

@@ -64,7 +64,13 @@ export interface HubStageConfig {
   vision?: VisionPref;
 }
 
+export interface AnalyzeModel {
+  vendor: string;
+  model: string;
+}
+
 export interface ModelHubConfig {
+  analyze_override?: AnalyzeModel;
   version: number;
   enabled: boolean;
   preset: RoutingPresetId;
@@ -91,6 +97,9 @@ export interface RouteSummary {
   active_vendor_name: string;
   preset: string;
   analyze_label: string;
+  analyze_default_label?: string;
+  analyze_override?: AnalyzeModel | null;
+  analyze_choices?: (AnalyzeModel & { label: string })[];
   fast_label: string;
   precise_label: string;
   heterogeneous: boolean;
@@ -119,7 +128,7 @@ export interface ModelDiscoverResult {
 
 export interface SystemInfo {
   platform: 'macos' | 'windows' | 'linux';
-  scan_capabilities: { flatbed: boolean; feeder: boolean; feeder_duplex: boolean };
+  scan_capabilities: { flatbed: boolean; feeder: boolean; feeder_duplex: boolean; scan_grade?: boolean };
   app_name: string;
   version: string;
   steps: string[];
@@ -380,11 +389,14 @@ export interface TaskSnapshot<T = Record<string, unknown>> {
 
 // ── Step 1 ──
 
+export type CardPaper = 'blank' | 'student';
+
 export interface SetupPageMeta {
   index: number;
   name: string;
   pdf_mm: [number, number] | null;
   answer_key: boolean; teacher_demo?: boolean;
+  card_paper?: CardPaper | null;
   answer_mode: string | null;
   paper_reference: boolean;
   teacher_layout: string | null;
@@ -404,6 +416,12 @@ export interface SubjectSettings {
 }
 
 export interface SetupState { card_mode?:boolean;
+  student_card_template?: boolean;
+  card_scan_warning?: string;
+  card_question_count?: number;
+  can_redetect_card?: boolean;
+  can_repair_card?: boolean;
+  retry_answers?: number;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
   teacher_answers: boolean;
@@ -422,6 +440,9 @@ export type NormBox = [number, number, number, number];
 
 export interface QuestionItem {
   id: string;
+  card_number_pending?: boolean;
+  card_number_note?: string;
+  card_number_source?: string;
   omr_boxes?: NormBox[];
   group?: string;
   page: number;
@@ -457,6 +478,31 @@ export interface QuestionsState {
   confirmed_count: number;
 }
 
+export interface CardLayoutPreview {
+  images: string[];
+  host?: string;
+  model?: string;
+  preview_id: string;
+}
+
+export interface CardLayoutChange {
+  question_type?: string;
+  id: string;
+  page: number;
+  kind: 'number' | 'box' | 'add';
+  before: string;
+  after: string;
+  write_box: NormBox;
+  number_bbox?: NormBox;
+  omr_boxes?: NormBox[];
+}
+
+export interface CardLayoutProposal {
+  proposal_id: string;
+  changes: CardLayoutChange[];
+  skipped_count: number;
+}
+
 // ── Step 3 ──
 
 export interface PendingRow {
@@ -477,6 +523,8 @@ export interface PendingScanState {
 }
 
 export interface SubmissionSummary {
+  paper_check?: boolean;
+  paper_warning?: string;
   sheet_id?: string;
   index: number;
   sheet_no: number;
@@ -517,6 +565,7 @@ export interface BatchesState {
 
 export interface ReviewRunSummary {
   run_version: string;
+  paper_warning?: string;
   run_index: number;
   submission: number;
   sheet_no: number;
@@ -551,8 +600,9 @@ export interface ReviewItem {
   output_issue: boolean;
   position_pending: boolean;
   geometry_review: boolean;
+  can_keep_grade?: boolean;
   geometry_note: string;
-  symbol?: {box: NormBox; paper: number[]; paths: number[][][]; circle: boolean} | null;
+  symbol?: {box: NormBox; boxes?: NormBox[]; paper: number[]; paths: number[][][]; circle: boolean} | null;
   mark_box: NormBox | null;
   check_style: string;
   reading_summary: string;
@@ -604,6 +654,7 @@ export interface ReviewRunDetail {
 
 export interface PrintFaceStatus {
   student_scan?: boolean;
+  master_note?: string;
   side: number;
   label: string;
   ready: boolean;

@@ -5,8 +5,8 @@ import time
 
 
 class ScanStopped(Exception):
-    def __init__(self):
-        super().__init__('本次扫描已取消，未导入这次的页面。请等进纸停止后整理整叠再扫。')
+    def __init__(self, message=None):
+        super().__init__(message or '本次扫描已取消，未导入这次的页面。请等进纸停止后整理整叠再扫。')
 
 
 def check(cancel):

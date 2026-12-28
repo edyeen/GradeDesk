@@ -2,6 +2,7 @@
 import re
 from core.choices import single_letter
 from core.marks import DECIDED, init_mark, valid_box
+from core.review_position import FINAL_POSITION_NOTE, restore_final_position_conflict
 
 MULTI_NOTE='此题印刷稿含多个答题位，但未能唯一对应答案；请核对各空'
 STALE_AUTO_LAYOUT_NOTES=frozenset((
@@ -149,7 +150,7 @@ def restore_saved_empty_answers(run,questions,templates,paper):
         spelling_blanks=[]
         plain_blanks=[]
         for r in run.get('results',()):
-            if r.get('page')!=page or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark','revision_state')):
+            if r.get('page')!=page or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark','revision_state','final_source_conflict')):
                 continue
             q=byid.get(r['id'],{})
             if not reliable_question(q) or q.get('auto_layout_note') or q.get('native_multi_review'):
@@ -218,7 +219,7 @@ def restore_saved_rewrite_locations(run,questions,templates,paper):
 
     # 1. Relaxed agreement for saved location-disagreement-only holds where text & verdict agreed.
     for r in run.get('results',()):
-        if (r.get('mapping_note')!='两遍对保留答案的定位范围不一致，请确认最终作答的落点'
+        if (r.get('mapping_note')!=FINAL_POSITION_NOTE or r.get('final_source_conflict')
                 or r.get('verdict') not in DECIDED or r.get('uncertain') or r.get('position_pending')
                 or not valid_box(r.get('mark_box'))
                 or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark','other_choice_box'))):
@@ -249,7 +250,7 @@ def restore_saved_rewrite_locations(run,questions,templates,paper):
                     and r.get('verdict') in DECIDED and not r.get('uncertain') and not r.get('is_blank')
                     and (r.get('transcription') or '').strip()
                     and not any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark',
-                                                   'other_choice_box','crop_suspect','source_location_conflict'))]
+                                                   'other_choice_box','crop_suspect','source_location_conflict','final_source_conflict'))]
         if not candidates:continue
         peers=[q for q in questions if q.get('page')==page]
         try:ref,scan=decode(reference),decode(aligned)
@@ -313,7 +314,7 @@ def restore_guarded_choice(row,q,first,audit,peers,evidence,scan,ref,paper):
     if not (row.get('other_choice_box') or row.get('crop_suspect')):
         return False
     if any(row.get(k) for k in ('teacher_verdict','reviewed','model_request_failed',
-                                'revision_state','source_location_conflict','is_blank')):
+                                'revision_state','source_location_conflict','final_source_conflict','is_blank')):
         return False
     if audit.get('state')=='conflict':return False
     letter=single_letter(row.get('transcription'))
@@ -437,6 +438,7 @@ def repair_saved_review(project):
         for r in run.get('results',[]):
             if not r.get('check_style'):
                 init_mark(r);styles+=1
+            if restore_final_position_conflict(run,r):continue
             if r.get('transcription') and r.get('ink_state')=='no_ink' and r.get('geometry_review'):
                 old='本地未见有效墨迹，请结合学生作答确认'
                 if old in (r.get('mapping_note') or ''):
@@ -471,6 +473,7 @@ def repair_saved_review(project):
         from core.layout import place_mark
         for r in run.get('results',[]):
             q=byid.get(r['id'],{})
+            if r.get('final_source_conflict'):continue
             # Clear stale geometry_review / replaced flags on confirmed blank incorrect rows.
             if (r.get('is_blank') and r.get('verdict')=='incorrect'
                     and not any(r.get(k) for k in ('teacher_verdict','manual_mark','other_choice_box'))
@@ -521,7 +524,7 @@ def local_retry_candidates(run,questions):
     audited=run.get('dual_review',{}).get('items',{})
     return [r for r in run.get('results',()) if review_issue(r) and has_choice_rubric(byid.get(r['id'],{}))
             and single_letter(r.get('transcription')) and not any(r.get(k) for k in
-            ('tf_status','reviewed','teacher_verdict','teacher_transcription','manual_mark','revision_state','other_choice_box','source_location_conflict','model_request_failed'))
+            ('tf_status','reviewed','teacher_verdict','teacher_transcription','manual_mark','revision_state','other_choice_box','source_location_conflict','final_source_conflict','model_request_failed'))
             and audited.get(r['id'],{}).get('state')!='conflict'
             and not row_incomplete_review_reason(run,r)]
 

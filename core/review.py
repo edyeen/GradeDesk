@@ -12,6 +12,7 @@ from core.layout import place_mark, review_issue, output_issue, approve_clear, c
 from core.batching import reanchor, offset_for, latest_runs, corner_marks
 from core.view_zoom import bind_navigation, bounded_zoom, page_raster_size, resize_centered, viewport
 from core.reposition import rebuild_printed_layout,relocate_pending,repair_run_preview
+from core.review_position import confirm_final_position, hold_final_position
 
 
 from core.marks import base_mark_box, display_mark_box, symbol_box
@@ -335,6 +336,7 @@ class ReviewPane(ttk.Frame):
 
     def _auto_place_fallback(self,row):
         """Place a clean default mark in the best available anchor when position_pending."""
+        if row.get('final_source_conflict'):return False
         project=getattr(self.app,'project',None) or {}
         q=next((item for item in project.get('questions',()) if item.get('id')==row.get('id')),{})
         if needs_comparison_position(row,q):
@@ -357,7 +359,8 @@ class ReviewPane(ttk.Frame):
             row['verdict']=target_verdict
             ReviewPane._auto_place_fallback(self,row)
         self._apply_verdict(row,target_verdict,'' if is_blank else row.get('transcription',''),is_blank)
-        if hasattr(self.app,'project'):corner_marks(self.app.project,run,[row])
+        if hasattr(self.app,'project') and not row.get('final_source_conflict'):
+            corner_marks(self.app.project,run,[row])
         return commit_review_edit(self,run,row,before,rollback=True)
 
     def confirm_card_position(self,run,row):
@@ -367,6 +370,7 @@ class ReviewPane(ttk.Frame):
             if not ReviewPane._auto_place_fallback(self,row):
                 return False
         row.update(reviewed=True,geometry_review=False,position_pending=False)
+        confirm_final_position(row)
         return commit_review_edit(self,run,row,before,rollback=True)
 
     def place_card_position(self,run,row,x,y):
@@ -642,23 +646,34 @@ class ReviewPane(ttk.Frame):
             if row is not None:
                 self.draw_mark(row,ox,oy)
 
-    def _visible_mark_box(self,r,options=None):
+    def _visible_mark_boxes(self,r,options=None):
         opts=display_marks(self) if options is None else options
         app=getattr(self,'app',None)
         paper=app.paper_size() if hasattr(app,'paper_size') else (195,270)
-        return base_mark_box(r['mark_box'],r['verdict'],opts,paper,manual_size=bool(r.get('manual_cross_size')))
+        project=getattr(app,'project',None)
+        questions=project.get('questions',()) if isinstance(project,dict) else ()
+        q=next((q for q in questions if q.get('id')==r.get('id')),None)
+        if q and q.get('omr_boxes'):
+            from core.omr_marks import automatic, mark_boxes
+            if automatic(r,q):
+                cells=mark_boxes(r,q,paper,run=getattr(self,'run',None),questions=questions)
+                if cells:
+                    return [base_mark_box(b,r['verdict'],opts,paper) for b in cells]
+        return [base_mark_box(r['mark_box'],r['verdict'],opts,paper,manual_size=bool(r.get('manual_cross_size')))]
 
     def draw_mark(self,r,ox,oy):
         tag=f'mark_{id(r)}'
         self.can.delete(tag)
         if r.get('position_pending') or not valid_box(r.get('mark_box')):
             return
+        options=display_marks(self)
+        boxes=ReviewPane._visible_mark_boxes(self,r,options)
+        for i,box in enumerate(boxes):
+            ReviewPane._draw_symbol(self,r,ox,oy,options,tag,box,i,len(boxes))
+
+    def _draw_symbol(self,r,ox,oy,options,tag,norm_base,index,count):
         tags=('review_mark',tag)
         ink_tags=(*tags,tag+'_ink')
-        options=display_marks(self)
-        app=getattr(self,'app',None)
-        paper=app.paper_size() if hasattr(app,'paper_size') else (195,270)
-        norm_base=base_mark_box(r['mark_box'],r['verdict'],options,paper,manual_size=bool(r.get('manual_cross_size')))
         norm_sym=symbol_box(norm_base,r['verdict'],options)
         base_box=review_mark_pixels(norm_base,self.w,self.h,ox,oy)
         box=review_mark_pixels(norm_sym,self.w,self.h,ox,oy)
@@ -684,8 +699,10 @@ class ReviewPane(ttk.Frame):
         if r is self.selected:
             box=base_box
             self.can.create_rectangle(*box,outline=theme.SELECTION,dash=(3,2),width=1.5,tags=(*tags,tag+'_outline'))
-            x,y=box[2:]
-            self.can.create_rectangle(x-5,y-5,x+5,y+5,fill=theme.SELECTION,outline='white',tags=(*tags,tag+'_handle'))
+            if index:return
+            if count==1:
+                x,y=box[2:]
+                self.can.create_rectangle(x-5,y-5,x+5,y+5,fill=theme.SELECTION,outline='white',tags=(*tags,tag+'_handle'))
             symbol={'correct':'✓','partial':'✓/ 半对','needs_review':'?'}.get(r['verdict'],wrong_symbol(options))
             self.can.create_text(box[0],max(10,box[1]-10),text=f"{r['label']} [{symbol}]",
                                  anchor='w',fill=theme.SELECTION,font=('',9,'bold'),tags=(*tags,tag+'_label'))
@@ -745,6 +762,8 @@ class ReviewPane(ttk.Frame):
         hint='点「确认位置」或直接点正确/错误一步完成，可先拖动微调' if r.get('geometry_review') and r['verdict']!='needs_review' else '可直接拖动批注，点正确/错误一步完成'
         if r.get('position_pending'):
             hint='已有判分：在卷面点一下保留的答案即可一步完成' if r['verdict'] in DECIDED else '请在卷面点击这题的作答位置（或直接点「未作答」）'
+        elif valid_box(r.get('mark_box')) and len(ReviewPane._visible_mark_boxes(self,r))>1:
+            hint='本题按实涂选项逐个标注，点任一标记可选中整题，不能单独拖动'
         self.info.set(f"第 {r['label']} 题 · {v_text} · {issue_label(r)}\n{hint}")
         q = next((q for q in self.app.project['questions'] if q['id'] == r['id']), {})
         self.details.set(
@@ -761,6 +780,7 @@ class ReviewPane(ttk.Frame):
 
     def _place_point_mark(self,r,x,y):
         r['mark_box'] = [max(.003, x - .02), max(.003, y - .013), min(.997, x + .02), min(.997, y + .013)]
+        confirm_final_position(r)
         r['position_pending'] = False
         r['geometry_review'] = False
         r['manual_mark'] = True
@@ -796,8 +816,9 @@ class ReviewPane(ttk.Frame):
                     self.advance_if_needed()
             return
         if self.selected and valid_box(self.selected.get('mark_box')):
-            vb = ReviewPane._visible_mark_box(self,self.selected)
-            if abs(x - vb[2]) * self.w < 12 and abs(y - vb[3]) * self.h < 12:
+            boxes = ReviewPane._visible_mark_boxes(self,self.selected)
+            vb = boxes[0]
+            if len(boxes)==1 and abs(x - vb[2]) * self.w < 12 and abs(y - vb[3]) * self.h < 12:
                 self.drag_before=review_snapshot(self,self.selected)
                 self.drag = ('resize', x, y, vb.copy())
                 return
@@ -806,12 +827,17 @@ class ReviewPane(ttk.Frame):
         for r in self.rows():
             if r.get('position_pending') or not valid_box(r.get('mark_box')):
                 continue
-            vb=ReviewPane._visible_mark_box(self,r,opts)
-            if vb[0] - .01 <= x <= vb[2] + .01 and vb[1] - .008 <= y <= vb[3] + .008:
-                hits.append((r, vb))
+            boxes=ReviewPane._visible_mark_boxes(self,r,opts)
+            for vb in boxes:
+                if vb[0] - .01 <= x <= vb[2] + .01 and vb[1] - .008 <= y <= vb[3] + .008:
+                    hits.append((r, vb, len(boxes)))
         if hits:
-            r, _ = min(hits, key=lambda item: (item[1][2] - item[1][0]) * (item[1][3] - item[1][1]))
+            r, _, count = min(hits, key=lambda item: (item[1][2] - item[1][0]) * (item[1][3] - item[1][1]))
             self.select(r)
+            # 多个自动标记共用一条成绩，不能把任意一格拖成全题唯一的手调框。
+            if count>1:
+                self.drag=None
+                return
             self.drag_before=review_snapshot(self,r)
             self.drag = ('move', x, y, r['mark_box'].copy())
 
@@ -861,6 +887,7 @@ class ReviewPane(ttk.Frame):
                     self.adjusted_position=row if before[1] else None
                     self.draw(marks=(row,))
                 return
+            confirm_final_position(row)
             self.draw(marks=(row,))
             commit_review_edit(self,getattr(self,'run',None),row,before)
 
@@ -904,6 +931,9 @@ class ReviewPane(ttk.Frame):
         r['teacher_verdict'] = True
         r.pop('auto_approved', None)
         r['reason'] = '教师已核对原卷并确认判分'
+        if r.get('final_source_conflict'):
+            hold_final_position(r)
+            return True
         if was_blank and not is_blank and not adjusted:
             # A number circle is not evidence for where an answer was written.
             answer=next((b for b in (r.get('final_answer_bbox'),r.get('ink_bbox'),r.get('answer_bbox'))
@@ -969,6 +999,7 @@ class ReviewPane(ttk.Frame):
         if not ReviewPane._can_confirm_position(r):return
         before=review_snapshot(self,r)
         r.update(reviewed=True,geometry_review=False)
+        confirm_final_position(r)
         r.pop('auto_approved', None)
         self.adjusted_position = None
         self.select(r)
@@ -991,6 +1022,7 @@ class ReviewPane(ttk.Frame):
         r = self.selected
         b = r['mark_box']
         if not valid_box(b):return
+        if len(ReviewPane._visible_mark_boxes(self,r))>1:return
         cx = (b[0] + b[2]) / 2
         cy = (b[1] + b[3]) / 2
         if r['verdict'] in CHECK_VERDICTS:

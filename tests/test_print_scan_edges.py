@@ -225,21 +225,29 @@ class ScanEdgeTests(unittest.TestCase):
             write_project(path, p)
             self.check_points(print_plan(load_project(path), 'b', 2, require_calibration=False)[0]['projection'])
 
-    def test_proof_uses_selected_scan_and_output_calibration_without_printing(self):
+    def test_proof_uses_selected_scan_and_crop_without_printer_command_shift(self):
         from server.session import WorkspaceSession
         from server.review_print_ops import first_sheet_proof
         with tempfile.TemporaryDirectory() as folder:
             session = WorkspaceSession(folder)
             p = session.project = project([0,0,0,0], [3,0,0,0])
             match_student_sheets(p, 'b', 1, PAPER, numbers='2', crop_mm=[3,0,0,0])
-            with patch('server.review_print_ops.saved_calibration', return_value=[2,0,2,0]), \
+            with patch('server.review_print_ops.saved_calibration', return_value=[2,3,2,3]), \
                     patch('server.review_print_ops.print_pdf') as printer:
                 proof = first_sheet_proof(session, 'b', 1, '', True)
                 printer.assert_not_called()
             self.assertEqual(proof['sheet_no'], 2)
+            self.assertTrue(proof['calibrated'])
             self.assertEqual(proof['crop_mm'], [3,0,0,0])
             self.assertFalse(p.get('print_jobs'))
             rgb = cv2.imdecode(np.frombuffer(base64.b64decode(proof['image']), np.uint8), cv2.IMREAD_COLOR)
             ys,xs = np.where((rgb[:,:,2] > 220) & (rgb[:,:,1] < 80))
-            self.assertAlmostEqual(xs.mean()/rgb.shape[1]*195, 3+18.9-2, delta=.5)
+            self.assertAlmostEqual(xs.mean()/rgb.shape[1]*195, 3+18.9, delta=.5)
             self.assertAlmostEqual(ys.mean()/rgb.shape[0]*270, 135, delta=.5)
+
+    def test_proof_checks_command_bounds_even_when_paper_position_is_inside(self):
+        from core.print_output import proof_png
+        p = project([0,0,0,0])
+        item = print_plan(p,'b',1,require_calibration=False)[0]
+        with self.assertRaisesRegex(ValueError,'超出纸面'):
+            proof_png(item,1,PAPER,[0,0],[24,0,24,0],[0]*4)

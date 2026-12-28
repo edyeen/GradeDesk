@@ -37,6 +37,10 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None):
     from core.marks import CHECK_VERDICTS, valid_box
 
     new_verdict = row.get('verdict')
+    if (question or {}).get('omr_boxes') and new_verdict in DECIDED:
+        from core.omr_marks import place
+        place(row, question, paper, run=run)
+        return
     if new_verdict not in DECIDED or row.get('is_blank'):
         return
     if row.get('manual_mark') or row.get('teacher_position'):
@@ -118,7 +122,7 @@ def reconcile_teacher_transcription(row, question, paper, *, run=None, model_tra
                 row.pop('score_ratio', None)
                 row.pop('model_request_failed', None)
                 reshape_mark_for_verdict(row, old_verdict, q, paper, run=run)
-                if not valid_box(row.get('mark_box')) and row.get('coordinate_space') == 'template' and valid_box(q.get('write_box')):
+                if not q.get('omr_boxes') and not valid_box(row.get('mark_box')) and row.get('coordinate_space') == 'template' and valid_box(q.get('write_box')):
                     _place_teacher_mark(row, q, paper, run)
                 if not review_issue(row) and valid_box(row.get('mark_box')):
                     row['reviewed'] = True
@@ -390,6 +394,8 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                         row['mark_region_version'] = saved['mark_region_version']
                     if saved.get('teacher_position'):
                         row['teacher_position'] = True
+                    if saved.get('manual_omr_size'):
+                        row['manual_omr_size'] = True
                     if saved.get('check_style'):
                         row['check_style'] = saved['check_style']
                     if saved.get('verdict') != row.get('verdict'):

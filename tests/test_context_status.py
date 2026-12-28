@@ -208,12 +208,14 @@ class ContextStatusTests(unittest.TestCase):
 
     def test_demo_answers_remain_pending(self):
         from core.demo_answers import read_demo
-        q, = validate(question(needs_context=None))
+        rows = validate(question(needs_context=None), question(label='2', answer='', needs_context=None),
+                        question(label='3', answer=''))
         with patch('core.demo_answers.decode'), patch('core.demo_answers.check_key'), \
-                patch('core.engine.call_model', return_value=('{"answers":{"Q1":"五"}}', {})):
-            result = read_demo(dict(model='mock'), [q], [{}], Mock(), Mock(), threading.Event())
-        item = result['questions'][0]
-        self.assertEqual(item['answer'], '五')
-        self.assertTrue(item['needs_context'])
-        self.assertIn('类型异常', engine.answer_reason(item))
-        self.assertFalse(item['confirmed'])
+                patch('core.engine.call_model', return_value=('{"answers":{"Q1":"五","Q2":"五","Q3":"五"}}', {})):
+            result = read_demo(dict(model='mock'), rows, [{'image':'mock'}], Mock(), Mock(), threading.Event())
+        self.assertEqual(result['questions'][:2], rows[:2])
+        for item in result['questions'][:2]:
+            self.assertTrue(item['needs_context'])
+            self.assertIn('类型异常', engine.answer_reason(item))
+            self.assertFalse(item['confirmed'])
+        self.assertEqual(result['questions'][2]['answer'],'五')

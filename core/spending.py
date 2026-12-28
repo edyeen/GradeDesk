@@ -183,9 +183,11 @@ def network_attempts(config,prompt,pages,transport,meter,lock):
         try:
             with lock:
                 _check_cancel(config)
-                if meter['calls']>=config.get('max_calls',20) or meter['tokens']>=config.get('token_stop',100000):
+                # A live feeder can deliver more sheets after the first worker copied its config.
+                max_calls=meter.get('scan_call_limit',config.get('max_calls',20))
+                if meter['calls']>=max_calls or meter['tokens']>=config.get('token_stop',100000):
                     meter['stopped']=True
-                    limit='请求次数上限' if meter['calls']>=config.get('max_calls',20) else '累计 token 停止线'
+                    limit='请求次数上限' if meter['calls']>=max_calls else '累计 token 停止线'
                     msg=f'达到本次{limit}，已停止新的付费调用。已完成请求可复用缓存。'
                     meter['stop_reason']=msg
                     raise SpendingStop(msg)

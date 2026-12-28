@@ -6,10 +6,11 @@ PROMPT="""你是教师的终审助手。只裁决这一个疑点，不重做试�
 
 PROMPT += ('按插入符和箭头将明确属于本题的补写并入原答，忽略明确作废的字迹。'
            '英语表达内容达标但有明确语法错误且规则要求半对时，判 partial，'
-           '另附 meaning_correct=true 及 grammar_error（逐字引用 answer 中出错的原答片段）。')
+           '另附 meaning_correct=true 及 grammar_error（逐字引用 answer 中出错的原答片段，保留完整单词和错误词尾）。')
 
 def card(run,row,q):
     from core.review_fast import crop_boxes
+    from core.spelling import _raw_answer_keys, only_single_words, printed_initial_suffix, spelling_spec
     from core.image_store import cached_rgb
     from core.geometry import encode
     from PIL import ImageDraw
@@ -32,6 +33,13 @@ def card(run,row,q):
     def reading(r):
         return {k:str(r[k])[:180] for k in ('transcription','verdict','reason','note','revision_state') if r and r.get(k)}
     payload={k:q.get(k) for k in ('type','prompt','answer','rubric','option_letters')}
+    spec=spelling_spec(q)
+    if spec and only_single_words(spec[0]):
+        # 大题里也可能有必写要求，终审只需知道本题适用的规则。
+        initial=any(printed_initial_suffix(q,key) for key in _raw_answer_keys(q))
+        rule=('允许只写与所印首字母匹配的后半词，印刷首字母与正确后半词之间的空格不扣分。'
+              if initial else '必须写全单词，不可自行补齐缺失的首字母。')
+        payload['单词书写规则']=rule+'保留实际空格，手写单词内部断成两段且字母完整时判半对。'
     payload.update(初判=reading(item.get('first') or row.get('tf_reading') or row),复判=reading(item.get('second') or row.get('tf_second')),疑点=str(row.get('reason',''))[:200])
     return PROMPT+json.dumps(payload,ensure_ascii=False),[encode(np.asarray(cut),'本题原卷')]
 
@@ -49,6 +57,25 @@ def ask(config,inputs,record):
         # Only the transport record knows whether a different model answered.
         reply['_fallback_model']=rec.get('fallback_model')
     return reply
+
+
+def _matches_spelling(q,answer,verdict,spec):
+    from core.spelling import _clean, adjacent_printed_word_issue, only_single_words, split_word_verdict
+    keys,sensitive=spec
+    single=only_single_words(keys)
+    text=_clean(answer).strip('.,;:\'"').strip() if single else answer.strip()
+    if not text or adjacent_printed_word_issue(q,text,keys,sensitive):
+        return False
+    if single and '?' in text:return False
+    norm=lambda s:''.join(s.split()) if sensitive else ''.join(s.split()).casefold()
+    compact=norm(text)
+    matched=[key for key in keys if norm(key)==compact]
+    if ' ' in text and (single or only_single_words(matched)):
+        # 词内断开与印刷首字母分隔的分数不同。不能删掉空格后让两种分数都通过。
+        return verdict==split_word_verdict(q,text,spec)
+    # 独立词组仍允许按原规则核对连写和分写。
+    if (verdict!='incorrect')!=bool(matched):return False
+    return verdict!='partial' or (len(text.split())==2 and any(' ' not in k for k in keys))
 
 
 def adjudicate(row,q,reply,paper):
@@ -73,19 +100,23 @@ def adjudicate(row,q,reply,paper):
         if (letter not in choice_letters(q) or row.get('revision_state')
             or verdict!=('correct' if letter==choice_key(q) else 'incorrect')):return False
     spec=spelling_spec(q)
+    evidence={}
     if spec and spec[0]:
-        norm=lambda s:''.join(s.split()) if spec[1] else ''.join(s.split()).casefold()
-        match=norm(answer) in {norm(k) for k in spec[0]}
-        if (verdict!='incorrect')!=match:return False
-        if verdict=='partial' and not (len(answer.split())==2 and any(' ' not in k for k in spec[0])):return False
+        if not _matches_spelling(q,answer,verdict,spec):return False
     elif verdict=='partial':
-        from core.engine import apply_rubric
+        from core.engine import apply_rubric, grammar_half_rule
         checked=apply_rubric(q,dict(transcription=answer.strip(),is_blank=False,uncertain=False),reply)
         if checked['verdict']!='partial':return False
         reason=checked['reason']
+        if grammar_half_rule(q):
+            evidence=dict(meaning_correct=True, grammar_error=checked['grammar_error'].strip())
     updated=dict(row,verdict=verdict,transcription=answer.strip(),uncertain=False,is_blank=False,
                  reason='疑点终审：'+reason[:220],score_ratio={'correct':1,'partial':.5,'incorrect':0}[verdict])
     updated.pop('model_request_failed',None)
+    # A card cannot inherit another reader's quote.
+    updated.pop('meaning_correct',None)
+    updated.pop('grammar_error',None)
+    updated.update(evidence)
     place_mark(updated,q,paper)
     if review_issue(updated) or not valid_box(updated.get('mark_box')):return False
     row.clear()
@@ -143,7 +174,7 @@ def _supported_read(pair, reply):
 def _third_read(candidate, model):
     from core.dual_review import compact
     keys = ('id', 'page', 'transcription', 'verdict', 'reason', 'score_ratio',
-            'mark_box', 'is_blank', 'uncertain')
+            'mark_box', 'is_blank', 'uncertain', 'meaning_correct', 'grammar_error')
     return compact({k: candidate[k] for k in keys if k in candidate}, default_model=model)
 
 

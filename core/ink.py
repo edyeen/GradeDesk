@@ -11,6 +11,9 @@ from core.regions import section as section_key
 
 
 def ink_reference_page(template):
+    # 学生卡只提供题位。旧项目的纸面标记或附带底图都不能证明它是空白卡。
+    if template.get('student_card_template'):
+        return None
     if template.get('teacher_layout') in ('colour','consensus') and template.get('clean_reference'):
         return template['clean_reference']
     if template.get('student_consensus'):

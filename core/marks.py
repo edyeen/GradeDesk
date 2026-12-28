@@ -67,7 +67,7 @@ def paper_mark_inputs(row,question,run):
         ink=physical_box(ink,frame)
     return q,ink
 
-def styled_box(row,question,options,paper,*,run=None):
+def _ordinary_box(row,question,options,paper,*,run=None):
     """Calculate the final box once, always starting from the saved original."""
     opts=mark_options(options)
     original=row.get('mark_box')
@@ -75,8 +75,15 @@ def styled_box(row,question,options,paper,*,run=None):
     if not valid_box(original) or verdict not in DECIDED:return original
     box=display_mark_box(original,verdict,opts,paper,manual_size=row.get('manual_cross_size'))
     position=opts.get('placement','') if not (row.get('manual_mark') or row.get('teacher_position')) else ''
-    sizing=opts.get('sizing')
-    if not sizing and not position:return box
+    # 从自动涂卡标记转为手调后仍按单格尺寸绘制，不放大到整个选项行。
+    sizing=None if row.get('manual_omr_size') else opts.get('sizing')
+    # 错叉和放大的勾原以右下角缩放。自动居中时沿用样式尺寸，再按原中心对齐。
+    centered=row.get('template_mark_fallback') and not (row.get('manual_mark') or row.get('teacher_position'))
+    if not sizing and not position:
+        if not centered or box == original:return box
+        cx,cy=(original[0]+original[2])/2,(original[1]+original[3])/2
+        dx,dy=min((box[2]-box[0])/2,cx,1-cx),min((box[3]-box[1])/2,cy,1-cy)
+        return [cx-dx,cy-dy,cx+dx,cy+dy]
     q,ink=paper_mark_inputs(row,question,run)
     writing=q.get('write_box') if valid_box((question or {}).get('write_box')) else ink
     areas={'write':writing,'question':q.get('bbox')}
@@ -93,20 +100,23 @@ def styled_box(row,question,options,paper,*,run=None):
     x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
     return [x,y,x+w,y+h]
 
-def dragged_mark_box(row,question,options,paper,start,target,*,run=None):
-    """Translate the displayed symbol, returning an unscaled manual mark_box."""
-    def matches(a,b,tolerance=1e-7):
-        return valid_box(a) and valid_box(b) and all(abs(i-j)<tolerance for i,j in zip(a,b))
+def _display_boxes(row,q,options,paper,run,questions):
+    if q and q.get('omr_boxes'):
+        from core.omr_marks import automatic, mark_boxes
+        if automatic(row,q):
+            boxes=mark_boxes(row,q,paper,run=run,questions=questions)
+            return [display_mark_box(box,row['verdict'],options,paper) for box in boxes]
+    return [_ordinary_box(row,q,options,paper,run=run)]
 
-    visible=styled_box(row,question,options,paper,run=run)
-    if row.get('position_pending') or not matches(start,visible):
-        raise ValueError('批注样式或位置已变化，请刷新原卷后再拖动。')
-    if not valid_box(target):
+def dragged_mark_box(row,question,options,paper,target,*,run=None):
+    """Translate the displayed symbol, returning an unscaled manual mark_box."""
+    if not valid_box(target) or not valid_box(row.get('mark_box')):
         raise ValueError('批注位置超出纸面，请重新拖动。')
 
     # 手动落点停用 placement。指定 sizing 时按原框中心重画，
     # 否则勾、叉从右下角缩放，圈从中心缩放。保留原始尺寸，避免重复放大。
     opts=mark_options(options)
+    if row.get('manual_omr_size'):opts.pop('sizing',None)
     verdict=row.get('verdict')
     manual_size=row.get('manual_cross_size')
     original=row['mark_box']
@@ -125,28 +135,44 @@ def dragged_mark_box(row,question,options,paper,start,target,*,run=None):
         moved=[round(float(n),5) for n in moved]
         if not valid_box(moved):continue
         manual=dict(row,manual_mark=True,mark_box=moved)
-        if matches(styled_box(manual,question,opts,paper,run=run),target,3e-5):
+        check=styled_box(manual,question,opts,paper,run=run)
+        if valid_box(check) and max(abs(i-j) for i,j in zip(check,target)) < 3e-5:
             return moved
     raise ValueError('该位置无法保留当前批注大小，请向纸内移动或调整样式。')
 
-def output_rows(rows,project,options,paper,*,run=None):
-    qs={q['id']:q for q in project.get('questions',[])}
-    return [dict(r,_display_box=styled_box(r,qs.get(r['id']),options,paper,run=run)) for r in rows]
+def styled_box(row,question,options,paper,*,run=None):
+    boxes=_display_boxes(row,question,options,paper,run,())
+    return boxes[0] if boxes else None
 
-def review_symbol(row,q,options,paper,*,run=None):
-    b=styled_box(row,q,options,paper,run=run)
-    if not valid_box(b) or row.get('position_pending'):return None
+def output_rows(rows,project,options,paper,*,run=None):
+    questions=project.get('questions',[])
+    qs={q['id']:q for q in questions}
+    output=[]
+    for row in rows:
+        boxes=_display_boxes(row,qs.get(row['id']),options,paper,run,questions)
+        if not boxes:
+            raise ValueError(f"{row.get('label') or row['id']} 填涂或题号位置待确认，请先在第 4 步核对。")
+        # 此处只展开绘制副本，多选仍是一条判分记录。
+        output.extend(dict(row,_display_box=box) for box in boxes)
+    return output
+
+def review_symbol(row,q,options,paper,*,run=None,questions=()):
+    boxes=_display_boxes(row,q,options,paper,run,questions)
+    if not boxes or not all(valid_box(b) for b in boxes) or row.get('position_pending'):return None
     opts=mark_options(options)
     verdict=row.get('verdict')
-    box=[v*paper[i%2] for i,v in enumerate(b)]
     paths=[]
-    if verdict in CHECK_VERDICTS:
-        style=opts.get('tick') or row.get('check_style') or '轻快勾'
-        if verdict!='correct' or not opts['hide_correct']:
-            paths=[check_points(style,box)]
-            if verdict=='partial':paths.append(partial_slash_points(style,box))
-    elif verdict=='incorrect' and opts['wrong']=='cross':paths=cross_lines(box)
-    return dict(box=b,paper=paper,paths=paths,circle=verdict=='incorrect' and opts['wrong']=='circle')
+    for b in boxes:
+        box=[v*paper[i%2] for i,v in enumerate(b)]
+        if verdict in CHECK_VERDICTS:
+            style=opts.get('tick') or row.get('check_style') or '轻快勾'
+            if verdict!='correct' or not opts['hide_correct']:
+                paths.append(check_points(style,box))
+                if verdict=='partial':paths.append(partial_slash_points(style,box))
+        elif verdict=='incorrect' and opts['wrong']=='cross':paths.extend(cross_lines(box))
+    symbol=dict(box=boxes[0],paper=paper,paths=paths,circle=verdict=='incorrect' and opts['wrong']=='circle')
+    if len(boxes)>1:symbol['boxes']=boxes
+    return symbol
 
 def wrong_symbol(options):
     return '×' if mark_options(options)['wrong']=='cross' else '○'

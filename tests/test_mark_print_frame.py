@@ -215,10 +215,10 @@ class MarkPrintFrame(unittest.TestCase):
         self.assertEqual(result['results'][0]['verdict'], 'partial')
         np.testing.assert_allclose(result['results'][0]['mark_box'][2:], MAPPED[2:])
 
-    def test_transcription_fallback_uses_paper_slot_or_ink_without_changing_evidence(self):
+    def test_transcription_fallback_uses_paper_write_center_or_ink_without_changing_evidence(self):
         from core.regrade import reconcile_teacher_transcription
         q = dict(self.q, type='选择题', confirmed=True, answer='A', choice_slot_box=[.3, .26, .36, .31])
-        for ink, target in [(None, [.314, .278]), ([.313, .27, .329, .293], [.3068, .2752])]:
+        for ink, target in [(None, [.37, .29]), ([.313, .27, .329, .293], [.3068, .2752])]:
             row = dict(id='A', page=1, transcription='A', verdict='incorrect', coordinate_space='template')
             if ink:
                 row['ink_bbox'] = ink[:]

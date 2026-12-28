@@ -84,6 +84,9 @@ def offset_for(project, batch_id, page):
 
 def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sheet_numbers='',skip_teacher=False):
     from core.print_reframe import print_frames,page_key,sheet_projection,scan_edges
+    from core.paper_view import PaperViews
+    paper=project.get('settings',{}).get('paper',[195,270])
+    views=PaperViews(project,paper)
     frames=print_frames(project,batch_id,side)
     blank=project.get('blank',[])
     template_key=page_key(blank[side-1]) if frames and 1<=side<=len(blank) else None
@@ -112,13 +115,18 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
         from core.layout import calibration_valid
         projection=None
         by_scan=False
+        auto=None
         if run.get('coordinate_space')=='template':
             frame=frames.get(s.get('id'))
             if side<=len(project.get('blank',[])):
-                template=project['blank'][side-1];paper=project.get('settings',{}).get('paper',[195,270])
+                template=project['blank'][side-1]
                 try:
-                    projection,by_scan=sheet_projection(template,run,s,side,paper,
-                                                        project.get('card_mode'),frame,template_key)
+                    auto=views.plane(run,side)
+                    if auto is not None:
+                        projection=auto
+                    else:
+                        projection,by_scan=sheet_projection(template,run,s,side,paper,
+                                                            project.get('card_mode'),frame,template_key)
                 except ValueError as exc:
                     raise ValueError(f'原纸 {numbers[i]:03d} · {exc}') from exc
             elif frame:raise ValueError('缺少对应试题模板，无法使用套印基准。')
@@ -135,6 +143,8 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
             corner_marks(project,run,missing)
         plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':output_rows,
                       'scan':s['pages'][s['mapping'].index(side)],'projection':projection,'student_scan':by_scan})
+        if auto is not None:
+            plans[-1].update(master_note=views.summary(batch_id,side), aligned=run['review_pages'][str(side)])
     return list(reversed(plans)) if reverse else plans
 
 
@@ -166,6 +176,10 @@ def corner_marks(project,run,rows=None):
     for row in run['results'] if rows is None else rows:
         q=questions.get(row.get('id'))
         if not q or q.get('page')!=row['page'] or row.get('position_pending'):continue
+        if q.get('omr_boxes'):
+            from core.omr_marks import place
+            place(row,q,[width,height],run=run,questions=questions.values())
+            continue
         box=q.get('write_box')
         if not valid_box(box):continue
         reg=run.get('registrations',{}).get(str(row['page']),{})
@@ -175,11 +189,16 @@ def corner_marks(project,run,rows=None):
         if frame:
             box=physical_box(box,frame)
             if not valid_box(box):continue
+        if row.get('template_mark_fallback') and not (row.get('manual_mark') or row.get('teacher_position')):
+            from core.layout import center_write_mark
+            if not output_issue(row) and center_write_mark(row,box,[width,height]):
+                row['corner_target']=row['mark_box'][:]
+            continue
         x,y,u,v=box
         target=[max(x,u-5.2/width),max(y,v-4.2/height),u,v]
         ellipse=row.get('verdict')=='incorrect' and row['page'] not in project.get('legacy_corner_pages',[])
         if ellipse:target=list(box)
-        if row.get('manual_mark') and valid_box(row.get('mark_box')):
+        if (row.get('manual_mark') or row.get('teacher_position')) and valid_box(row.get('mark_box')):
             if row.get('corner_target') is None or row.get('corner_target') == target:
                 row['corner_target'] = target[:]
                 continue
