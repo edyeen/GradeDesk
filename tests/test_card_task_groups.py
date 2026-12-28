@@ -59,6 +59,25 @@ class CardTaskGroups(unittest.TestCase):
         self.assertNotEqual(_group('二、任务不清'), '二')
         self.assertEqual(_group('一、选择题'), '一')
 
+    def test_示范卡同号只补对应任务空题且保留其他题原样(self):
+        rows, items = example()
+        for q in rows:
+            q.update(answer='已有',rubric='自定规则',confirmed=False)
+        rows[5].update(answer='',card_number_source='teacher')
+        before = copy.deepcopy(rows)
+        result = self.run_source('示范卡', rows, items[::-1])
+        self.assertEqual(result[:5]+result[6:],before[:5]+before[6:])
+        self.assertEqual(result[5]['answer'],items[5]['answer'])
+        self.assertEqual(result[5]['rubric'],'自定规则')
+        prompt = self.model.call_args.args[1]
+        targets = json.loads(prompt.split('题型、选项数：')[-1])
+        self.assertEqual(targets,[['二·任务一','1','单选',2]])
+        # 不能先过滤已有答案，导致同组重号误成唯一匹配。
+        rows[6]['label'] = rows[5]['label']
+        with self.assertRaisesRegex(ValueError,'唯一对应'):
+            self.run_source('示范卡', rows, items)
+        self.model.assert_called_once()
+
     def test_五组二十二题模型逆序逐题绑定(self):
         rows, items = example()
         original = copy.deepcopy(rows)

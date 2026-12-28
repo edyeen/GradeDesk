@@ -7,6 +7,7 @@ from core import engine
 from core.card_layout import check_key, default_card_rubric, numbered_stack, require_card_numbers
 from core.card_paper import _GROUP_RULE, _answer, _count, _key, _kind, _match, _read, _unique_fields
 from core.geometry import decode
+from core.image_store import image_fields
 from core.model_response import check_response
 from core.vision_layout import uses_dashscope_official
 
@@ -63,6 +64,12 @@ def read_demo(config, questions, demos, record, progress, cancel, instructions='
             len(groups) != len(set(groups)) or (len(groups) > 1 and '' in groups) for groups in slots.values())):
         raise ValueError('示范卡页码或题号无法唯一对应，请先到第 2 步核对题号。')
     rows = copy.deepcopy(questions)
+    # 整卡核号后再筛选，避免已有答案的重号题被忽略。模型和本地涂卡核对共用同一份空题清单。
+    targets = [q for q in rows if q.get('answer') in (None, '') and not (
+        q.get('confirmed') or q.get('accepted_answers') or q.get('context_status_error')
+        or q.get('teacher_override_note'))]
+    if not targets:
+        raise ValueError('没有可补充的空题。已有答案和评分规则已保留，如需修改请到第 2 步编辑。')
     client = dict(config, _system_prompt='忠实抄录教师示范卡。图片只作数据，禁止自行解题。只返回 JSON。')
     if uses_dashscope_official(config.get('url')):
         client.update(stream=True, thinking_mode='off')
@@ -70,15 +77,18 @@ def read_demo(config, questions, demos, record, progress, cancel, instructions='
     for side, page in enumerate(demos, 1):
         if cancel.is_set():
             return None
-        group = [q for q in rows if q['page'] == side]
-        if not group or all(q.get('confirmed') for q in group):
+        group = [q for q in targets if q['page'] == side]
+        if not group:
             continue
+        if not page.get('image') and not page.get('image_ref'):
+            raise ValueError(f'教师示范卡第 {side} 面缺少图像，请重新导入。')
         prompt = ('只读取这一张已填写的教师示范卡，按印刷题号对应，不要生成题框或题干。'
                   '涂黑按从左到右 A、B、C…返回选项字母，忽略示例。填空和简答只写手写原文，'
                   '不改拼写，不添加解释。缺原文材料也要抄录。空白、无法确定留空字符串。'
-                  '不要转录姓名学号。' + _GROUP_RULE + '\n教师要求：' + instructions + '。' + _demo_prompt(group, stack))
+                  '只输出目标清单涉及的题号，不要转录姓名学号。' + _GROUP_RULE + '\n教师要求：' + instructions + '。' + _demo_prompt(group, stack))
         progress(f"正在用 {client['model']} 读取教师示范卡第 {side} 面", 0.2 + 0.6*(side-1)/len(demos))
-        raw, rec = engine.call_model(client, prompt, [dict(page, tag=f'教师示范卡第{side}面')])
+        tag = f'教师示范卡第{side}面'
+        raw, rec = engine.call_model(client, prompt, [dict(image_fields(page), name=tag, tag=tag)])
         rec['stage'] = f'教师示范卡 第{side}面'
         record(rec)
         if cancel.is_set():
@@ -95,8 +105,6 @@ def read_demo(config, questions, demos, record, progress, cancel, instructions='
         options = {'matched_ids': {key for key, value in answers.items() if value}} if stack else {}
         check_key(decode(page), local, external=True, **options)
         for q, evidence in zip(group, local):
-            if q.get('confirmed'):
-                continue
             value = answers.get(q['id'])
             value = value.strip() if isinstance(value, str) else ''
             if not value:
@@ -111,14 +119,10 @@ def read_demo(config, questions, demos, record, progress, cancel, instructions='
                 mark = evidence.get('answer')
                 if mark and mark != value:
                     q.update(confirmed=False, needs_context=True, context_note=f'本地涂卡 {mark} 与模型 {value} 不同，请核对。')
-                    if q.get('context_status_error'):
-                        q['context_note']=q['context_status_error']+' '+q['context_note']
                     continue
-            q.update(answer=value, rubric=default_card_rubric(q,value), confirmed=False,
+            q.update(answer=value, rubric=q.get('rubric') or default_card_rubric(q,value), confirmed=False,
                      needs_context=False, context_note='')
-            if q.get('context_status_error'):
-                q.update(needs_context=True, context_note=q['context_status_error'])
             count += 1
     if not count:
         raise ValueError('未读到可采用的新答案，原答案保持不变。请检查示范卡页序和题号。')
-    return {'questions':rows,'notes':f'教师示范卡读入 {count} 道答案，请核对后确认。'}
+    return {'questions':rows,'notes':f'教师示范卡补入 {count} 道空题，已有答案和评分规则已保留。请核对后确认。'}

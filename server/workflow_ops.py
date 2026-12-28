@@ -647,12 +647,15 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         validate_connection(config, '试题识别模型')
         pages = copy.deepcopy(session.project['blank'])
         context_pages = copy.deepcopy(session.project.get('context', []))
-        demos=[p for p in context_pages if p.get('teacher_demo')]
+        demos = [dict(p) for p in context_pages if p.get('teacher_demo')]
         if demos and len(demos)!=len(pages):
             raise ValueError('示范卡页数不完整，请重新导入。')
         teacher = bool(session.project.get('teacher_answer_source', False))
         note_text = str(session.project.get('teacher_instructions', '')).strip()
         project_snapshot = {**session.project, 'blank': pages}
+        if demos and session.project.get('card_mode'):
+            # 普通空白卡也必须按启动时的题单补空，不能用识别期间的旧结果覆盖教师编辑。
+            project_snapshot['questions'] = copy.deepcopy(session.project.get('questions', []))
         target_project = session.project
         target_gen = session.project_generation
         target_pid = project_id(session.project)
@@ -772,10 +775,14 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 cancel.set()
                 return {'discarded': True, 'reason': '项目已切换，旧识别结果未写入当前项目。'}
+            if card and demos and (not target_project.get('card_mode')
+                    or target_project.get('questions', []) != project_snapshot['questions']
+                    or [p for p in target_project.get('context', []) if p.get('teacher_demo')] != demos):
+                raise ValueError('答题卡或示范卡已变更，未写入本次答案，请重新核对。')
             session.project.setdefault('records', []).extend(records)
             session.project.setdefault('drafts', []).append({'model': config['model'], 'data': copy.deepcopy(obj)})
             session.project['auto_layout_report'] = obj.get('layout_report', [])
-            session.project['questions'] = seed_layout(obj['questions'])
+            session.project['questions'] = obj['questions'] if direct else seed_layout(obj['questions'])
             session.project['notes'] = obj.get('notes', '')
             session.project['teacher_answer_source'] = use_teacher
             for target, prepared in zip(session.project['blank'], pages):
@@ -793,7 +800,11 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 session.project.pop('teacher_layout_approval', None)
             _invalidate(session)
             _checkpoint(session)
-            return {'question_count': len(session.project['questions'])}
+            result = {'question_count': len(session.project['questions'])}
+            if direct:
+                result['matched_count'] = sum(bool(b.get('answer')) and not a.get('answer')
+                                              for a,b in zip(project_snapshot['questions'],obj['questions']))
+            return result
 
     return _submit_project_task(session, tasks, 'analyze', work)
 

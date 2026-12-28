@@ -791,7 +791,7 @@ export function Step1SetupView({
                 {file && file.source !== 'mixed' && file.source !== selected && selected !== 'paste' &&
                   <p className="text-xs text-amber-800">请选择新文件或扫描，确认替换后才能使用此来源。</p>}
                 {selected === 'demo' && <>
-                  <p className="text-xs">请用同版、同页序的已填示范卡。{requireFullCheck && '先核号再识别。'}</p>
+                  <p className="text-xs">使用同版、同页序示范卡。只补空题，保留已有答案和评分规则。{requireFullCheck && '先核号再识别。'}</p>
                   <div className="flex flex-wrap gap-2">
                     <button onClick={()=>void handleImport('context',{answerKey:true,demo:true})}>导入教师示范卡</button>
                     {scanButtons('demo')}
@@ -828,7 +828,9 @@ export function Step1SetupView({
                   </div>
                 </>}
                 {selected !== 'paste' && <p className="text-xs leading-5 text-slate-600">
-                  {paperSelected ? '点击解题才会将试题图片发给所选模型，按印刷题独立解题。' : '点击识别才会将答案图片发给所选模型。'}
+                  {paperSelected ? '点击解题才会将试题图片发给所选模型，按印刷题独立解题。'
+                    : selected === 'demo' && setup.has_questions ? '点击识别才会将有空题的示范卡整页图片发给所选模型。'
+                    : '点击识别才会将答案图片发给所选模型。'}
                   {numberMode === 'partial' && '待核号题留空。'}
                 </p>}
                 {studentCard && webScanHint && (paperSelected || selected === 'demo') &&
