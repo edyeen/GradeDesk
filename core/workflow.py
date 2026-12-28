@@ -23,7 +23,7 @@ from core.layout import seed_layout,approve_clear,calibration_valid,output_issue
 from core.grading_ui import action_menu, maintenance_menu
 from core import theme
 from core.app_state import new_assignment_path, working_class_index
-from core.project_store import clear_draft,has_content,project_id,write_project,clear_review_edits,write_review_edits,review_file_signature
+from core.project_store import clear_draft,has_content,project_id,write_project,clear_review_edits_if_matches,write_review_checkpoint
 
 
 def classic_output_rows(rows, project, options, paper, run):
@@ -84,13 +84,15 @@ class Workflow:
                 auto_path=new_assignment_path(self.workspace_folder,self.project)
             target=self.path or auto_path or self.autosave_path
             expected=getattr(self,'_review_file_baseline',None) if self.path else None
-            write_project(target,self.project,expected_base=expected)
-            clear_review_edits(target)
+            sidecar=getattr(self,'_review_sidecar_baseline',None) if self.path else None
+            saved=write_project(target,self.project,expected_base=expected,expected_sidecar=sidecar)
+            clear_review_edits_if_matches(target,sidecar)
+            self._review_sidecar_baseline=None
             if auto_path:
                 self.path=auto_path
                 if shell:shell.remember(auto_path)
                 self.status.set('本次作业已自动保存。')
-            if self.path:self._review_file_baseline=review_file_signature(target,self.project)
+            if self.path:self._review_file_baseline=saved
             if self.path and hasattr(self,'autosave_path'):
                 clear_draft(self.autosave_path,self.project)
             if shell:
@@ -102,8 +104,9 @@ class Workflow:
         if not self.path:
             self.checkpoint()
             return
-        self._review_file_baseline=write_review_edits(
-            self.path,self.project,run,rows,expected_base=getattr(self,'_review_file_baseline',None))
+        self._review_file_baseline,self._review_sidecar_baseline=write_review_checkpoint(
+            self.path,self.project,run,rows,expected_base=getattr(self,'_review_file_baseline',None),
+            expected_sidecar=getattr(self,'_review_sidecar_baseline',None))
         if shell:shell.refresh_navigation()
 
     def privacy_settings(self):
