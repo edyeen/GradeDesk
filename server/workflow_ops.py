@@ -195,6 +195,10 @@ def _has_batch_data(project):
                 or any(any(page is not None for page in pending.get(k, [])) for k in ('fronts', 'backs')))
 
 
+def _student_card(project):
+    return any(page.get('student_card_template') for page in project.get('blank', []))
+
+
 def get_setup_state(session):
     with session._lock:
         settings = session.project.setdefault('settings', {})
@@ -202,6 +206,8 @@ def get_setup_state(session):
         context = session.project.get('context', [])
         return {
             'card_mode': bool(session.project.get('card_mode')),
+            'student_card_template': _student_card(session.project),
+            'card_question_count': len(session.project.get('questions', [])) if session.project.get('card_mode') else 0,
             'blank': [_page_meta(p, i) for i, p in enumerate(blank)],
             'context': [_page_meta(p, i) for i, p in enumerate(context)],
             'student_answer_source': bool(session.project.get('student_answer_source')),
@@ -216,6 +222,8 @@ def get_setup_state(session):
 
 
 def _set_source(project, teacher, student):
+    if (teacher or student) and _student_card(project):
+        raise ValueError('学生答题卡只用于定位，请单独提供参考答案。')
     if student and (teacher or project.get('card_mode')):
         raise ValueError('学生已作答卷仅适用于普通练习，不能同时选择教师卷。')
     if student is None and teacher is None:
@@ -240,7 +248,7 @@ def _check_append(project):
 
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
-                       student_answer_source=False, append=False, card_paper=None,
+                       student_answer_source=False, append=False, card_paper=None, hanvon_batch_driver=False,
                        physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False, scan_mode=None):
     from server.session import ProjectConflictError
     if append and kind != 'blank':
@@ -253,6 +261,8 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
         with session._lock:
             if kind == 'blank':
                 session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
+                if _student_card(target_project):
+                    raise ValueError('已有学生整叠卡，替换模板请新建作业。')
             if card_paper is not None:
                 if (card_paper not in ('blank', 'student') or kind != 'context' or teacher_demo
                         or teacher_reference or student_answer_source):
@@ -269,7 +279,8 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
                 _check_append(target_project)
             if student_answer_source and (teacher_reference or target_project.get('card_mode')):
                 raise ValueError('学生卷只能作为普通练习单独导入。')
-        pages = capture(session,paper,duplex or scan_mode=='feeder_duplex',scan_mode=scan_mode) if scan else []
+        pages = capture(session,paper,duplex or scan_mode=='feeder_duplex',scan_mode=scan_mode,
+                        hanvon_batch_driver=hanvon_batch_driver if card_paper else None) if scan else []
         for raw in ([] if scan else paths):
             target = Path(raw).expanduser()
             if not target.is_file():
@@ -344,7 +355,7 @@ def _edit_setup_page(session, kind: str, index: int, *, rotate: bool):
         pages = list(project.get(kind, []))
         if not (0 <= index < len(pages)):
             raise FileNotFoundError('找不到对应页码。')
-        if kind == 'blank' and (project.get('submissions') or _has_batch_data(project)):
+        if kind == 'blank' and (_student_card(project) or project.get('submissions') or _has_batch_data(project)):
             raise ValueError('已有学生作业或待配对扫描页，不能直接改动原模板。请先处理待配对页或新建作业。')
         if rotate:
             old = pages[index]
@@ -394,6 +405,8 @@ def rotate_setup_page(session, kind: str, index: int):
 def update_setup_options(session, *, teacher_answers: bool | None = None, student_answer_source: bool | None = None,
                          instructions: str | None = None, paper=None, card_mode=None, pasted=None):
     with session._lock:
+        if _student_card(session.project) and (card_mode is False or teacher_answers or student_answer_source):
+            raise ValueError('学生整叠卡仅用于答题卡定位，切换模式请新建作业。')
         if card_mode is not None or pasted is not None:
             session._ensure_no_active_project_task('设置题型')
             if session.project.get('runs'):raise ValueError('已有批改结果，请另建作业后修改模式或答案。')
@@ -421,23 +434,31 @@ def update_setup_options(session, *, teacher_answers: bool | None = None, studen
         return {'setup': get_setup_state(session), 'state': session.state_summary()}
 
 
-def _start_card_paper_task(session, tasks, instructions):
-    """Solve the question booklet separately. Only the card owns question IDs and geometry."""
+def _start_card_source_task(session, tasks, instructions):
+    """Keep student-derived templates local. Only explicit answer sources can leave the device."""
     from threading import Event
     from core.card_paper import solve_paper
     from core.subjects import hint as subject_hint
 
-    session._ensure_no_active_project_task('从试题生成答案')
+    session._ensure_no_active_project_task('答题卡答案匹配')
     project = session.project
     sources = [p for p in project['context'] if p.get('answer_key') or p.get('card_paper')]
-    mode = sources[0].get('card_paper')
+    if not sources:
+        raise ValueError('学生卡只定位题框。请另行导入教师示范卡、电子答案、对应试题，或粘贴答案。')
     if not project.get('card_mode'):
-        raise ValueError('已添加答题卡对应试题，请切回答题卡模式或移除对应试题。')
-    if mode not in ('blank', 'student') or any(
-            p.get('card_paper') != mode or p.get('teacher_demo') for p in sources):
+        raise ValueError('请切回答题卡模式或移除对应试题。')
+    def source_type(page):
+        if page.get('card_paper'):
+            return page['card_paper'] if not page.get('teacher_demo') else None
+        return 'demo' if page.get('teacher_demo') else 'key'
+    mode = source_type(sources[0])
+    if mode not in ('blank', 'student', 'demo', 'key') or any(
+            source_type(p) != mode or p.get('student_card_template') for p in sources):
         raise ValueError('对应试题和其他答案来源不能混用，请重新导入一份完整的试题。')
+    if mode == 'demo' and len(sources) != len(project['blank']):
+        raise ValueError('示范卡页数不完整，请重新导入。')
     if project.get('runs'):
-        raise ValueError('已有批改结果，请另建作业后再用试题生成答案。')
+        raise ValueError('已有批改结果，请另建作业后再生成答案。')
     if not project.get('questions'):
         raise ValueError('尚未识别到答题卡题框，请先到第 2 步核对题号、补画题框。')
     if all(q.get('confirmed') for q in project['questions']):
@@ -458,8 +479,13 @@ def _start_card_paper_task(session, tasks, instructions):
         config['_cancel_event'] = cancel
         records = []
         try:
-            obj = solve_paper(config, copy.deepcopy(questions), pages, records.append,
-                              report, cancel, guide, student=mode == 'student')
+            if mode == 'demo':
+                from core.demo_answers import read_demo
+                obj = read_demo(config, questions, pages, records.append, report, cancel, note)
+            else:
+                options = {'electronic_key': True} if mode == 'key' else {'student': mode == 'student'}
+                obj = solve_paper(config, copy.deepcopy(questions), pages, records.append,
+                                  report, cancel, guide, **options)
         except Exception:
             if cancel.is_set():
                 return None
@@ -498,8 +524,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
     with session._lock:
         if not session.project.get('blank'):
             raise ValueError('请先导入空白试卷或教师参考卷。')
-        if any(p.get('card_paper') for p in session.project.get('context', [])):
-            return _start_card_paper_task(session, tasks, instructions)
+        if _student_card(session.project) or any(p.get('card_paper') for p in session.project.get('context', [])):
+            return _start_card_source_task(session, tasks, instructions)
         if instructions is not None:
             session.project['teacher_instructions'] = str(instructions)
         _set_source(session.project, teacher_answers, student_answer_source)
@@ -1024,12 +1050,10 @@ def _pdf_staging(session, token):
 
 
 def import_stack(session, *, source: str, paths: list[str] | None = None, scan_mode: str | None = None,
+                  hanvon_batch_driver=False,
                   duplex: bool = False, answer_source: str = 'teacher', name: str | None = None,
                   class_id: str | None = None, progress=None, import_id: str | None = None):
-    """Import one full stack: first sheet as teacher copy, the rest as a student batch.
-
-    Compatible with the classic '整叠作业' flow. Sources: scan / pdf / photos / mobile.
-    """
+    """Import a stack atomically. Student-only stacks keep every original, including the first."""
     from core.hanvon_stack import split_stack, read_stack_pdf
     from core.equipment import read_photos, photo_order
     from core.scan_size import check_feed
@@ -1042,14 +1066,17 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
         raise ValueError('每次请选择一个整叠 PDF。多个班请分批导入。')
     if source == 'scan' and scan_mode == 'flatbed':
         raise ValueError('稿台请使用单份扫描，整叠扫描需要输稿器。')
-    if answer_source not in ('teacher', 'student', 'blank'):
+    card_stack = answer_source == 'student_card'
+    if not card_stack and answer_source not in ('teacher', 'student', 'blank'):
         raise ValueError('请选择第一份是教师卷、空白卷还是学生卷。')
     progress = progress or (lambda msg: None)
 
     def check_target():
         session._ensure_no_active_project_task('整叠导入', exclude=op_token)
-        if target_project.get('card_mode'):
-            raise ValueError('答题卡请先导入空白卡，再在第 3 步导入学生卡。')
+        if card_stack != bool(target_project.get('card_mode')):
+            raise ValueError('请在答题卡模式选择学生整叠卡，普通练习请使用整叠作业。')
+        if card_stack and target_project.get('context'):
+            raise ValueError('已有参考资料，请新建作业再导入学生整叠卡。')
         if any(target_project.get(k) for k in ('blank','questions','submissions','runs','batches','pending_scan')):
             raise ValueError('已有试题、学生卷或配对草稿。请新建作业后再整叠导入，原项目已保留。')
 
@@ -1058,8 +1085,10 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
             check_target()
             paper = target_project.get('settings', {}).get('paper') or session.equipment['paper']
             cid = class_id if class_id is not None else session.local_preferences.working_class_id() or ''
+            if card_stack and cid and not any(c['id'] == cid for c in session.class_register.list(include_archived=False)):
+                raise ValueError('所选班级不存在或已归档，请重新选择班级。')
         if source == 'scan':
-            pages = capture(session, paper, duplex, scan_mode=scan_mode)
+            pages = capture(session, paper, duplex, scan_mode=scan_mode, hanvon_batch_driver=hanvon_batch_driver)
         elif source == 'pdf':
             job, staging = resources.enter_context(_pdf_staging(session, import_id or op_token))
 
@@ -1076,11 +1105,24 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
                 raise ValueError('照片与 PDF 请分开导入。')
             pages = read_photos(photo_order(paths), paper)
         faces = 2 if duplex else 1
-        if answer_source == 'student':
+        if card_stack or answer_source == 'student':
             if not pages or len(pages) % faces:
                 raise ValueError('请核对学生卷页数，双面必须正背交替且页数为偶数。')
-            teachers = copy.deepcopy(pages[:faces])
             rows = pair_pages(pages[::faces], pages[1::2] if duplex else None)
+            if card_stack:
+                from core.student_card_layout import build_student_card_layout
+                notify = report if source == 'pdf' else progress
+                notify('正在本机定位学生答题卡题框…')
+                teachers, detected = build_student_card_layout(pages, duplex, notify)
+                if len(teachers) != faces or not all(p.get('student_card_template') for p in teachers):
+                    raise ValueError('学生卡制版不完整，请核对正背面及纸张方向。')
+                for q in detected:
+                    q.update(answer='', rubric='', confirmed=False, layout_confirmed=False, needs_context=True)
+                    q.pop('accepted_answers', None)
+                    q.pop('teacher_fill_levels', None)
+                questions = seed_layout(detected)
+            else:
+                teachers = copy.deepcopy(pages[:faces])
         else:
             teachers, rows = split_stack(pages, duplex)
         suspects = check_feed(rows)
@@ -1102,6 +1144,13 @@ def import_stack(session, *, source: str, paths: list[str] | None = None, scan_m
                     'fronts': [r['pages'][0] for r in rows],
                     'backs': [r['pages'][1] for r in rows] if duplex else [],
                     'reverse': False, 'name': name, 'class_id': cid})
+                if card_stack:
+                    target_project['questions'] = questions
+                    target_project.pop('teacher_layout_approval', None)
+                    target_project['notes'] = (
+                        f'已保留全部 {len(rows)} 份学生卡，定位到 {len(questions)} 道题。'
+                        '请核对题号及选项框，另行提供参考答案。' if questions else
+                        f'已保留全部 {len(rows)} 份学生卡，未识别到可靠题框，请到第 2 步手动补框。')
                 _set_source(target_project, answer_source == 'teacher', answer_source == 'student')
                 _invalidate(session)
                 result = commit_pending_batch(session, name=name, class_id=cid)
@@ -1187,6 +1236,7 @@ def get_batches_state(session):
                     'sheet_id': sub.get('id', ''),
                     'name': sub.get('name', f'原纸 {sheet_no:03d}'),
                     'page_count': len(sub.get('pages', [])),
+                    'paper_check': any(p.get('hanvon_paper_check') for p in sub.get('pages', []) if isinstance(p, dict)),
                     'mapping': list(sub.get('mapping', [])),
                     'excluded': bool(sub.get('excluded', False)),
                     'student_id': sub.get('student_id') or '',
@@ -1222,6 +1272,8 @@ def save_template(session,path):
     if not path or not path.endswith('.gradedesk.json') or Path(path).exists():
         raise ValueError('请使用新的 .gradedesk.json 文件名。')
     with session._lock:
+        if _student_card(session.project):
+            raise ValueError('学生卡可能保留姓名和填涂，不能另存为空白模板。请用保存或另存为保留本次作业。')
         if not session.project.get('card_mode') or not layout_is_approved(session.project):
             raise ValueError('请先在第 2 步确认题框。')
         if session.project.get('teacher_answer_source'):raise ValueError('请使用空白卡保存模板。')
@@ -1286,7 +1338,7 @@ def run_scan_request(scan_id,fn):
         _scan_request.reset(token)
 
 
-def capture(session,paper,duplex,scan_mode=None):
+def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None):
     import sys
     import threading
     from core.scan_capture import capture_scan, normalize_scan_mode
@@ -1319,6 +1371,7 @@ def capture(session,paper,duplex,scan_mode=None):
         else:
             from core.hanvon_webscan import PROFILE
             if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
+            # 接受旧版 hanvon_batch_driver 参数，始终使用免窗口 WebScan。
             pages=capture_scan(settings,paper,progress,duplex,event,scan_mode=mode)
     except Exception as exc:
         failure=ScanStopped() if event.is_set() and not isinstance(exc,ScanStopped) else exc
@@ -1365,6 +1418,7 @@ def _student_files(paths):
 
 
 def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False, scan=False, scan_mode=None,
+                         hanvon_batch_driver=False,
                          name: str | None = None, class_id: str | None = None, booklet_pages: str | None = None):
     from server.session import ProjectConflictError
     if side not in ('fronts', 'backs', 'duplex'):
@@ -1395,7 +1449,8 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
                 if classroom is None:
                     raise ValueError('所选班级不存在或已归档，请重新选择班级。')
         if scan:
-            files = [('扫描件', capture(session, paper, side == 'duplex', scan_mode=scan_mode))]
+            files = [('扫描件', capture(session, paper, side == 'duplex', scan_mode=scan_mode,
+                                      hanvon_batch_driver=hanvon_batch_driver))]
         elif is_photos:
             ordered = photo_order(paths)
             files = [('照片', read_photos(ordered, paper))]

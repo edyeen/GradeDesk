@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from core.app_log import (
     build_diagnostic_report,
@@ -104,6 +104,7 @@ class PickPathBody(BaseModel):
 
 
 class SetupImportBody(BaseModel):
+    hanvon_batch_driver: StrictBool = False
     scan: bool=False
     duplex: bool=False
     scan_mode: str | None = None
@@ -119,6 +120,7 @@ class SetupImportBody(BaseModel):
 
 
 class StackImportBody(BaseModel):
+    hanvon_batch_driver: StrictBool = False
     source: str = 'scan'
     import_id: str | None = None
     paths: list[str] | None = None
@@ -149,6 +151,7 @@ class BulkConfirmBody(BaseModel):
 
 
 class PendingImportBody(BaseModel):
+    hanvon_batch_driver: StrictBool = False
     name: str | None = None
     class_id: str | None = None
     booklet_pages: str | None = None
@@ -717,6 +720,7 @@ def create_app(
             student_answer_source=body.student_answer_source,
             physical=body.physical,
             teacher_demo=body.teacher_demo,answer_key=body.answer_key,card_paper=body.card_paper,
+            hanvon_batch_driver=body.hanvon_batch_driver,
             scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
         ))
 
@@ -742,7 +746,7 @@ def create_app(
         return _scan_run(scan_id,lambda: wf.import_stack(
             session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
             duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
-            import_id=body.import_id,
+            import_id=body.import_id, hanvon_batch_driver=body.hanvon_batch_driver,
         ))
 
     @app.get('/api/setup/import-stack/{import_id}')
@@ -818,6 +822,7 @@ def create_app(
     def batches_pending_import(body: PendingImportBody, scan_id: str | None = None):
         return _scan_run(scan_id,lambda: wf.import_pending_pages(
             session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,scan_mode=body.scan_mode,
+            hanvon_batch_driver=body.hanvon_batch_driver,
             name=body.name, class_id=body.class_id, booklet_pages=body.booklet_pages,
         ))
 

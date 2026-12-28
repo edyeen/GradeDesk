@@ -2,10 +2,10 @@ import { useScanProgress } from '../useScanProgress';
 import { useEffect, useState } from 'react';
 import { api, pickOpenFile, pickSaveFile } from '../api';
 
-type Props = { size:string; printer:string; platform?:string; scanCapabilities?:{flatbed:boolean;feeder:boolean;feeder_duplex:boolean}; setBusy:(busy:boolean)=>void };
+type Props = { size:string; printer:string; platform?:string; scanHint?:string; scanCapabilities?:{flatbed:boolean;feeder:boolean;feeder_duplex:boolean}; setBusy:(busy:boolean)=>void };
 type Status = { length:number; calibrated:boolean; shifts?:number[]|null; source?:string; rotated?:number };
 
-export function DeviceCalibration({size,printer,platform,scanCapabilities,setBusy}:Props) {
+export function DeviceCalibration({size,printer,platform,scanHint,scanCapabilities,setBusy}:Props) {
   const [status,setStatus]=useState<Status>();
   const [checked,setChecked]=useState(false);
   const [action,setAction]=useState('');
@@ -115,6 +115,7 @@ export function DeviceCalibration({size,printer,platform,scanCapabilities,setBus
           ? '③ 一张校准纸正面朝下放到稿台，点「稿台扫描并校准」；若走输稿器，把纸放入进纸盒点「输稿器扫描并校准」。也可导入扫描件或手机拍照图（支持 PDF / JPG / PNG / HEIC）。手机拍照请平放在深色或木色桌面、拍全四个纸角且勿裁切，系统会自动拉正并纠偏方向；请勿直接导入原始测试 PDF。'
           : '③ 双点朝左上，只扫正面：一张纸放稿台点「稿台扫描并校准」，放输稿器点「输稿器扫描并校准」。也可导入扫描件或手机拍照图（手机拍照请平放在深色或木色桌面、拍全四个纸角，系统会自动拉正）。请勿直接导入原始测试 PDF。'}
       </p>
+      {scanHint && <p className="rounded-lg bg-white p-2 text-xs leading-5 text-teal-900">校准使用已保存的扫描仪。{scanHint}</p>}
       <div className="flex flex-wrap gap-2">
         {scanCapabilities?.flatbed !== false && (
           <button type="button" disabled={!checked||!!action} className={primary} onClick={()=>void run('scan','flatbed')}>

@@ -365,6 +365,7 @@ export const api = {
   scanStatus: (id:string) => request<{active:boolean; message:string}>('/api/scan/status' + scanQuery(id)),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
+    hanvon_batch_driver?: false;
     scan?: boolean; duplex?: boolean; scan_mode?: ScanMode;
     append?: boolean;
     kind: 'blank' | 'context';
@@ -381,12 +382,13 @@ export const api = {
       cancel ? { method: 'POST' } : {},
     ),
   importStack: (body: {
+    hanvon_batch_driver?: false;
     import_id?: string;
     source: 'scan' | 'pdf' | 'photos' | 'mobile';
     paths?: string[];
     scan_mode?: 'flatbed' | 'feeder' | 'feeder_duplex';
     duplex?: boolean;
-    answer_source?: 'teacher' | 'student' | 'blank';
+    answer_source?: 'teacher' | 'student' | 'blank' | 'student_card';
     name?: string; class_id?: string;
   }, scanId?:string) => request<{ teacher_pages: number; count: number; feed_warnings: string[]; setup: SetupState; state: WorkspaceState }>(
     '/api/setup/import-stack' + scanQuery(scanId), { method: 'POST', body: JSON.stringify(body) }),
@@ -447,7 +449,7 @@ export const api = {
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
-  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }, scanId?:string) =>
+  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; hanvon_batch_driver?:false; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }, scanId?:string) =>
     request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import' + scanQuery(scanId), {
       method: 'POST',
       body: JSON.stringify(body),

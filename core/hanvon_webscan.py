@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import time
 import socket
-from threading import Timer
+from threading import Event, Timer
 from core.scan_control import check, ScanStopped
 
 
@@ -66,15 +66,13 @@ class FinishFeed(Exception):pass
 
 
 class FeedActivity:
-    def __init__(self,folder,progress,*,driver_ui=False,duplex=False,cancel=None):
+    def __init__(self,folder,progress,*,duplex=False,cancel=None):
         self.folder,self.progress=folder,progress
         self.last=self.poll=time.monotonic()
         self.size=(0,0)
         self.started=self.last
         self.event=cancel
         self.duplex=duplex
-        self.waiting=driver_ui
-        self.wait_hint=''
         self.state=None
         self.first=None
         self.reported=0
@@ -101,7 +99,6 @@ class FeedActivity:
         if self.first is None:
             self.first=now
             self.record('first',1)
-        self.waiting=False
         self.last=now
         if self.event is not None:
             self.event.scan_status=None
@@ -129,10 +126,6 @@ class FeedActivity:
             self.size=size
             self.advance()
             self.progress(f'汉王正在写入第 {size[0]} 面 · 等待驱动回传')
-        elif self.waiting:
-            if now-self.started>=15 and int(now-self.started)%5==0:
-                self.progress(self.wait_hint+'若进纸已停且驱动无响应，请点「停止扫描」。')
-            return
         elif now-self.last>=15 and int(now-self.last)%5==0:
             report=f'驱动报数 {self.reported}，' if self.reported else ''
             self.progress(f'汉王{report}已收到 {self.received} 面，驱动落盘 {self.size[0]} 面。等待新数据 {int(now-self.last)} 秒，若驱动无响应请点「停止扫描」。')
@@ -263,12 +256,30 @@ def _page(data, paper, index, encoded=None):
 
 
 def capture_webscan(settings, directory, paper, duplex, progress, cancel):
-    """Keep the scanner profile and calibration key stable across quality changes."""
+    """两种旧档均只走免窗口采集。保留原档名作校准键，忽略旧调图开关。"""
+    from core.scan_quality import enhanced_scan
     notify = settings.get('_notify_pages')
-    if settings.get('scanner_profile') == PROFILE and settings.get('hanvon_quality') == 'software':
-        from core.scan_quality import enhanced_scan
+    if getattr(cancel, 'defer_webscan_cleanup', False):
+        # 桌面服务在整个导入事务成功后清理。
         return enhanced_scan(scan_web, directory, paper, duplex, progress, notify, cancel)
-    return scan_web(directory, paper, duplex, progress, notify, driver_ui=True, cancel=cancel)
+    # 其他入口同样在处理完最后一面后才清理，防止增强异常丢失已收原图。
+    event = cancel if cancel is not None else Event()
+    event.defer_webscan_cleanup = True
+    event.webscan_folder = None
+    try:
+        pages = enhanced_scan(scan_web, directory, paper, duplex, progress, notify, event)
+        check(event)
+    except Exception as exc:
+        if folder := getattr(event,'webscan_folder',None):
+            raise recovery_error(folder,exc) from exc
+        raise
+    else:
+        if folder := getattr(event,'webscan_folder',None):
+            shutil.rmtree(folder,ignore_errors=True)
+        return pages
+    finally:
+        event.defer_webscan_cleanup = False
+        event.webscan_folder = None
 
 
 def _stop_scan(ws,activity):
@@ -308,23 +319,17 @@ def _stop_scan(ws,activity):
 
 
 def _read_scan(ws,directory,paper,duplex,progress,notify=None,driver_ui=False,cancel=None,trace=None):
+    # 保留 driver_ui 参数只为兼容旧调用。发送端始终由纸羽控制参数。
     folder=Path(directory).resolve()
-    activity=trace or FeedActivity(folder,progress,driver_ui=driver_ui,duplex=duplex,cancel=cancel)
+    activity=trace or FeedActivity(folder,progress,duplex=duplex,cancel=cancel)
     device=_device(ws,cancel,activity)
     command=dict(command='scan',device=device,showui=0,scannerdefaultsettings=0,
                  resolution=300,pixeltype=2,rotation=0,duplex=int(duplex),typefile=1,
                  multidoc=0,storepath=str(folder),headfile='GradeDesk')
-    if driver_ui:
-        command.update(showui=1,scannerdefaultsettings=1)
-        # WebScan ignores pixeltype, duplex and rotation when the TWAIN UI owns them.
-        side = '双面' if duplex else '单面正面'
-        activity.wait_hint=(f'等待汉王 TWAIN 调图和首面回传 · 请选择{side}、彩色、300 DPI、{paper[0]:g} × {paper[1]:g} mm，保留空白页。'
-                            '参考亮度 +15、对比度 +35、Gamma 1.20。')
-        progress(activity.wait_hint)
     check(cancel)
     ws.send(json.dumps(command,ensure_ascii=False))
     activity.last=activity.poll=time.monotonic()
-    activity.record('wait_twain' if driver_ui else 'start_feed',int(duplex))
+    activity.record('start_feed',int(duplex))
     try:
         pages=_collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity)
         activity.record('complete',len(pages))
@@ -341,16 +346,6 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
     start=activity.last
     pages=[];paths=[];last_count=None;seen=set()
     digests=[]
-    def read_page(data, index, encoded=None):
-        page = _page(data, paper, index, encoded)
-        if command.get('showui'):
-            if page['scan_dpi'] != 300 or page['scan_policy'] == 'rescan':
-                raise ValueError(f'汉王驱动第 {index} 面为 {page["scan_px"][0]} × {page["scan_px"][1]} 像素，'
-                                 f'请在 TWAIN 中选择 300 DPI、{paper[0]:g} × {paper[1]:g} mm，并保留整张纸边。')
-            page['scan_source'] = 'Hanvon WebScan TWAIN'
-        return page
-
-    # TWAIN 调图等待只豁免首面前的空闲检查，单次采集总上限仍为一小时。
     while True:
         try:
             key,value=_message(ws,start+3600,cancel,activity)
@@ -406,7 +401,7 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
             encoded=value if key=='encoded' else None
             data=base64.b64decode(encoded,validate=True) if encoded is not None else value
             if len(pages)>=200:raise ValueError('请分批扫描，每批最多 200 面。')
-            page=read_page(data,len(pages)+1,encoded)
+            page=_page(data,paper,len(pages)+1,encoded)
             try:activity.preserve(len(pages)+1,data)
             except OSError as exc:raise ValueError('无法暂存回传图像，请检查恢复目录权限和磁盘空间。') from exc
             pages.append(page)
@@ -435,7 +430,7 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
             raise ValueError('扫描文件不在本次临时目录中或文件过大。')
         data=path.read_bytes()
         if i>len(digests):
-            pages.append(read_page(data,i))
+            pages.append(_page(data,paper,i))
             activity.received=len(pages)
             activity.record('received',len(pages))
             check(cancel)
@@ -478,12 +473,12 @@ def scan_web(directory,paper,duplex,progress,notify=None,driver_ui=False,cancel=
     root=Path(os.environ.get('LOCALAPPDATA',tempfile.gettempdir()))/'GradeDesk'/'ScanRecovery'
     root.mkdir(parents=True,exist_ok=True)
     folder=Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'),dir=root)).resolve()
-    trace=FeedActivity(folder,progress,driver_ui=driver_ui,duplex=duplex,cancel=cancel)
-    trace.record('start',int(driver_ui))
+    trace=FeedActivity(folder,progress,duplex=duplex,cancel=cancel)
+    trace.record('start',0)
     keep=True
     try:
         with _connection() as ws:
-            pages=_read_scan(ws,folder,paper,duplex,progress,notify,driver_ui,cancel,trace)
+            pages=_read_scan(ws,folder,paper,duplex,progress,notify,False,cancel,trace)
         check(cancel)
         if getattr(cancel,'manual_finish',False):
             if len(list(folder.glob('GradeDesk*.png')))>len(pages):

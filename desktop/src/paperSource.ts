@@ -30,7 +30,21 @@ export function hasExistingWork(setup: SetupState) {
 }
 
 export function canAppend(setup: SetupState | null) {
-  return !!setup && !setup.card_mode && setup.blank.length > 0 && !hasExistingWork(setup);
+  return !!setup && !setup.card_mode && !setup.student_card_template && setup.blank.length > 0 && !hasExistingWork(setup);
+}
+
+export function canStartCardStack(setup: SetupState | null) {
+  return !!setup?.card_mode && !setup.student_card_template && !setup.blank.length && !setup.context.length
+    && !hasExistingWork(setup);
+}
+
+export function stackImportOptions(method: 'scan' | 'files' | 'mobile', paths: string[], duplex: boolean,
+  answerSource: PaperSource | 'student_card') {
+  const source = method === 'files' ? (paths.some(path => /\.pdf$/i.test(path)) ? 'pdf' : 'photos') : method;
+  return {
+    source, paths, duplex, scan_mode: duplex ? 'feeder_duplex' : 'feeder',
+    answer_source: answerSource, hanvon_batch_driver: false,
+  } as const;
 }
 
 // 留空跳过核数，格式有误时先让老师更正。

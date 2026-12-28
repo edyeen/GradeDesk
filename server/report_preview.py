@@ -39,6 +39,7 @@ def report_signature(session, runs, scope, stats, paper, options, blank_path):
         templates.append((_image_key(page), _image_key(clean), page.get('pdf_mm'), clean.get('pdf_mm'),
                           page.get('header_box'), page.get('local_ocr'), page.get('answer_mode'),
                           page.get('report_teacher_sheet'), page.get('student_consensus'), page.get('teacher_layout'),
+                          page.get('student_card_template'),
                           clean.get('student_consensus'), clean.get('teacher_layout')))
     # Samples may come from other batches even when statistics cover just one.
     submissions = [(s.get('id'), s.get('batch_id'), s.get('student_id'), s.get('student_name'),

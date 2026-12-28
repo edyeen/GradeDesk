@@ -13,7 +13,8 @@ MAX_PAPERS = 20
 
 
 def needs_background(page):
-    return bool((page.get('answer_mode') and not page.get('student_consensus'))
+    return bool(page.get('student_card_template')
+                or (page.get('answer_mode') and not page.get('student_consensus'))
                 or (page.get('report_teacher_sheet') and not page.get('clean_reference')))
 
 

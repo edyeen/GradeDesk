@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { api, pickOpenFile } from '../api';
 import type { DeviceDetection, MarkOptions, MarkPreviewGeometry, SystemInfo } from '../types';
-import { driverReference, twainProfile, webScanProfile } from '../hanvon';
+import { scanHint, webScanProfile, windowsProfile, windowsScanners } from '../hanvon';
 import { windowsScannerEdit } from '../windowsEquipment';
 import { DeviceCalibration } from './DeviceCalibration';
 import { Modal } from './Modal';
@@ -23,7 +23,6 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [customH, setCustomH] = useState('297');
   const [printerName, setPrinterName] = useState('');
   const [scannerProfile, setScannerProfile] = useState('');
-  const [quality, setQuality] = useState('driver');
   const [scannerExe, setScannerExe] = useState('');
   const [scanDpi, setScanDpi] = useState('300');
   const [detected, setDetected] = useState<DeviceDetection | null>(null);
@@ -33,7 +32,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const exeInput = useRef<HTMLInputElement>(null);
   const profileInput = useRef<HTMLInputElement>(null);
   const windows = info.platform === 'windows';
-  const scan = windowsScannerEdit(savedDevices ?? {}, scannerExe, scannerProfile, quality);
+  const scan = windowsScannerEdit(savedDevices ?? {}, scannerExe, scannerProfile);
+  const paper: [number, number] = paperPreset === '__custom__'
+    ? [Number(customW), Number(customH)] : info.papers[paperPreset] ?? [0, 0];
+  const calibrationHint = savedDevices ? scanHint(info.platform, savedDevices, paper, info.papers) : '';
   const needsFix = windows && scan.changed && !!(scan.exeError || scan.profileError);
 
   const [marks, setMarks] = useState<MarkOptions>({ wrong: 'circle', hide_correct: false });
@@ -48,9 +50,9 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   }, [error]);
 
   function restoreScanner(devices: Record<string, string>) {
-    setScannerProfile(devices.scanner_profile ?? '');
+    const profile = devices.scanner_profile ?? '';
+    setScannerProfile(windows ? windowsProfile(profile) : profile);
     setScannerExe(devices.scanner_exe ?? '');
-    setQuality(devices.hanvon_quality === 'software' ? 'software' : 'driver');
     setScanDpi(devices.scan_dpi ?? '300');
     setError(null);
   }
@@ -97,7 +99,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
     setError(null);
     try {
       const res = await api.detectDevices();
-      setDetected(res);
+      setDetected(windows ? { ...res, scanners: windowsScanners(res.scanners) } : res);
       if (res.printers.length > 0) {
         setPrinterName(prev => prev || res.printers[0].name);
       }
@@ -292,31 +294,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             )}
           </div>
 
-          {info.platform === 'windows' && (scannerProfile === webScanProfile || scannerProfile === twainProfile) && (
-            <div className="space-y-2 rounded-xl border border-teal-200 bg-teal-50/50 p-4">
-              <label className="block text-sm font-medium text-teal-950">
-                汉王 HW-3125 · 扫描画质
-                <select
-                  className="mt-2 w-full rounded-lg border border-teal-200 bg-white px-3 py-2 text-sm"
-                  value={scannerProfile === twainProfile ? 'driver' : quality}
-                  onChange={(e) => {
-                    if (e.target.value === 'software') setScannerProfile(webScanProfile);
-                    setQuality(e.target.value);
-                  }}
-                >
-                  <option value="driver">汉王 TWAIN 调图（推荐）</option>
-                  <option value="software">纸羽自动增强（不弹窗）</option>
-                </select>
-              </label>
-              {scannerProfile === twainProfile || quality === 'driver' ? (
-                <p className="text-xs leading-5 text-teal-900">
-                  保存后，每批扫描会打开汉王窗口。首次请调好亮度、对比度并在驱动中保存。{driverReference}
-                  每次核对彩色、300 DPI、纸型和单双面，关闭跳过空白页，保留完整纸边。纸羽直接使用驱动图像。
-                </p>
-              ) : (
-                <p className="text-xs leading-5 text-teal-900">纸羽控制单双面，采集 300 DPI 彩色图像并自动增强，同时保留原图。</p>
-              )}
-            </div>
+          {windows && scannerProfile === webScanProfile && (
+            <p className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 text-xs leading-5 text-teal-900">
+              汉王 WebScan 使用输稿器，单份、整叠、补扫与校准均免调图。扫描时请保留完整纸边。
+            </p>
           )}
 
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
@@ -439,7 +420,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                   className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm outline-none focus:border-teal-500 aria-invalid:border-amber-600"
                 />
                 <p id="equipment-profile-help" aria-live="polite" className={scan.profileError ? 'text-amber-900' : ''}>
-                  {scan.profileError || (scannerProfile === webScanProfile || scannerProfile === twainProfile
+                  {scan.profileError || (scannerProfile === webScanProfile
                     ? '汉王 WebScan 请用输稿器，按实际设备选择单面或双面。'
                     : '配置名要与 NAPS2 中保存的名称一致。检测使用已保存的程序，更换程序后请先保存设置再检测。')}
                 </p>
@@ -457,6 +438,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           </div>
           </fieldset>
           <DeviceCalibration
+            scanHint={calibrationHint}
             key={JSON.stringify([printerName.trim(), paperPreset, customW, customH])}
             size={paperPreset==='__custom__' ? customW+'x'+customH : info.papers[paperPreset]?.join('x') || ''}
             printer={printerName.trim()} platform={info.platform} scanCapabilities={info.scan_capabilities} setBusy={setCalBusy} />

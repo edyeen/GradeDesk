@@ -407,6 +407,8 @@ export interface SubjectSettings {
 }
 
 export interface SetupState { card_mode?:boolean;
+  student_card_template?: boolean;
+  card_question_count?: number;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
   teacher_answers: boolean;
@@ -480,6 +482,7 @@ export interface PendingScanState {
 }
 
 export interface SubmissionSummary {
+  paper_check?: boolean;
   sheet_id?: string;
   index: number;
   sheet_no: number;

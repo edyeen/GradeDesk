@@ -226,8 +226,6 @@ def grade_template(config,questions,template_pages,submission,paper,record,progr
 def _grade_template(config,questions,template_pages,submission,paper,record,progress=lambda x:None,paper_frames=None,
                    *,only_ids=None,rewrite_ids=(),review_modes=None,prepared=None,evidence_cache=None,review_floor=None):
     questions=seed_layout(copy.deepcopy(questions));registrations={};results=[];review_pages={}
-    guided=bool(config.get('_grading_mode'))
-    group_size=8 if guided else 6
     from core.review_cleanup import normalize_question
     for q in questions:normalize_question(q)
     spelling={q['id']:spec for q in questions if (spec:=spelling_spec(q)) is not None}
@@ -237,9 +235,14 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
     if prepared is None:prepared=prepare_submission(template_pages,submission,questions,progress)
     for page_no,(aligned,reg) in prepared.items():
         template=template_pages[page_no-1]
-        physical=template.get('paper_reference')=='physical_blank_v093'
-        projected=template.get('reference_kind')==STUDENT_REFERENCE
-        frame=(paper_frames or {}).get(page_no) if not physical else None
+        student_card=bool(template.get('student_card_template'))
+        # 学生卡没有空白底图。混合卡的书写题只读本人的裁图，缺框时也不退回整页双图。
+        guided=bool(config.get('_grading_mode')) or student_card
+        group_size=8 if guided else 6
+        physical_paper=template.get('paper_reference')=='physical_blank_v093'
+        physical=physical_paper and not student_card
+        projected=not student_card and template.get('reference_kind')==STUDENT_REFERENCE
+        frame=(paper_frames or {}).get(page_no) if not physical_paper else None
         frame_warning=None
         from core.print_geometry import verified_scan_trim
         if needs_paper_frame(template,paper) and frame is None and not verified_scan_trim(template,reg,paper):
@@ -906,7 +909,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             if parallel:
                 from core.spending import init_request_runtime
                 init_request_runtime(config)
-            tf_ref=ref if ref is not None else decode(template)
+            tf_ref=ref if ref is not None or student_card else decode(template)
             for start in range(0,len(tf),group_size):
                 args=(config,tf[start:start+group_size],send_a,tf_ref,ink,competing,paper,record)
                 kwargs=dict(frame=frame,floors=review_floor,peers=peers)

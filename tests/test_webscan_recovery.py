@@ -63,13 +63,177 @@ class WebScanRecovery(unittest.TestCase):
     def log(self):
         return (self.recovery / 'scan_timing.log').read_text(encoding='utf8')
 
-    def test_configuration_and_progress_have_separate_clocks(self):
-        self.frames('@HWStateInfo@0', '@HWNum@0', 450, '@HWNum@1', 350, '@HWNum@2',
+    def routes(self, profile=web.PROFILE, quality='driver'):
+        from server.app import create_app
+        with patch('server.app.configure_logging'):
+            app = create_app(data_dir=self.root/'session')
+        self.addCleanup(app.state.tasks.shutdown)
+        session = app.state.session
+        session.local_preferences.devices.update(scanner_profile=profile, hanvon_quality=quality)
+        session.project.setdefault('settings', {})['paper'] = self.paper
+        return session, {r.path: r.endpoint for r in app.routes if hasattr(r, 'endpoint')}
+
+    def test_saved_driver_stack_without_ui_24_faces_keeps_originals_on_reopen(self):
+        from core.project_store import load_project
+        from server.app import StackImportBody
+        session, routes = self.routes()
+        before = dict(session.local_preferences.devices)
+        images = []
+        for i in range(24):
+            stream = io.BytesIO()
+            im = Image.new('RGB', (120,180), 'white')
+            im.putpixel((5+i,9), (204,204,204))
+            im.save(stream, 'PNG', dpi=(300,300))
+            images.append(stream.getvalue())
+        self.frames(*images, '@HWNum@12', '@HWStateInfo@-1')
+        body = StackImportBody(duplex=True, scan_mode='feeder_duplex', hanvon_batch_driver=True)
+        result = routes['/api/setup/import-stack'](body, 'stack')
+        self.assertEqual((result['teacher_pages'],result['count']), (2,11))
+        self.assertEqual(self.commands(), ['GetDeviceList','scan'])
+        params = json.loads(self.ws.send.call_args.args[0])
+        self.assertEqual([params[k] for k in ('showui','scannerdefaultsettings','resolution','pixeltype','duplex')],
+                         [0,0,300,2,1])
+        self.assertIn('start_feed 1', self.log())
+        self.assertNotIn('wait_twain', self.log())
+        self.assertEqual(session.local_preferences.devices, before)
+        project = load_project(session.path)
+        pages = project['blank'] + [p for row in project['submissions'] for p in row['pages']]
+        self.assertTrue(all(p['scan_enhanced'] for p in pages))
+        self.assertEqual([wf.image_bytes(p['raw_scan']) for p in pages], images)
+        self.assertFalse(list(self.recovery.rglob('Page*.png')))
+
+    def test_pending_driver_option_and_old_twain_profile_cannot_open_window(self):
+        from server.app import PendingImportBody
+        session, routes = self.routes(web.DRIVER_UI)
+        session.project['blank'] = [{'name':'front'}, {'name':'back'}]
+        for side, use_ui in [('fronts',True), ('backs',False)]:
+            self.frames(*([self.image]*7), '@HWStateInfo@-1')
+            opts = {'hanvon_batch_driver':True} if use_ui else {}
+            body = PendingImportBody(scan=True, side=side, paths=[], scan_mode='feeder', **opts)
+            routes['/api/batches/pending/import'](body, side)
+            params = json.loads(self.ws.send.call_args.args[0])
+            self.assertEqual((params['showui'],params['duplex']), (0,0))
+            pages = session.project['pending_scan'][side]
+            self.assertEqual(len(pages), 7)
+            self.assertTrue(all(p['scan_enhanced'] for p in pages))
+        self.assertEqual(session.local_preferences.devices['scanner_profile'], web.DRIVER_UI)
+        self.assertEqual(self.commands().count('scan'), 2)
+
+    def test_single_sided_stack_and_no_configuration(self):
+        from server.app import StackImportBody
+        session, routes = self.routes('')
+        self.frames(*([self.image]*9), '@HWNum@9', '@HWStateInfo@-1')
+        result = routes['/api/setup/import-stack'](StackImportBody(scan_mode='feeder'), 'simplex')
+        self.assertEqual((result['teacher_pages'], result['count']), (1,8))
+        params = json.loads(self.ws.send.call_args.args[0])
+        self.assertEqual((params['showui'],params['duplex']), (0,0))
+        self.assertEqual(session.local_preferences.devices['scanner_profile'], '')
+
+    def test_fit_working_copy_after_preserving_a4_and_enhance_once(self):
+        from core import scan_quality
+        from core.scan_size import measurement
+        def png(size):
+            stream = io.BytesIO()
+            Image.new('RGB',size,'white').save(stream, 'PNG', dpi=(300,300))
+            return stream.getvalue()
+        paper = [195,270]
+        original = png((2480,3508))
+        fitted = png((2303,3189))
+        before = web._page(original, paper, 1)
+        self.frames(original, '@HWStateInfo@-1')
+
+        def fit(page, target):
+            self.assertEqual(target, paper)
+            self.assertEqual(page, before)
+            self.assertEqual(next(self.recovery.rglob('Page*.png')).read_bytes(), original)
+            # 即使几何处理改写传入对象，也不得污染原始纸张测量。
+            page['scan_px'][0] = 0
+            page.update(measurement((2303,3189), target))
+            page['image'] = base64.b64encode(fitted).decode()
+            return page
+
+        settings = dict(scanner_profile=web.DRIVER_UI, hanvon_quality='driver', _hanvon_batch_driver=True)
+        with patch('core.hanvon_paper.fit_hanvon_page', side_effect=fit) as adjust, \
+                patch.object(scan_quality, 'enhance', wraps=scan_quality.enhance) as enhance:
+            page, = web.capture_webscan(settings,self.root,paper,False,self.progress.append,self.stop)
+            self.assertEqual(page['raw_scan'], before)
+            self.assertEqual(wf.image_bytes(page['raw_scan']), original)
+            self.assertEqual(page['scan_px'], [2303,3189])
+            self.assertEqual(page['pdf_mm'], paper)
+            self.assertTrue(page['scan_enhanced'])
+            repeat = scan_quality.enhanced_scan(lambda *a,**kw:[page], self.root,paper,False,
+                                                self.progress.append,None,self.stop)
+            self.assertEqual(repeat, [page])
+            self.assertEqual(adjust.call_count,1)
+            self.assertEqual(enhance.call_count,1)
+        self.assertEqual(self.commands(), ['GetDeviceList','scan'])
+        self.assertEqual(json.loads(self.ws.send.call_args.args[0])['showui'], 0)
+
+    def test_uncertain_edge_preserves_measurement_and_scan_policy(self):
+        self.frames(self.data, self.data, '@HWStateInfo@-1')
+        def uncertain(page, paper):
+            page['scan_px'][0] = 0
+            raise ValueError('纸边不可靠')
+        with patch('core.hanvon_paper.fit_hanvon_page', side_effect=uncertain):
+            pages = web.capture_webscan({},self.root,[195,270],True,self.progress.append,self.stop)
+        self.assertEqual(len(pages), 2)
+        for page in pages:
+            self.assertEqual(page['scan_px'], [120,180])
+            self.assertEqual(page['scan_policy'], 'rescan')
+            self.assertEqual(page['pdf_mm'], page['raw_scan']['pdf_mm'])
+            self.assertIsNot(page['scan_px'], page['raw_scan']['scan_px'])
+            self.assertEqual(wf.image_bytes(page['raw_scan']), self.data)
+
+    def test_failed_worker_does_not_abort_reception_or_remove_recovery_files(self):
+        failed = threading.Event()
+        def fail(*args):
+            failed.set()
+            raise ValueError('增强编码失败')
+        def second_page():
+            self.assertTrue(failed.wait(3))
+            return self.data
+        self.frames(self.data,second_page,*([self.data]*5),'@HWStateInfo@-1')
+        with patch('core.scan_quality.enhance',side_effect=fail), self.assertRaisesRegex(ValueError,'保留了 7 面'):
+            web.capture_webscan({},self.root,self.paper,False,self.progress.append,self.stop)
+        self.assertEqual(self.commands(), ['GetDeviceList','scan'])
+        self.assertEqual([f.read_bytes() for f in self.recovery.rglob('Page*.png')], [self.data]*7)
+
+    def test_cancel_skips_queued_enhancement_and_publication(self):
+        from core.scan_quality import enhanced_scan
+        notify = Mock()
+        def stop_on_first(page):
+            self.stop.set()
+            return page
+        with patch('core.scan_quality.enhance',side_effect=stop_on_first) as enhance:
+            with self.assertRaises(ScanStopped):
+                enhanced_scan(lambda *a,**kw: [{'image':self.image[3:]} for _ in range(30)], self.root, self.paper, False,
+                              self.progress.append, notify, self.stop)
+        self.assertLessEqual(enhance.call_count, 2)
+        notify.assert_not_called()
+
+    def test_card_paper_and_teacher_template_always_use_no_ui(self):
+        from server.app import SetupImportBody
+        session, routes = self.routes()
+        self.frames(self.image, '@HWStateInfo@-1')
+        routes['/api/setup/import'](SetupImportBody(kind='blank',paths=[],scan=True,scan_mode='feeder'), 'template')
+        self.assertEqual(json.loads(self.ws.send.call_args.args[0])['showui'], 0)
+        self.assertTrue(session.project['blank'][0]['scan_enhanced'])
+        session.project['card_mode'] = True
+        self.frames(*([self.image]*6), '@HWStateInfo@-1')
+        body = SetupImportBody(kind='context',paths=[],scan=True,scan_mode='feeder',card_paper='blank',answer_key=True)
+        routes['/api/setup/import'](body, 'paper')
+        self.assertEqual(json.loads(self.ws.send.call_args.args[0])['showui'], 0)
+        self.assertEqual(len(session.project['context']), 6)
+        self.assertTrue(all(p['card_paper']=='blank' for p in session.project['context']))
+
+    def test_legacy_configuration_uses_same_feed_clock(self):
+        self.frames('@HWStateInfo@0', '@HWNum@0', 300, '@HWNum@1', 350, '@HWNum@2',
                     320, self.image, 320, self.data, '@HWStateInfo@-1')
         self.assertEqual(len(self.scan()), 2)
-        self.assertIn('等待汉王 TWAIN', self.progress[0])
+        self.assertEqual(json.loads(self.ws.send.call_args.args[0])['showui'], 0)
+        self.assertNotIn('wait_twain', self.log())
         self.assertIn('990.0 秒', self.progress[-1])
-        self.assertIn('450.00 first', self.log())
+        self.assertIn('300.00 first', self.log())
         self.assertIn('complete 2', self.log())
         self.assertFalse(list(self.recovery.rglob('*.png')))
 
@@ -84,7 +248,7 @@ class WebScanRecovery(unittest.TestCase):
         self.assertNotIn('private-synthetic', self.log())
 
     def test_total_limit_and_software_limit(self):
-        self.frames(3601, '@HWStateInfo@5')
+        self.frames(*[s for i in range(1,12) for s in (320, '@HWNum@'+str(i))], 81, '@HWStateInfo@5')
         with self.assertRaisesRegex(ValueError, '一小时'):
             self.scan()
         self.frames(361, '@HWStateInfo@5')
@@ -108,7 +272,7 @@ class WebScanRecovery(unittest.TestCase):
         self.assertIn('state 20', self.log())
         self.assertEqual(len(list(self.recovery.rglob('Page*.png'))), 5)
 
-    def test_no_file_and_no_ack_during_configuration(self):
+    def test_no_file_and_no_ack_before_first_page(self):
         def cancel():
             self.stop.set()
             raise TimeoutError
@@ -169,14 +333,8 @@ class WebScanRecovery(unittest.TestCase):
 
     def test_stack_cancel_after_five_no_ack_scoped_to_this_job(self):
         from fastapi import HTTPException
-        from server.app import StackImportBody, create_app
-        with patch('server.app.configure_logging'):
-            app = create_app(data_dir=self.root/'session')
-        self.addCleanup(app.state.tasks.shutdown)
-        session = app.state.session
-        session.local_preferences.devices['scanner_profile'] = web.DRIVER_UI
-        session.project.setdefault('settings', {})['paper'] = self.paper
-        routes = {r.path: r.endpoint for r in app.routes if hasattr(r, 'endpoint')}
+        from server.app import StackImportBody
+        session, routes = self.routes(web.DRIVER_UI)
         stop = routes['/api/scan/stop']
         status = routes['/api/scan/status']
 
@@ -197,6 +355,7 @@ class WebScanRecovery(unittest.TestCase):
         self.assertFalse(status('job')['active'])
         self.assertFalse(session.project.get('blank') or session.project.get('batches'))
         self.assertEqual(self.commands(), ['GetDeviceList','scan','stopscan'])
+        self.assertIn('start_feed 0', self.log())
         self.assertEqual(len(list(self.recovery.rglob('Page*.png'))), 5)
         for stage in ('start', 'first', 'received 5', 'user_stop', 'stop_timeout'):
             self.assertIn(stage, self.log())

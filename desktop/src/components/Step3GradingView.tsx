@@ -87,8 +87,7 @@ export function Step3GradingView({
   const [pendingClassId, setPendingClassId] = useState('');
   const [bookletPages, setBookletPages] = useState('');
   const {scanning, setScanning, scanMessage, stopScan, stopping} = useScanProgress();
-  const [scanDuplex, setScanDuplex] = useState(false);
-  const driverHint = scanHint(info.platform, state.devices, scanDuplex);
+  const webScanHint = scanHint(info.platform, state.devices, state.project.paper, info.papers);
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const booklet = (data?.blank_count ?? 0) > 2;
   const scanSources = singleScanSources(info.platform, state.devices?.scanner_profile)
@@ -225,9 +224,9 @@ export function Step3GradingView({
       if (!scan && paths.length === 0) return;
       if (booklet && !window.confirm('每份按模板页码 ' + (bookletPages.trim() || '1-' + data?.blank_count) +
         ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
-      setScanDuplex(side === 'duplex');
       const scanId = setScanning(scan);
       const res = await api.importPendingPages({
+        hanvon_batch_driver: false,
         scan, scan_mode: scanMode, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
         booklet_pages: booklet ? bookletPages : undefined,
       }, scanId);
@@ -460,7 +459,6 @@ export function Step3GradingView({
       const paths = mode ? [] : await pickOpenFiles('选择同一名学生的补扫文件', ['pdf','jpg','jpeg','png']);
       if (!mode && !paths.length) return;
       const scanId = setScanning(!!mode);
-      setScanDuplex(mode==='feeder_duplex');
       setRescan({...rescan, images:undefined, token:undefined});
       const r=await api.previewRescan(rescan.batch,rescan.index,{sheet_id:rescan.id,side:rescan.side,scan_mode:mode,paths},scanId);
       setRescan({...rescan,...r});
@@ -544,6 +542,7 @@ export function Step3GradingView({
       {rescan && target && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-3">
         <div role="dialog" aria-label="单张补扫" className="max-h-[95vh] w-full max-w-4xl overflow-auto rounded-xl bg-white p-4 text-sm">
           <h2 className="font-bold">补扫原纸 {target.sheet_no} · {target.student_name || target.name}</h2>
+          {webScanHint && <p className="mt-2 rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">{webScanHint}</p>}
           <p className="my-2 text-slate-600">请确认同一学生和正背顺序。确认后备份整个项目，仅此份需重新批改。原教师改判保存在备份中，请核对后再归档。</p>
           <div className="flex flex-wrap items-center gap-2">
             {target.page_count===2 && <select disabled={busy} className="rounded border p-2" value={rescan.side}
@@ -780,6 +779,7 @@ export function Step3GradingView({
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="truncate font-medium text-slate-800">{sub.name}</div>
+                          {sub.paper_check && !sub.excluded && <div className="text-xs text-amber-700">纸边或尺寸待核对，请预览原卷</div>}
                           <div className="text-[11px] text-slate-400">{sub.page_count} 面
                             {activeRoom && !sub.excluded && <button type="button" disabled={pairingLocked} onClick={()=>showHeader(sub.index)}
                               className={'ml-2 text-xs font-medium underline '+(chosenSid?'text-teal-700':'text-amber-800')}>
@@ -1055,7 +1055,6 @@ export function Step3GradingView({
       >
         <div className="space-y-4">
           {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 whitespace-pre-line break-words">{error}</p>}
-          {scanning && !scanMessage && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>
@@ -1092,6 +1091,7 @@ export function Step3GradingView({
             <span className="text-xs text-slate-500">按进纸顺序填写，如 1-3,5。双面连续扫描每份需偶数面。</span>
           </label>}
           <div className="space-y-2">
+            {webScanHint && <p className="rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">{webScanHint}</p>}
             <div className="flex flex-wrap items-center gap-2">
               {scanSources.map(({ mode, label }) => (
                 <button key={label} type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40"

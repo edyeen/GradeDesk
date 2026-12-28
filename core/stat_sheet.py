@@ -198,7 +198,7 @@ def base_image(template):
     from core.report_background import requires_review, needs_background
     if requires_review(template) and not needs_background(template):
         raise ValueError('底图由学生卷合成，请在新版第 5 步逐页预览确认，或选择同版空白稿。')
-    if template.get('answer_mode') and not template.get('student_consensus'):
+    if template.get('student_card_template') or (template.get('answer_mode') and not template.get('student_consensus')):
         raise ValueError('当前底图来自学生原卷，为避免公开学生作答，请先选择同一套空白试题作讲评底图。')
     if template.get('report_teacher_sheet'):
         clean=template.get('clean_reference')

@@ -142,11 +142,10 @@ class Workflow:
         from core.hanvon_stack import HANVON_PROFILE
         from core.hanvon_webscan import PROFILE,DRIVER_UI,probe
         form=dialog_ui.form(w)
-        ttk.Label(form,text='汉王 WebScan 默认使用 TWAIN 调图，直连需 NAPS2。选择彩色 300 DPI，关闭跳过空白页。',wraplength=690).pack(pady=12)
+        ttk.Label(form,text='汉王 WebScan 使用免窗口扫描，纸羽自动增强并保留原图。直连需 NAPS2。选择彩色 300 DPI，关闭跳过空白页。',wraplength=690).pack(pady=12)
         ttk.Entry(form,textvariable=exe,width=90).pack();ttk.Button(form,text='选择 NAPS2.Console.exe',command=lambda:exe.set(filedialog.askopenfilename(parent=w,filetypes=[('程序','*.exe')]) or exe.get())).pack()
-        ttk.Label(form,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(form,textvariable=profile,values=[HANVON_PROFILE,PROFILE,DRIVER_UI,'GradeDesk'],width=45).pack()
-        software=tk.BooleanVar(value=s.get('hanvon_quality')=='software')
-        ttk.Checkbutton(form,text='WebScan 试用通道改用纸羽自动增强（不弹驱动窗口）',variable=software).pack()
+        if profile.get()==DRIVER_UI:profile.set(PROFILE)
+        ttk.Label(form,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(form,textvariable=profile,values=[HANVON_PROFILE,PROFILE,'GradeDesk'],width=45).pack()
         def check_service(repair=False):
             from core.hanvon_webscan import repair_listener
             if repair and not messagebox.askokcancel('修复汉王连接','请确认已停止进纸，且其他程序没有在使用扫描仪。将重启没有活动连接的汉王后台，不会进纸。',parent=w):return
@@ -177,7 +176,7 @@ class Workflow:
             elif not Path(executable).is_file() or not config:
                 messagebox.showerror('扫描设备配置','请选择有效的 NAPS2.Console.exe，并填写扫描配置名称。',parent=w)
                 return
-            try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config,hanvon_quality='software' if software.get() else 'driver'))
+            try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config,hanvon_quality='software' if config in (PROFILE,DRIVER_UI) else s.get('hanvon_quality','driver')))
             except OSError as exc:messagebox.showerror('无法保存到本机',str(exc),parent=w);return
             self.status.set('已保存本机扫描连接，新项目将沿用。');close()
         foot=dialog_ui.action_bar(w)

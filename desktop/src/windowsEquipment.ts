@@ -1,4 +1,4 @@
-import { twainProfile, webScanProfile } from './hanvon.ts';
+import { windowsProfile, webScanProfile } from './hanvon.ts';
 
 type Devices = Record<string, string>;
 
@@ -34,13 +34,12 @@ function profileIssue(name: string) {
 
 // Windows saves the profile and console as a pair. Omitting both preserves the
 // saved connection when only paper, marks or printer settings are being edited.
-export function windowsScannerEdit(saved: Devices, path: string, name: string, quality: string) {
+export function windowsScannerEdit(saved: Devices, path: string, name: string) {
   const exe = unquote(path);
-  const profile = name.trim();
+  const profile = windowsProfile(name.trim());
   const previousExe = saved.scanner_exe ?? '';
-  const direct = profile === webScanProfile || profile === twainProfile;
-  const changed = path.trim() !== previousExe || profile !== (saved.scanner_profile ?? '') ||
-    (profile === webScanProfile && quality !== (saved.hanvon_quality === 'software' ? 'software' : 'driver'));
+  const direct = profile === webScanProfile;
+  const changed = path.trim() !== previousExe || profile !== windowsProfile(saved.scanner_profile ?? '');
   let exeError = direct && exe === previousExe ? '' : consoleIssue(exe);
   let profileError = profileIssue(profile);
   if (!direct && !exe && previousExe && profile) {
@@ -53,7 +52,7 @@ export function windowsScannerEdit(saved: Devices, path: string, name: string, q
   if (changed && !exeError && !profileError) {
     updates.scanner_profile = profile;
     if (exe && (!direct || exe !== previousExe)) updates.scanner_exe = exe;
-    if (profile === webScanProfile) updates.hanvon_quality = quality;
+    if (direct) updates.hanvon_quality = 'software';
   }
   return { changed, exeError, profileError, updates };
 }
