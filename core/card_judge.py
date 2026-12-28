@@ -10,6 +10,7 @@ PROMPT += ('按插入符和箭头将明确属于本题的补写并入原答，�
 
 def card(run,row,q):
     from core.review_fast import crop_boxes
+    from core.spelling import _raw_answer_keys, only_single_words, printed_initial_suffix, spelling_spec
     from core.image_store import cached_rgb
     from core.geometry import encode
     from PIL import ImageDraw
@@ -32,6 +33,13 @@ def card(run,row,q):
     def reading(r):
         return {k:str(r[k])[:180] for k in ('transcription','verdict','reason','note','revision_state') if r and r.get(k)}
     payload={k:q.get(k) for k in ('type','prompt','answer','rubric','option_letters')}
+    spec=spelling_spec(q)
+    if spec and only_single_words(spec[0]):
+        # 大题里也可能有必写要求，终审只需知道本题适用的规则。
+        initial=any(printed_initial_suffix(q,key) for key in _raw_answer_keys(q))
+        rule=('允许只写与所印首字母匹配的后半词，印刷首字母与正确后半词之间的空格不扣分。'
+              if initial else '必须写全单词，不可自行补齐缺失的首字母。')
+        payload['单词书写规则']=rule+'保留实际空格，手写单词内部断成两段且字母完整时判半对。'
     payload.update(初判=reading(item.get('first') or row.get('tf_reading') or row),复判=reading(item.get('second') or row.get('tf_second')),疑点=str(row.get('reason',''))[:200])
     return PROMPT+json.dumps(payload,ensure_ascii=False),[encode(np.asarray(cut),'本题原卷')]
 
@@ -51,10 +59,29 @@ def ask(config,inputs,record):
     return reply
 
 
+def _matches_spelling(q,answer,verdict,spec):
+    from core.spelling import _clean, adjacent_printed_word_issue, only_single_words, split_word_verdict
+    keys,sensitive=spec
+    single=only_single_words(keys)
+    text=_clean(answer).strip('.,;:\'"').strip() if single else answer.strip()
+    if not text or adjacent_printed_word_issue(q,text,keys,sensitive):
+        return False
+    if single and '?' in text:return False
+    norm=lambda s:''.join(s.split()) if sensitive else ''.join(s.split()).casefold()
+    compact=norm(text)
+    matched=[key for key in keys if norm(key)==compact]
+    if ' ' in text and (single or only_single_words(matched)):
+        # 词内断开与印刷首字母分隔的分数不同。不能删掉空格后让两种分数都通过。
+        return verdict==split_word_verdict(q,text,spec)
+    # 独立词组仍允许按原规则核对连写和分写。
+    if (verdict!='incorrect')!=bool(matched):return False
+    return verdict!='partial' or (len(text.split())==2 and any(' ' not in k for k in keys))
+
+
 def adjudicate(row,q,reply,paper):
     from core.layout import place_mark,review_issue
     from core.choices import choice_key,has_choice_rubric,choice_letters
-    from core.spelling import adjacent_printed_word_issue, spelling_spec
+    from core.spelling import spelling_spec
     if not isinstance(reply,dict) or reply.get('confidence')!='high':return False
     verdict=reply.get('verdict')
     answer=reply.get('answer')
@@ -75,12 +102,7 @@ def adjudicate(row,q,reply,paper):
     spec=spelling_spec(q)
     evidence={}
     if spec and spec[0]:
-        if adjacent_printed_word_issue(q, answer.strip(), spec[0], spec[1]):
-            return False
-        norm=lambda s:''.join(s.split()) if spec[1] else ''.join(s.split()).casefold()
-        match=norm(answer) in {norm(k) for k in spec[0]}
-        if (verdict!='incorrect')!=match:return False
-        if verdict=='partial' and not (len(answer.split())==2 and any(' ' not in k for k in spec[0])):return False
+        if not _matches_spelling(q,answer,verdict,spec):return False
     elif verdict=='partial':
         from core.engine import apply_rubric, grammar_half_rule
         checked=apply_rubric(q,dict(transcription=answer.strip(),is_blank=False,uncertain=False),reply)
