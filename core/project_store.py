@@ -1,5 +1,4 @@
 """Write project snapshots atomically and recover unsigned drafts."""
-from functools import lru_cache
 import hashlib
 import json
 import os
@@ -185,7 +184,10 @@ def write_project(path, project, *, expected_base=None, expected_sidecar=_UNSET)
     """Commit a portable v2 project, then release in-memory Base64 copies."""
     target = Path(path).resolve()
     with _STORE_LOCK:
-        check_review_save(target, expected_base, expected_sidecar=expected_sidecar)
+        if expected_sidecar is _UNSET:
+            # 兼容未提供批注基线的旧调用方，也要防止准备资源期间发生外部写入。
+            expected_sidecar = review_sidecar_signature(target)
+        expected_base = check_review_save(target, expected_base, expected_sidecar=expected_sidecar)
         assets = AssetWriter(target)
         # These fields are already structured model/score records. Their page
         # images live in review_pages, so a save needn't walk every glyph box.
@@ -193,23 +195,24 @@ def write_project(path, project, *, expected_base=None, expected_sidecar=_UNSET)
         opaque.update(id(run[key]) for run in project.get('runs', [])
                       for key in _RUN_HISTORY_FIELDS if key in run)
 
-        def manifest_stamp():
-            try:
-                return _file_stamp(target.stat())
-            except FileNotFoundError:
-                return None
+        def manifest_matches(base):
+            # 只有实际删除旧资源时才复查，不遍历或重读仍在使用的图片。
+            if base is None:
+                return not target.exists()
+            return _same_review_base(base, review_file_signature(target))
 
-        original_stamp = manifest_stamp()
+        def check_before_replace():
+            if expected_base is None and target.exists():
+                raise OSError('保存期间磁盘上的项目内容已变化，请另存为其他文件。')
+            check_review_save(target, expected_base, expected_sidecar=expected_sidecar)
+
         try:
             snapshot = assets.snapshot(project, opaque)
             snapshot['version'] = PROJECT_VERSION
             manifest = _project_manifest(snapshot, assets)
-            _write_atomic(
-                target, manifest,
-                before_replace=lambda: check_review_save(target, expected_base, expected_sidecar=expected_sidecar),
-            )
+            _write_atomic(target, manifest, before_replace=check_before_replace)
         except Exception:
-            assets.discard_import(lambda: manifest_stamp() == original_stamp)
+            assets.discard_import(lambda: manifest_matches(expected_base))
             raise
         saved_stamp = _file_stamp(target.stat())
         saved_digest = _review_digest(target, saved_stamp)
@@ -218,14 +221,9 @@ def write_project(path, project, *, expected_base=None, expected_sidecar=_UNSET)
         assets.bind_saved_pages()
         project['version'] = PROJECT_VERSION
         # The previous resources stay in place until the new manifest exists.
-        clean_assets(assets.root, assets.keep, current=lambda: _file_stamp(target.stat()) == saved_stamp)
-        return {
-            'size': saved_stamp[0],
-            'mtime_ns': saved_stamp[1],
-            'sha256': saved_digest,
-            'project_id': project.get('project_id'),
-            'revision': project.get('revision', 0),
-        }
+        saved = _base_fields(saved_stamp, saved_digest, project)
+        clean_assets(assets.root, assets.keep, current=lambda: manifest_matches(saved))
+        return saved
 
 
 def _review_path(path):
@@ -237,9 +235,9 @@ def _file_stamp(stat):
     return stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_ino
 
 
-@lru_cache(maxsize=16)
 def _review_digest(path,stamp):
-    # Cache by file state so moving a mark never re-reads a large project.
+    # Windows 原地等长写入可保留整个 stamp，包括创建时间和文件编号。
+    # stamp 只能辅助发现读取中的变化。每次核验都从磁盘流式计算，不跨操作复用摘要。
     is_sidecar = Path(path).name.endswith('.review.json')
     busy_msg = (
         '待合并的批注记录（.review.json）正在更新，请稍后重试。'
@@ -258,7 +256,11 @@ def _review_digest(path,stamp):
 def review_file_signature(path,project=None):
     path=Path(path).resolve()
     stamp=_file_stamp(path.stat())
-    base={'size':stamp[0],'mtime_ns':stamp[1],'sha256':_review_digest(path,stamp)}
+    return _base_fields(stamp, _review_digest(path,stamp), project)
+
+
+def _base_fields(stamp,digest,project):
+    base={'size':stamp[0],'mtime_ns':stamp[1],'sha256':digest}
     if project is not None:
         base.update(project_id=project.get('project_id'),revision=project.get('revision',0))
     return base
@@ -304,43 +306,79 @@ def _same_sidecar_signature(saved, current):
     return saved.get('size') == current.get('size') and bool(saved.get('sha256')) and saved['sha256'] == current.get('sha256')
 
 
+def _check_sidecar(path, expected):
+    if not _same_sidecar_signature(expected, review_sidecar_signature(path)):
+        raise OSError('检测到其他程序更新了待合并的批注记录（.review.json）。原批注记录已保留，请先重新打开项目合并或使用「另存为」。')
+
+
+def verify_review_snapshot(path, project, before, sidecar):
+    """Only bind a classic editor to the versions seen before loading and any save prompt."""
+    with _STORE_LOCK:
+        base = review_file_signature(path, project)
+        if not _same_review_base(before, base):
+            raise OSError('打开期间项目文件已变化，请重新打开。')
+        if not _same_sidecar_signature(sidecar, review_sidecar_signature(path)):
+            raise OSError('打开期间复核记录（.review.json）已变化，请重新打开。')
+        return base
+
+
 def check_review_save(path, expected_base=None, *, expected_sidecar=_UNSET):
-    """Protect a saved project and any outstanding journal before a full save."""
+    """Check the save target and return its verified content baseline, if present."""
     if expected_sidecar is not _UNSET:
-        current_sidecar = review_sidecar_signature(path)
-        if not _same_sidecar_signature(expected_sidecar, current_sidecar):
-            raise OSError('检测到其他程序更新了待合并的批注记录（.review.json）。原批注记录已保留，请先重新打开项目合并或使用「另存为」。')
-    if expected_base is None and not _review_path(path).exists():
-        return
+        _check_sidecar(path, expected_sidecar)
+    if expected_base is None and not Path(path).exists() and not _review_path(path).exists():
+        return None
     base = review_file_signature(path)
     if expected_base is not None and not _same_review_base(expected_base, base):
         raise OSError('磁盘上的项目内容已变化。请用「另存为」保存当前版本。')
     _read_review_edits(path, base, strict=True)
+    return base
 
 
 def _run_identity(run):
     return [run.get(k) for k in ('submission','revision','time','model','comparison_only')]
 
 
-def write_review_edits(path,project,run,rows,*,expected_base=None):
-    """Commit only changed results against the exact saved project baseline."""
+def write_review_edits(path,project,run,rows,*,expected_base=None,expected_sidecar=_UNSET):
+    """Compatibility API returning only the main file signature."""
+    base, _ = write_review_checkpoint(path,project,run,rows,expected_base=expected_base,
+                                      expected_sidecar=expected_sidecar)
+    return base
+
+
+def write_review_checkpoint(path,project,run,rows,*,expected_base=None,expected_sidecar=_UNSET):
+    """Commit changed results and return both baselines for the next classic edit."""
     with _STORE_LOCK:
-        base=review_file_signature(path,project)
+        # 已持有内容基线时只用它准备临时文件，真正替换前必须从磁盘复核。
+        # 这样每次松开鼠标只需流式读取一次旧版内嵌大图的项目。
+        if isinstance(expected_base,dict) and expected_base.get('sha256'):
+            base = _base_fields(_file_stamp(Path(path).stat()), expected_base['sha256'], project)
+        else:
+            base = review_file_signature(path,project)
         if expected_base is not None and not _same_review_base(expected_base,base):
             raise OSError('磁盘上的项目内容已变化，请先确认保存版本。')
         index=next((i for i,item in enumerate(project['runs']) if item is run),None)
         if index is None:
             raise ValueError('当前批改记录已变化，请重新选择试卷。')
+        if expected_sidecar is _UNSET:
+            expected_sidecar = review_sidecar_signature(path)
+        else:
+            _check_sidecar(path, expected_sidecar)
         runs=_read_review_edits(path,base,strict=True)
         current=runs.setdefault(str(index),{'identity':_run_identity(run),'rows':{}})
         if current['identity']!=_run_identity(run):
             raise ValueError('批改记录已变化，请先保存项目。')
         current['rows'].update({row['id']:row for row in rows})
-        latest=review_file_signature(path,project)
-        if not _same_review_base(base,latest):
-            raise OSError('原项目文件已在其他程序中更新，请先确认保存版本。')
-        write_json_atomic(_review_path(path),{'version':2,'base':latest,'runs':runs})
-        return latest
+
+        def check_before_replace():
+            if not _same_review_base(base,review_file_signature(path,project)):
+                raise OSError('原项目文件已在其他程序中更新，请先确认保存版本。')
+            _check_sidecar(path, expected_sidecar)
+
+        data = _json_bytes({'version':2,'base':base,'runs':runs})
+        _write_atomic(_review_path(path), data, before_replace=check_before_replace)
+        # 不重新采样可能已被其他窗口改写的文件，只认可自己的提交内容。
+        return base, {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
 
 
 def restore_review_edits(path,project,*,on_conflict=None):
@@ -391,11 +429,10 @@ def clear_review_edits_if_matches(path, expected_sidecar):
     if expected_sidecar is None:
         return False
     try:
-        current = review_sidecar_signature(path)
-        if current is None or not _same_sidecar_signature(expected_sidecar, current):
-            return False
-        _review_path(path).unlink(missing_ok=True)
-        return True
+        with _STORE_LOCK:
+            _check_sidecar(path, expected_sidecar)
+            _review_path(path).unlink(missing_ok=True)
+            return True
     except OSError:
         return False
 
@@ -403,8 +440,9 @@ def clear_review_edits_if_matches(path, expected_sidecar):
 def clear_merged_review_edits(path,project,expected_base=None):
     """Remove the old journal after Save As only if the new file contains it."""
     try:
-        sidecar=_review_path(path)
-        stamp=_file_stamp(sidecar.stat())
+        sidecar = review_sidecar_signature(path)
+        if sidecar is None:
+            return
         base=review_file_signature(path)
         if expected_base is not None and not _same_review_base(expected_base,base):
             return
@@ -420,8 +458,8 @@ def clear_merged_review_edits(path,project,expected_base=None):
             current={row['id']:row for row in run['results']}
             if any(current.get(key)!=row for key,row in change['rows'].items()):
                 return
-        if _file_stamp(sidecar.stat())==stamp:
-            clear_review_edits(path)
+        if _same_review_base(base,review_file_signature(path)):
+            clear_review_edits_if_matches(path,sidecar)
     except (OSError,ValueError):
         pass  # A newer or unreadable journal stays available at the old path.
 
@@ -433,10 +471,14 @@ def clear_draft(path, project):
         return
     with _STORE_LOCK:
         try:
+            if _review_path(target).exists():
+                return
+            before = review_file_signature(target)
             saved = _read_json(target)
-            if saved.get('project_id') == project['project_id']:
+            if (saved.get('project_id') == project['project_id']
+                    and _same_review_base(before, review_file_signature(target))
+                    and not _review_path(target).exists()):
                 target.unlink()
-                clear_review_edits(target)
-                clean_assets(asset_directory(target), set())
+                clean_assets(asset_directory(target), set(), current=lambda: not target.exists())
         except (OSError, ValueError):
             pass  # A retained draft is recoverable even if cleanup failed.

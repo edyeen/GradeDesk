@@ -15,7 +15,9 @@ from core.dual_review import SCOPES, validate_connection, endpoint_identity
 from core.check_style import install_check_style
 from core.classrooms import ClassRegister, register_path
 from core.image_store import ImageAssetError, image_pil
-from core.project_store import clear_draft,has_content,load_project,new_project,project_id,write_project,clear_review_edits,clear_merged_review_edits,review_file_signature
+from core.project_store import (clear_draft,has_content,load_project,new_project,project_id,write_project,
+                                clear_review_edits_if_matches,clear_merged_review_edits,verify_review_snapshot,
+                                review_file_signature,review_sidecar_signature)
 from core.grading_ui import action_menu
 from core import theme
 from core.device_help import show as device_help
@@ -27,6 +29,12 @@ from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFF
 from core.version import APP_TITLE
 
 ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
+def _read_snapshot(path,notices):
+ baseline=review_file_signature(path)
+ sidecar=review_sidecar_signature(path)
+ return load_project(path,review_notice=notices.append),baseline,sidecar
+
+
 class App(Workflow):
  def __init__(self,root):
   self.root=root;root.title(APP_TITLE)
@@ -1694,11 +1702,13 @@ class App(Workflow):
    old_base=getattr(self,'_review_file_baseline',None)
    same_path=bool(old_path and Path(old_path).resolve()==Path(path).resolve())
    self.sync_settings(redraw=False);project_id(self.project)
-   write_project(path,self.project,expected_base=old_base if same_path else None)
-   clear_review_edits(path)
+   sidecar=getattr(self,'_review_sidecar_baseline',None) if same_path else None
+   saved=write_project(path,self.project,expected_base=old_base if same_path else None,expected_sidecar=sidecar)
+   clear_review_edits_if_matches(path,sidecar)
    if old_path and not same_path:
     clear_merged_review_edits(old_path,self.project,old_base)
-   self.path=path;self._review_file_baseline=review_file_signature(path,self.project);clear_draft(self.autosave_path,self.project);self.status.set('项目已保存。')
+   self.path=path;self._review_file_baseline=saved;self._review_sidecar_baseline=None
+   clear_draft(self.autosave_path,self.project);self.status.set('项目已保存。')
    if shell:=getattr(self,'shell',None):
     shell.set_dirty(False);shell.remember(path)
     if shell.home and has_content(self.project):shell.activate(0)
@@ -1708,11 +1718,14 @@ class App(Workflow):
  def recover_draft(self):
   if self.path or has_content(self.project) or not self.autosave_path.exists():return
   try:
-   data=load_project(self.autosave_path)
+   notices=[]
+   data,before,sidecar=_read_snapshot(self.autosave_path,notices)
    if has_content(data) and messagebox.askyesno('恢复草稿','找到上次未正式保存的项目。现在恢复？'):
-    self.load_into_app(data,None);self.status.set('草稿已恢复。请点击「保存」选择正式项目文件。')
+    verify_review_snapshot(self.autosave_path,data,before,sidecar)
+    self.load_into_app(data,None)
+    self.status.set(notices[-1] if notices else '草稿已恢复。请点击「保存」选择正式项目文件。')
   except (OSError,ValueError) as e:messagebox.showerror('无法恢复草稿',str(e))
- def load_into_app(self,data,path):
+ def load_into_app(self,data,path,*,baseline=None,sidecar=None):
   from core.answers import confirm_rubric
   for q in data.get('questions',()):
    if q.get('confirmed'):confirm_rubric(q)
@@ -1720,7 +1733,8 @@ class App(Workflow):
   except (OSError,ValueError):self.status.set('设备设置未能保存到本机，当前项目仍可使用原配置。')
   from core.review_cleanup import repair_saved_review
   fixed,_=repair_saved_review(data)
-  self._review_file_baseline=review_file_signature(path,data) if path else None
+  self._review_file_baseline=baseline if path else None
+  self._review_sidecar_baseline=sidecar if path else None
   self.reviewpane.history.clear()
   scan_window=getattr(self,'batch_scan_window',None)
   if scan_window and scan_window.winfo_exists():scan_window.destroy()
@@ -1744,18 +1758,22 @@ class App(Workflow):
   if self.locked():return
   try:
    notices=[]
-   data=load_project(path,review_notice=notices.append)
+   data,before,sidecar=_read_snapshot(path,notices)
    if self.save_before_replacing():
     selected=Path(path).resolve()
     if self.path and Path(self.path).resolve()==selected:
-     notices.clear();data=load_project(path,review_notice=notices.append)
+     notices.clear();data,before,sidecar=_read_snapshot(path,notices)
+    # “保存当前项目”对话框可能长时间停留。安装数据前再核验，绝不将旧内容绑定到新摘要。
+    baseline=verify_review_snapshot(path,data,before,sidecar)
     template=data.pop('card_template',False)
     if template:data.pop('project_id',None)
-    self.load_into_app(data,None if template or selected==self.autosave_path.resolve() else path)
+    self.load_into_app(data,None if template or selected==self.autosave_path.resolve() else path,
+                       baseline=baseline,sidecar=None if notices else sidecar)
     if self.path and getattr(self,'shell',None):self.shell.remember(self.path)
     if notices:self.status.set(notices[-1])
   except FileNotFoundError:messagebox.showerror('找不到项目','请同步到本机，或点击「打开」选择项目的新位置。')
   except ImageAssetError as e:messagebox.showerror('无法读取项目资源',str(e))
+  except OSError as e:messagebox.showerror('打开失败',str(e))
   except Exception as e:messagebox.showerror('打开失败','请使用本程序保存的可信项目文件。'+str(e))
  def new(self):
   if self.locked():return
