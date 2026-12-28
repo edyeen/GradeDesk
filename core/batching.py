@@ -166,6 +166,10 @@ def corner_marks(project,run,rows=None):
     for row in run['results'] if rows is None else rows:
         q=questions.get(row.get('id'))
         if not q or q.get('page')!=row['page'] or row.get('position_pending'):continue
+        if q.get('omr_boxes'):
+            from core.omr_marks import place
+            place(row,q,[width,height],run=run,questions=questions.values())
+            continue
         box=q.get('write_box')
         if not valid_box(box):continue
         reg=run.get('registrations',{}).get(str(row['page']),{})

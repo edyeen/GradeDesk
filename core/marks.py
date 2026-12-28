@@ -67,7 +67,7 @@ def paper_mark_inputs(row,question,run):
         ink=physical_box(ink,frame)
     return q,ink
 
-def styled_box(row,question,options,paper,*,run=None):
+def _ordinary_box(row,question,options,paper,*,run=None):
     """Calculate the final box once, always starting from the saved original."""
     opts=mark_options(options)
     original=row.get('mark_box')
@@ -93,24 +93,47 @@ def styled_box(row,question,options,paper,*,run=None):
     x,y=max(.003,min(.997-w,x)),max(.003,min(.997-h,y))
     return [x,y,x+w,y+h]
 
-def output_rows(rows,project,options,paper,*,run=None):
-    qs={q['id']:q for q in project.get('questions',[])}
-    return [dict(r,_display_box=styled_box(r,qs.get(r['id']),options,paper,run=run)) for r in rows]
+def _display_boxes(row,q,options,paper,run,questions):
+    if q and q.get('omr_boxes'):
+        from core.omr_marks import automatic, mark_boxes
+        if automatic(row,q):
+            boxes=mark_boxes(row,q,paper,run=run,questions=questions)
+            return [display_mark_box(box,row['verdict'],options,paper) for box in boxes]
+    return [_ordinary_box(row,q,options,paper,run=run)]
 
-def review_symbol(row,q,options,paper,*,run=None):
-    b=styled_box(row,q,options,paper,run=run)
-    if not valid_box(b) or row.get('position_pending'):return None
+def styled_box(row,question,options,paper,*,run=None):
+    boxes=_display_boxes(row,question,options,paper,run,())
+    return boxes[0] if boxes else None
+
+def output_rows(rows,project,options,paper,*,run=None):
+    questions=project.get('questions',[])
+    qs={q['id']:q for q in questions}
+    output=[]
+    for row in rows:
+        boxes=_display_boxes(row,qs.get(row['id']),options,paper,run,questions)
+        if not boxes:
+            raise ValueError(f"{row.get('label') or row['id']} 填涂或题号位置待确认，请先在第 4 步核对。")
+        # 此处只展开绘制副本，多选仍是一条判分记录。
+        output.extend(dict(row,_display_box=box) for box in boxes)
+    return output
+
+def review_symbol(row,q,options,paper,*,run=None,questions=()):
+    boxes=_display_boxes(row,q,options,paper,run,questions)
+    if not boxes or not all(valid_box(b) for b in boxes) or row.get('position_pending'):return None
     opts=mark_options(options)
     verdict=row.get('verdict')
-    box=[v*paper[i%2] for i,v in enumerate(b)]
     paths=[]
-    if verdict in CHECK_VERDICTS:
-        style=opts.get('tick') or row.get('check_style') or '轻快勾'
-        if verdict!='correct' or not opts['hide_correct']:
-            paths=[check_points(style,box)]
-            if verdict=='partial':paths.append(partial_slash_points(style,box))
-    elif verdict=='incorrect' and opts['wrong']=='cross':paths=cross_lines(box)
-    return dict(box=b,paper=paper,paths=paths,circle=verdict=='incorrect' and opts['wrong']=='circle')
+    for b in boxes:
+        box=[v*paper[i%2] for i,v in enumerate(b)]
+        if verdict in CHECK_VERDICTS:
+            style=opts.get('tick') or row.get('check_style') or '轻快勾'
+            if verdict!='correct' or not opts['hide_correct']:
+                paths.append(check_points(style,box))
+                if verdict=='partial':paths.append(partial_slash_points(style,box))
+        elif verdict=='incorrect' and opts['wrong']=='cross':paths.extend(cross_lines(box))
+    symbol=dict(box=boxes[0],paper=paper,paths=paths,circle=verdict=='incorrect' and opts['wrong']=='circle')
+    if len(boxes)>1:symbol['boxes']=boxes
+    return symbol
 
 def wrong_symbol(options):
     return '×' if mark_options(options)['wrong']=='cross' else '○'

@@ -75,8 +75,16 @@ def _review_token(session, run, row):
 
 def _enrich_row(session, run, row, question, original):
     from core.marks import review_symbol
-    init_mark(row, question)
     paper=(session.project.get('settings') or {}).get('paper') or session.equipment['paper']
+    saved_row = row
+    if (question or {}).get('omr_boxes'):
+        # 旧作业可能保存了整行候选框。仅在显示副本上更新拖动起点，保留原记录和撤销凭据。
+        from core.omr_marks import place
+        row = dict(row)
+        if not row.get('position_pending') and not row.get('geometry_review'):
+            place(row, question, paper, run=run, questions=session.project['questions'])
+    else:
+        init_mark(row, question)
     side = row.get('page', 1)
     aligned = bool(run.get('review_pages', {}).get(str(side)))
     crop_rect, target_box = crop_boxes(run, row, question or {}, aligned)
@@ -99,13 +107,13 @@ def _enrich_row(session, run, row, question, original):
         'geometry_review': bool(row.get('geometry_review', False)),
         'geometry_note': row.get('geometry_note') or '',
         'mark_box': row.get('mark_box'),
-        'symbol': review_symbol(row,question,session.mark_options,paper,run=run),
+        'symbol': review_symbol(row,question,session.mark_options,paper,run=run,questions=session.project.get('questions', [])),
         'check_style': row.get('check_style') or '轻快勾',
         'reading_summary': _reading_text(run, row, original),
         'crop_rect': crop_rect,
         'target_box': target_box,
         'score': score(row),
-        'review_token': _review_token(session, run, row),
+        'review_token': _review_token(session, run, saved_row),
     }
 
 
@@ -340,7 +348,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             position_confirmed = True
 
         # Blank items can anchor to the printed question number or write box when missing mark_box.
-        if row.get('is_blank') and not valid_box(row.get('mark_box')):
+        if not q.get('omr_boxes') and row.get('is_blank') and not valid_box(row.get('mark_box')):
             mark_q, _ = paper_mark_inputs(row, q, run)
             anchor = next((b for b in (row.get('print_number_bbox'), mark_q.get('number_bbox'), mark_q.get('write_box')) if valid_box(b)), None)
             if anchor is not None:
@@ -353,11 +361,14 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 init_mark(row)
                 position_confirmed = True
 
-        if teacher_decided and 'mark_box' not in payload:
+        if teacher_decided and 'mark_box' not in payload and not q.get('omr_boxes'):
             reshape_mark_for_verdict(row, old_verdict, q, paper, run=run)
 
         if transcription_only_edit:
             reconcile_teacher_transcription(row, q, paper, run=run)
+        if q.get('omr_boxes') and (teacher_decided or transcription_only_edit):
+            from core.omr_marks import place
+            place(row, q, paper, run=run, questions=session.project['questions'])
 
         explicit_reviewed = payload.get('reviewed')
         if explicit_reviewed is False:

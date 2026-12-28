@@ -1,3 +1,4 @@
+import { useScanProgress } from '../useScanProgress';
 import { useEffect, useState } from 'react';
 import { api, pickOpenFile, pickSaveFile } from '../api';
 
@@ -8,6 +9,7 @@ export function DeviceCalibration({size,printer,platform,scanCapabilities,setBus
   const [status,setStatus]=useState<Status>();
   const [checked,setChecked]=useState(false);
   const [action,setAction]=useState('');
+  const {setScanning, scanMessage, stopScan, stopping} = useScanProgress();
   const [message,setMessage]=useState('');
   const [error,setError]=useState('');
   const [manual,setManual]=useState<[string,string,string,string]>(['0','0','0','0']);
@@ -49,7 +51,7 @@ export function DeviceCalibration({size,printer,platform,scanCapabilities,setBus
         if(parsed.some(v=>!Number.isFinite(v))) throw new Error('请输入有效的毫米数字（范围 −25 到 25）。');
         shifts=parsed as [number,number,number,number];
       }
-      const res=await api.deviceSheet(kind,size,printer,path,checked,shifts,scanMode);
+      const res=await api.deviceSheet(kind,size,printer,path,checked,shifts,scanMode,setScanning(kind==='scan'));
       setStatus(res);
       if(res.shifts && res.shifts.length>=4){
         setManual([0,1,2,3].map(i=>String(res.shifts![i])) as [string,string,string,string]);
@@ -71,7 +73,7 @@ export function DeviceCalibration({size,printer,platform,scanCapabilities,setBus
         setMessage(kind==='print'?'已提交打印，请测量纸上的两条线。':'已导出。请选相同纸型，按实际大小打印。');
       }
     } catch(e) {setError((e as Error).message);}
-    finally {setAction('');setBusy(false);}
+    finally {setScanning(false);setAction('');setBusy(false);}
   }
 
   const btn='rounded-lg border bg-white px-3 py-2 text-sm disabled:opacity-40';
@@ -127,8 +129,9 @@ export function DeviceCalibration({size,printer,platform,scanCapabilities,setBus
         <button type="button" disabled={!checked||!!action} className={btn} onClick={()=>void run('import')}>
           导入照片或扫描件并校准
         </button>
-        {action==='scan' && <button type="button" className={btn} onClick={()=>void api.stopScan()}>停止扫描</button>}
+        {action==='scan' && <button type="button" className={btn} disabled={stopping} onClick={stopScan}>停止扫描</button>}
       </div>
+      {scanMessage && <p role="status">{scanMessage}</p>}
       <details className="rounded-lg border border-teal-200/80 bg-white/75 px-3 py-2 text-xs text-slate-700">
         <summary className="cursor-pointer font-medium text-teal-900">手动输入偏移（不想拍照或扫描时可直接填）</summary>
         <div className="mt-2.5 space-y-2">
@@ -155,6 +158,6 @@ export function DeviceCalibration({size,printer,platform,scanCapabilities,setBus
     </>}
     {action && <p>正在处理，请稍候…</p>}
     {message && <p className="text-teal-900">{message}</p>}
-    {error && <p className="text-red-700">{error}</p>}
+    {error && <p className="text-red-700 whitespace-pre-line break-words">{error}</p>}
   </section>;
 }

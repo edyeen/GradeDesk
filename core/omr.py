@@ -404,8 +404,9 @@ def read(gray, boxes, *, baseline=None, multi=False):
     return letters[best_idx], levels, mode_note
 
 
-def grade(q, gray, reg, paper, baseline=None):
-    from core.layout import place_mark
+def grade(q, gray, reg, paper, baseline=None, *, questions=()):
+    from core.omr_marks import place
+    from core.marks import variant
     boxes = q['omr_boxes']
     multi = '多选' in str(q.get('type', '')) or len(str(q.get('answer', '')).strip()) > 1
     raw_ref = ''.join(ch for ch in str(q.get('answer', '')).strip().upper() if ch in 'ABCDEFGH')
@@ -452,9 +453,10 @@ def grade(q, gray, reg, paper, baseline=None):
     )
     if ratio is not None:
         r['score_ratio'] = ratio
-    if not text:
-        r['candidate_bbox'] = q['write_box']
-    place_mark(r, q, paper)
+    r.update(coordinate_space='template', check_style=variant(r['id']))
+    place(r, q, paper, questions=questions)
+    if r['position_pending']:
+        r['reviewed'] = False
     return r
 
 

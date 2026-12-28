@@ -1,0 +1,155 @@
+"""匿名填涂卡，核对实涂格、复核改判和两类 PDF 的实际笔画。"""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import fitz
+import numpy as np
+
+from core.digital import export
+from core.geometry import encode
+from core.layout import output_issue
+from core.marks import output_rows, review_symbol
+from core.omr import grade, rect
+from core.print_output import write_face_pdf
+from server.review_print_ops import _face_plan_for_batch, get_review_run, update_review_item
+from server.session import WorkspaceSession
+
+
+PAPER = [195, 270]
+
+
+class OmrMarks(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.s = WorkspaceSession(self.folder)
+        self.cells = [[x/1000, .30, (x+40)/1000, .32] for x in (200, 270, 340, 410)]
+        self.q = dict(id='q', page=1, label='17', answer='B', type='涂卡单选', confirmed=True,
+                      number_bbox=[.12,.30,.15,.32], write_box=rect(self.cells), omr_boxes=self.cells)
+
+    def read(self, text):
+        gray = np.full((1000,1000), 255, np.uint8)
+        for letter in text:
+            x = 200 + 'ABCD'.index(letter)*70
+            gray[300:320, x:x+40] = 0
+        row = grade(self.q, gray, dict(alignment_checked=True), PAPER)
+        page = dict(encode(np.repeat(gray[:,:,None], 3, axis=2)), pdf_mm=PAPER)
+        self.run_data = dict(submission=0, revision=1, coordinate_space='template',
+                             review_pages={'1':page}, results=[row])
+        self.s.project.update(revision=1, card_mode=True, blank=[page], settings=dict(paper=PAPER),
+            questions=[self.q], batches=[dict(id='b', name='test')],
+            submissions=[dict(id='s', batch_id='b', name='001', pages=[page], mapping=[1])],
+            runs=[self.run_data])
+        return row
+
+    def edit(self, **changes):
+        return update_review_item(self.s, 0, 'q', changes)['run']['items'][0]
+
+    def assert_ellipse(self, box, cell):
+        x,y,u,v = box
+        a,b,c,d = cell
+        np.testing.assert_allclose([x+u,y+v], [a+c,b+d])
+        self.assertAlmostEqual(((c-a)/(u-x))**2+((d-b)/(v-y))**2, 1)
+
+    def test_actual_fill_wrong_then_correct_and_teacher_position(self):
+        row = self.read('D')
+        self.assertEqual(row['verdict'], 'incorrect')
+        self.assert_ellipse(row['mark_box'], self.cells[3])
+        item = self.edit(verdict='correct', is_blank=False)
+        x,y,u,v = item['symbol']['box']
+        self.assertGreater(y, .32)
+        self.assertAlmostEqual((x+u)/2, .43)
+        self.assertGreater((u-x)*PAPER[0], 7)
+        self.assertTrue(all(py > .32*PAPER[1] for _,py in item['symbol']['paths'][0]))
+        moved = [.53,.42,.57,.44]
+        self.edit(mark_box=moved, confirm_position=True)
+        self.assertEqual(self.edit(verdict='incorrect')['symbol']['box'], moved)
+        self.assertEqual(output_rows([row], self.s.project, {}, PAPER)[0]['_display_box'], moved)
+
+    def test_unread_then_confirmed_blank_replaces_even_a_legacy_candidate(self):
+        row = self.read('')
+        self.assertEqual(row['verdict'], 'needs_review')
+        self.assertIsNone(review_symbol(row, self.q, {}, PAPER))
+        row.update(mark_box=self.q['write_box'], position_pending=True, geometry_review=True)
+        item = self.edit(verdict='incorrect', is_blank=True, reviewed=True)
+        self.assert_ellipse(item['symbol']['box'], self.q['number_bbox'])
+        self.assertFalse(item['issue'] or item['position_pending'] or item['geometry_review'])
+        self.assertIsNone(output_issue(row))
+        self.assertTrue(row['reviewed'])
+        self.assertEqual(_face_plan_for_batch(self.s,'b',1)[0]['rows'][0]['_display_box'], item['symbol']['box'])
+
+    def test_missing_number_and_ambiguous_single_never_guess_from_answer(self):
+        self.q.pop('number_bbox')
+        row = self.read('AC')
+        self.assertEqual(row['verdict'], 'needs_review')
+        self.assertIsNone(self.edit(verdict='incorrect', is_blank=False)['symbol'])
+        self.assertTrue(row['position_pending'])
+        row['print_number_bbox'] = self.q['write_box']
+        self.assertTrue(self.edit(verdict='incorrect', is_blank=True)['position_pending'])
+        with self.assertRaises(ValueError):
+            _face_plan_for_batch(self.s,'b',1)
+        item = self.edit(transcription='C', verdict='incorrect', is_blank=False)
+        self.assert_ellipse(item['symbol']['box'], self.cells[2])
+        self.assertFalse(item['issue'])
+
+    def test_multi_separate_symbols_legacy_preview_and_both_pdf_exports(self):
+        self.q.update(type='涂卡多选', answer='AB')
+        row = self.read('AC')
+        row['mark_box'] = self.q['write_box'][:]
+        before = deepcopy(row)
+        item = get_review_run(self.s,0)['items'][0]
+        boxes = item['symbol']['boxes']
+        self.assertEqual(len(boxes), 2)
+        for box, cell in zip(boxes, self.cells[::2]):
+            self.assert_ellipse(box, cell)
+        plan = _face_plan_for_batch(self.s,'b',1)
+        path,_,_ = write_face_pdf(plan,1,PAPER,[0,0],self.folder)
+        digital = self.folder/'digital.pdf'
+        export(self.s.project,'b',PAPER,digital)
+        for file in (path,digital):
+            with fitz.open(file) as doc:
+                page = doc[0]
+                drawings = page.get_drawings()
+                self.assertEqual(len(drawings), 2)
+                for drawing,box in zip(drawings,boxes):
+                    np.testing.assert_allclose(np.array(list(drawing['rect'])) / ([page.rect.width,page.rect.height]*2),
+                                               box, atol=1e-5)
+        self.assertEqual(row, before)
+        item = self.edit(verdict='correct', review_token=item['review_token'])
+        self.assertEqual(len(item['symbol']['paths']), 2)
+        self.assertTrue(all(b[1]>.32 for b in item['symbol']['boxes']))
+
+    def test_partial_and_tight_next_row(self):
+        self.q.update(type='涂卡多选', answer='AB')
+        row = self.read('B')
+        self.assertEqual(row['verdict'], 'partial')
+        self.s.project['questions'].append(dict(id='next', page=1, write_box=[.2,.334,.45,.354]))
+        item = get_review_run(self.s,0)['items'][0]
+        self.assertEqual(len(item['symbol']['paths']), 2)
+        self.assertLess(item['symbol']['box'][3], .334)
+        self.assertGreater(item['symbol']['box'][1], .32)
+
+    def test_tick_preview_and_pdf_strokes_match_on_actual_fill(self):
+        self.read('B')
+        item = get_review_run(self.s,0)['items'][0]
+        path,_,_ = write_face_pdf(_face_plan_for_batch(self.s,'b',1),1,PAPER,[0,0],self.folder)
+        digital = self.folder/'digital.pdf'
+        export(self.s.project,'b',PAPER,digital)
+        for file in (path,digital):
+            with fitz.open(file) as doc:
+                lines = [d['items'][0] for d in doc[0].get_drawings()]
+                points = [list(lines[0][1])] + [list(line[2]) for line in lines]
+                np.testing.assert_allclose(np.array(points)*25.4/72, item['symbol']['paths'][0], atol=.001)
+
+    def test_old_mapped_number_and_ink_only_record(self):
+        row = self.read('D')
+        row.pop('transcription')
+        self.run_data['registrations'] = {'1':dict(print_frame=dict(source_size=[1,1], target_size=[1,1],
+            matrix=[[.8,0,.05],[0,.8,.05]]))}
+        item = get_review_run(self.s,0)['items'][0]
+        self.assert_ellipse(item['symbol']['box'], [.378,.29,.41,.306])
+        self.q.pop('number_bbox')
+        row['print_number_bbox'] = [.146,.29,.17,.306]
+        item = self.edit(verdict='incorrect', is_blank=True)
+        self.assert_ellipse(item['symbol']['box'], row['print_number_bbox'])

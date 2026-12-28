@@ -1,3 +1,4 @@
+import { useScanProgress } from '../useScanProgress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -85,10 +86,9 @@ export function Step3GradingView({
   const [pendingName, setPendingName] = useState('');
   const [pendingClassId, setPendingClassId] = useState('');
   const [bookletPages, setBookletPages] = useState('');
-  const [scanning, setScanning] = useState(false);
+  const {scanning, setScanning, scanMessage, stopScan, stopping} = useScanProgress();
   const [scanDuplex, setScanDuplex] = useState(false);
   const driverHint = scanHint(info.platform, state.devices, scanDuplex);
-  const [scanMessage, setScanMessage] = useState('');
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const booklet = (data?.blank_count ?? 0) > 2;
   const scanSources = singleScanSources(info.platform, state.devices?.scanner_profile)
@@ -108,17 +108,6 @@ export function Step3GradingView({
   const grading = task?.kind === 'grade';
   const locked = busy || launching || Boolean(task);
   const pairingLocked = busy || launching || task?.kind === 'auto_pair';
-
-  useEffect(() => {
-    if (!scanning) { setScanMessage(''); return; }
-    let active = true;
-    const poll = () => void api.scanStatus().then(r => {
-      if (active) setScanMessage(r.message || '');
-    }).catch(() => {});
-    poll();
-    const timer = setInterval(poll, 800);
-    return () => { active = false; clearInterval(timer); };
-  }, [scanning]);
 
   useEffect(() => {
     mounted.current = true;
@@ -237,11 +226,11 @@ export function Step3GradingView({
       if (booklet && !window.confirm('每份按模板页码 ' + (bookletPages.trim() || '1-' + data?.blank_count) +
         ' 连续分组并建立批次。请确认每位学生的页数与顺序一致，每个 PDF 都包含完整作业。')) return;
       setScanDuplex(side === 'duplex');
-      setScanning(scan);
+      const scanId = setScanning(scan);
       const res = await api.importPendingPages({
         scan, scan_mode: scanMode, side, paths, is_photos: isPhotos, name: pendingName, class_id: pendingClassId,
         booklet_pages: booklet ? bookletPages : undefined,
-      });
+      }, scanId);
       setData(res.batches);
       onStateChange(res.state);
       setImgVersion((v) => v + 1);
@@ -470,10 +459,10 @@ export function Step3GradingView({
     try {
       const paths = mode ? [] : await pickOpenFiles('选择同一名学生的补扫文件', ['pdf','jpg','jpeg','png']);
       if (!mode && !paths.length) return;
-      setScanning(!!mode);
+      const scanId = setScanning(!!mode);
       setScanDuplex(mode==='feeder_duplex');
       setRescan({...rescan, images:undefined, token:undefined});
-      const r=await api.previewRescan(rescan.batch,rescan.index,{sheet_id:rescan.id,side:rescan.side,scan_mode:mode,paths});
+      const r=await api.previewRescan(rescan.batch,rescan.index,{sheet_id:rescan.id,side:rescan.side,scan_mode:mode,paths},scanId);
       setRescan({...rescan,...r});
     } catch(e) {setError((e as Error).message);}
     finally {setScanning(false);setBusy(false);}
@@ -565,9 +554,9 @@ export function Step3GradingView({
             {target.page_count===2 && !rescan.side ?
               <button disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan('feeder_duplex')}>双面扫描</button> :
               scanSources.filter(s=>s.mode).map(s=><button key={s.mode} disabled={locked} className="rounded border p-2" onClick={()=>void stageRescan(s.mode)}>{s.label}扫描</button>)}
-            {scanning && <button className="text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
+            {scanning && <button className="text-red-700" disabled={stopping} onClick={stopScan}>停止扫描</button>}
           </div>
-          {error && <p role="alert" className="py-2 text-red-700">{error}</p>}
+          {error && <p role="alert" className="py-2 text-red-700 whitespace-pre-line break-words">{error}</p>}
           {busy && <p className="p-2">{scanMessage || '正在处理，请稍候…'}</p>}
           {[1,2].slice(0,target.page_count).map(side=><div key={side} className="my-3 grid grid-cols-2 gap-3">
             <div>原卷 · {pageName(side)}<img className="max-h-[45vh] w-full object-contain" src={submissionMediaUrl(backend,target.index,target.mapping.indexOf(side),mediaVer)}/></div>
@@ -728,7 +717,7 @@ export function Step3GradingView({
       )}
 
       {error && (
-        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
+        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700 whitespace-pre-line break-words">{error}</div>
       )}
 
       {/* Main Content */}
@@ -1016,9 +1005,9 @@ export function Step3GradingView({
         footer={
           <>
             {scanning && <>
-              <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '扫描中，请等进纸停止后再整理纸张。'}</span>
+              <span role="status" className="mr-auto text-sm text-teal-900">{scanMessage || '正在连接扫描仪…'}</span>
               <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700"
-                onClick={() => void api.stopScan().catch(e => setError(e.message))}>停止扫描</button>
+                disabled={stopping} onClick={stopScan}>停止扫描</button>
             </>}
             {data?.pending.active && (
               <button
@@ -1065,8 +1054,8 @@ export function Step3GradingView({
         }
       >
         <div className="space-y-4">
-          {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-          {scanning && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
+          {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 whitespace-pre-line break-words">{error}</p>}
+          {scanning && !scanMessage && driverHint && <p role="status" className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-900">{driverHint}</p>}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>

@@ -4,7 +4,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -115,6 +115,7 @@ class SetupImportBody(BaseModel):
     physical: bool = False
     answer_key: bool = False
     teacher_demo: bool = False
+    card_paper: Literal['blank', 'student'] | None = None
 
 
 class StackImportBody(BaseModel):
@@ -407,6 +408,9 @@ def create_app(
         except OSError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    def _scan_run(scan_id,fn):
+        return _run(lambda: wf.run_scan_request(scan_id,fn))
+
     @app.get('/api/health')
     def health():
         return {'ok': True, 'service': 'gradedesk-core'}
@@ -602,8 +606,8 @@ def create_app(
         return _run(lambda: session.discover_models(payload))
 
     @app.post('/api/settings/device-sheet')
-    def device_sheet(body: DeviceSheetBody):
-        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts,body.scan_mode))
+    def device_sheet(body: DeviceSheetBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured,body.shifts,body.scan_mode))
 
     @app.get('/api/subjects')
     def get_subjects():
@@ -679,17 +683,21 @@ def create_app(
     # ── Step 1: Setup & Analyze ──
 
     @app.get('/api/scan/status')
-    def scan_status():
+    def scan_status(scan_id: str | None = None):
         with session._lock:
             event=getattr(session,'scan_stop',None)
-            return {'active':bool(event),'message':getattr(session,'scan_message','') or ''}
+            active=event is not None and scan_id==getattr(event,'scan_id',None)
+            stopping=active and event.is_set()
+            message='已请求停止，请等滚轮停止。正在等待驱动响应…' if stopping else getattr(session,'scan_message','')
+            return {'active':active,'stopping':stopping,'message':message if active else ''}
 
     @app.post('/api/scan/stop')
-    def stop_scan():
+    def stop_scan(scan_id: str | None = None):
         with session._lock:
             event=getattr(session,'scan_stop',None)
-            if event:event.set()
-            return {'active':bool(event)}
+            active=event is not None and scan_id==getattr(event,'scan_id',None)
+            if active:event.set()
+            return {'active':active}
 
     @app.post('/api/setup/template')
     def template_save(body: dict):
@@ -700,15 +708,16 @@ def create_app(
         return wf.get_setup_state(session)
 
     @app.post('/api/setup/import')
-    def setup_import(body: SetupImportBody):
-        return _run(lambda: wf.import_setup_files(
+    def setup_import(body: SetupImportBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: wf.import_setup_files(
             session,
             kind=body.kind,
             paths=body.paths,
             teacher_reference=body.teacher_reference, append=body.append,
             student_answer_source=body.student_answer_source,
             physical=body.physical,
-            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
+            teacher_demo=body.teacher_demo,answer_key=body.answer_key,card_paper=body.card_paper,
+            scan=body.scan,duplex=body.duplex,scan_mode=body.scan_mode,
         ))
 
     @app.post('/api/mobile/start')
@@ -729,8 +738,8 @@ def create_app(
         return {'ok': True}
 
     @app.post('/api/setup/import-stack')
-    def setup_import_stack(body: StackImportBody):
-        return _run(lambda: wf.import_stack(
+    def setup_import_stack(body: StackImportBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: wf.import_stack(
             session, source=body.source, paths=body.paths, scan_mode=body.scan_mode,
             duplex=body.duplex, answer_source=body.answer_source, name=body.name, class_id=body.class_id,
             import_id=body.import_id,
@@ -806,8 +815,8 @@ def create_app(
         return wf.get_batches_state(session)
 
     @app.post('/api/batches/pending/import')
-    def batches_pending_import(body: PendingImportBody):
-        return _run(lambda: wf.import_pending_pages(
+    def batches_pending_import(body: PendingImportBody, scan_id: str | None = None):
+        return _scan_run(scan_id,lambda: wf.import_pending_pages(
             session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,scan_mode=body.scan_mode,
             name=body.name, class_id=body.class_id, booklet_pages=body.booklet_pages,
         ))
@@ -837,9 +846,9 @@ def create_app(
         return _run(lambda: wf.set_batch_classroom(session, batch_id, body.class_id))
 
     @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan')
-    def preview_rescan(batch_id: str, sub_index: int, body: RescanBody):
+    def preview_rescan(batch_id: str, sub_index: int, body: RescanBody, scan_id: str | None = None):
         from server import rescan
-        return _run(lambda: rescan.preview(session, batch_id, sub_index, body.sheet_id,
+        return _scan_run(scan_id,lambda: rescan.preview(session, batch_id, sub_index, body.sheet_id,
                                            body.side, body.paths, body.scan_mode))
 
     @app.post('/api/batches/{batch_id}/submissions/{sub_index}/rescan/confirm')

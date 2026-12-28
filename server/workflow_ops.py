@@ -1,6 +1,7 @@
 """Milestone 2 workflow operations: Step 1 (setup), Step 2 (answers & layout), Step 3 (batches, pairing & grading)."""
 import copy
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import errno
 import tempfile
@@ -58,6 +59,7 @@ def _page_meta(page: dict, index: int) -> dict:
         'pdf_mm': page.get('pdf_mm'),
         'answer_key': bool(page.get('answer_key')),
         'teacher_demo': bool(page.get('teacher_demo')),
+        'card_paper': page.get('card_paper'),
         'answer_mode': page.get('answer_mode'),
         'paper_reference': bool(page.get('paper_reference')),
         'teacher_layout': page.get('teacher_layout'),
@@ -238,7 +240,7 @@ def _check_append(project):
 
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
-                       student_answer_source=False, append=False,
+                       student_answer_source=False, append=False, card_paper=None,
                        physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False, scan_mode=None):
     from server.session import ProjectConflictError
     if append and kind != 'blank':
@@ -251,6 +253,17 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
         with session._lock:
             if kind == 'blank':
                 session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
+            if card_paper is not None:
+                if (card_paper not in ('blank', 'student') or kind != 'context' or teacher_demo
+                        or teacher_reference or student_answer_source):
+                    raise ValueError('对应试题须单独导入，请选择空白试题或学生已作答的试题。')
+                if not target_project.get('card_mode') or not target_project.get('blank'):
+                    raise ValueError('请先在答题卡模式导入空白卡，再添加对应试题。')
+                if target_project.get('runs'):
+                    raise ValueError('已有批改结果，请另建作业后再用试题生成答案。')
+                answer_key = True
+            if kind == 'context' and (answer_key or teacher_demo):
+                session._ensure_no_active_project_task('更换答案来源', exclude=op_token)
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
             if append:
                 _check_append(target_project)
@@ -272,7 +285,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
             from core.reference_pair import mark_blank_reference
             for page in pages:
                 mark_blank_reference(page, paper)
-        demo=teacher_demo or (scan and answer_key)
+        demo=teacher_demo or (scan and answer_key and not card_paper)
         if demo:
             if kind!='context' or not target_project.get('blank'):
                 raise ValueError('先导入空白卡，再添加同版教师示范卡。')
@@ -283,6 +296,8 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
             for page in pages:
                 page['answer_key'] = True
                 page['teacher_demo']=demo
+                if card_paper:
+                    page['card_paper'] = card_paper
         with session._lock:
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 raise ProjectConflictError('项目已切换，试卷导入结果未写入当前项目。')
@@ -313,6 +328,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
                 _invalidate(session)
             else:
                 if answer_key and target_project.get('card_mode'):
+                    session._ensure_no_active_project_task('更换答案来源', exclude=op_token)
                     session.project['context']=[p for p in session.project.get('context',[]) if not p.get('answer_key')]
                 session.project.setdefault('context', []).extend(pages)
             _checkpoint(session)
@@ -333,7 +349,7 @@ def _edit_setup_page(session, kind: str, index: int, *, rotate: bool):
         if rotate:
             old = pages[index]
             rotated = dict(encode(decode(old)[::-1, ::-1].copy(), old.get('name', f'第 {index + 1} 页')))
-            for key in ('pdf_mm', 'answer_key', 'teacher_demo', 'answer_mode', 'paper_reference'):
+            for key in ('pdf_mm', 'answer_key', 'teacher_demo', 'card_paper', 'answer_mode', 'paper_reference'):
                 if key in old:
                     rotated[key] = old[key]
             pages[index] = rotated
@@ -351,7 +367,8 @@ def _edit_setup_page(session, kind: str, index: int, *, rotate: bool):
                 questions = seed_layout(detect_card_questions(
                     pages, use_ocr=True, read_teacher_fills=bool(project.get('teacher_answer_source'))))
             project['questions'] = questions
-            project['context'] = [p for p in project.get('context', []) if not p.get('teacher_demo')]
+            project['context'] = [p for p in project.get('context', []) if not p.get('teacher_demo')
+                                  and (pages or not p.get('card_paper'))]
             project.pop('teacher_layout_approval', None)
             project.pop('auto_layout_report', None)
             _invalidate(session)
@@ -381,6 +398,8 @@ def update_setup_options(session, *, teacher_answers: bool | None = None, studen
             session._ensure_no_active_project_task('设置题型')
             if session.project.get('runs'):raise ValueError('已有批改结果，请另建作业后修改模式或答案。')
             if card_mode is not None:
+                if not card_mode and any(p.get('card_paper') for p in session.project.get('context', [])):
+                    raise ValueError('请先移除答题卡对应试题或新建作业，再切换普通练习。')
                 if card_mode and (student_answer_source or any(p.get('answer_mode')=='student' for p in session.project.get('blank',[]))):
                     raise ValueError('学生卷不能用作空白答题卡，请先移除学生卷或新建作业。')
                 session.project['card_mode']=bool(card_mode)
@@ -402,10 +421,85 @@ def update_setup_options(session, *, teacher_answers: bool | None = None, studen
         return {'setup': get_setup_state(session), 'state': session.state_summary()}
 
 
+def _start_card_paper_task(session, tasks, instructions):
+    """Solve the question booklet separately. Only the card owns question IDs and geometry."""
+    from threading import Event
+    from core.card_paper import solve_paper
+    from core.subjects import hint as subject_hint
+
+    session._ensure_no_active_project_task('从试题生成答案')
+    project = session.project
+    sources = [p for p in project['context'] if p.get('answer_key') or p.get('card_paper')]
+    mode = sources[0].get('card_paper')
+    if not project.get('card_mode'):
+        raise ValueError('已添加答题卡对应试题，请切回答题卡模式或移除对应试题。')
+    if mode not in ('blank', 'student') or any(
+            p.get('card_paper') != mode or p.get('teacher_demo') for p in sources):
+        raise ValueError('对应试题和其他答案来源不能混用，请重新导入一份完整的试题。')
+    if project.get('runs'):
+        raise ValueError('已有批改结果，请另建作业后再用试题生成答案。')
+    if not project.get('questions'):
+        raise ValueError('尚未识别到答题卡题框，请先到第 2 步核对题号、补画题框。')
+    if all(q.get('confirmed') for q in project['questions']):
+        raise ValueError('所有答案均已确认。AI 只补充空题，如需重新生成，请先清空相应题目的答案。')
+
+    config = _answer_config(session)
+    validate_connection(config, '试题识别模型')
+    generation, pid = session.project_generation, project_id(project)
+    questions = copy.deepcopy(project['questions'])
+    pages = copy.deepcopy(sources)
+    note = str(project.get('teacher_instructions', '') if instructions is None else instructions)
+    guide = note.strip() + subject_hint(project)
+
+    def work(report, cancel):
+        cancel = cancel or Event()
+        if cancel.is_set():
+            return None
+        config['_cancel_event'] = cancel
+        records = []
+        try:
+            obj = solve_paper(config, copy.deepcopy(questions), pages, records.append,
+                              report, cancel, guide, student=mode == 'student')
+        except Exception:
+            if cancel.is_set():
+                return None
+            with session._lock:
+                if records and _same_project_target(session, project, generation, pid):
+                    project.setdefault('records', []).extend(records)
+                    _checkpoint(session)
+            raise
+        with session._lock:
+            if cancel.is_set():
+                return None
+            if not _same_project_target(session, project, generation, pid):
+                cancel.set()
+                return {'discarded': True, 'reason': '项目已切换，未写入原试题答案。'}
+            if (not project.get('card_mode') or project.get('runs') or project['questions'] != questions
+                    or [p for p in project['context'] if p.get('answer_key') or p.get('card_paper')] != pages):
+                raise ValueError('答题卡或试题已变更，未写入本次答案，请重新核对。')
+            previous, dirty = project.copy(), session.dirty
+            try:
+                project['records'] = [*project.get('records', []), *records]
+                project['drafts'] = [*project.get('drafts', []), {'model': config['model'], 'data': copy.deepcopy(obj)}]
+                project.update(questions=obj['questions'], notes=obj['notes'], teacher_instructions=note)
+                _invalidate(session)
+                _checkpoint(session)
+            except Exception:
+                project.clear()
+                project.update(previous)
+                session.dirty = dirty
+                raise
+            return {'question_count': len(questions)}
+
+    return _submit_project_task(session, tasks, 'analyze', work)
+
+
 def start_analyze_task(session, tasks, *, instructions: str | None = None, teacher_answers: bool | None = None, student_answer_source: bool | None = None):
     with session._lock:
         if not session.project.get('blank'):
             raise ValueError('请先导入空白试卷或教师参考卷。')
+        if any(p.get('card_paper') for p in session.project.get('context', [])):
+            return _start_card_paper_task(session, tasks, instructions)
         if instructions is not None:
             session.project['teacher_instructions'] = str(instructions)
         _set_source(session.project, teacher_answers, student_answer_source)
@@ -1149,7 +1243,8 @@ _NO_PAPER_KEYS=('没有纸','无纸','缺纸','没有文稿','未检测到文稿
 
 def _scan_failure(exc,scan_mode):
     from core.scan_control import ScanStopped
-    if isinstance(exc,ScanStopped):return ValueError(str(exc))
+    from core.hanvon_webscan import RecoveryError
+    if isinstance(exc,(RecoveryError,ScanStopped)):return ValueError(str(exc))
     text=str(exc).strip().rstrip('。！!') or '扫描未完成'
     if scan_mode in ('feeder','feeder_duplex'):
         hint=f'。{_FEEDER_HINT}' if any(key in text for key in _NO_PAPER_KEYS) else '。'
@@ -1157,6 +1252,38 @@ def _scan_failure(exc,scan_mode):
     if scan_mode=='flatbed':
         return ValueError(f'稿台扫描失败：{text}。')
     return ValueError(text)
+
+
+@dataclass
+class _ScanRequest:
+    scan_id: str | None
+    folder: Path | None = None
+
+
+_scan_request = ContextVar('scan_request', default=None)
+
+
+def run_scan_request(scan_id,fn):
+    """Retain WebScan recovery files until the calling import/preview succeeds."""
+    import shutil
+    job=_ScanRequest(scan_id)
+    token=_scan_request.set(job)
+    try:
+        result=fn()
+    except Exception as exc:
+        if job.folder:
+            from core.hanvon_webscan import recovery_error
+            from server.session import ProjectConflictError
+            if isinstance(exc,ProjectConflictError):
+                raise ProjectConflictError(str(recovery_error(job.folder,exc)),code=exc.code) from exc
+            if isinstance(exc,(ValueError,OSError)):
+                raise recovery_error(job.folder,exc) from exc
+        raise
+    else:
+        if job.folder:shutil.rmtree(job.folder,ignore_errors=True)
+        return result
+    finally:
+        _scan_request.reset(token)
 
 
 def capture(session,paper,duplex,scan_mode=None):
@@ -1170,10 +1297,14 @@ def capture(session,paper,duplex,scan_mode=None):
     if caps and mode in ('flatbed','feeder','feeder_duplex') and not caps.get(mode):
         names={'flatbed':'稿台','feeder':'输稿器单面','feeder_duplex':'输稿器双面'}
         raise ValueError(f'当前扫描仪不支持{names[mode]}扫描，请改用设备支持的方式。')
+    job=_scan_request.get()
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
         settings=dict(session.local_preferences.devices)
         event=session.scan_stop=threading.Event()
+        event.scan_id=job.scan_id if job else None
+        event.defer_webscan_cleanup=True
+        session.scan_message='正在连接扫描仪…'
     try:
         progress=lambda msg:setattr(session,'scan_message',msg)
         def scan_notify(pages):
@@ -1190,13 +1321,26 @@ def capture(session,paper,duplex,scan_mode=None):
             if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
             pages=capture_scan(settings,paper,progress,duplex,event,scan_mode=mode)
     except Exception as exc:
-        raise _scan_failure(ScanStopped() if event.is_set() else exc,mode) from exc
+        failure=ScanStopped() if event.is_set() and not isinstance(exc,ScanStopped) else exc
+        if folder:=getattr(event,'webscan_folder',None):
+            from core.hanvon_webscan import recovery_error
+            failure=recovery_error(folder,failure)
+        raise _scan_failure(failure,mode) from exc
     finally:
         with session._lock:
             session.scan_stop=None
             session.scan_message=''
     # Drivers can still return valid pages after a stop, even during PDF decoding.
-    if event.is_set():raise ValueError(str(ScanStopped()))
+    folder=getattr(event,'webscan_folder',None)
+    if event.is_set():
+        from core.hanvon_webscan import recovery_error
+        failure=recovery_error(folder,ScanStopped()) if folder else ScanStopped()
+        raise ValueError(str(failure))
+    if folder:
+        if job:job.folder=folder
+        else:
+            import shutil
+            shutil.rmtree(folder,ignore_errors=True)
     return pages
 
 def _student_files(paths):
@@ -1836,11 +1980,11 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                         merged_row['mark_box'] = copy.deepcopy(live_row['mark_box'])
                                         merged_row['position_pending'] = False
                                         merged_row['geometry_review'] = False
-                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper, run=run_obj)
                                 if teacher_edited_transcription:
                                     merged_row['transcription'] = copy.deepcopy(live_row.get('transcription', ''))
                                     merged_row['teacher_transcription'] = True
                                     merged_row['transcription_region_version'] = live_q_versions.get(qid, 0)
+                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper, run=run_obj)
                                 merged_row['reviewed'] = bool(
                                     merged_row.get('verdict') in DECIDED
                                     and valid_box(merged_row.get('mark_box'))

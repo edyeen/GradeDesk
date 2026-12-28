@@ -56,7 +56,8 @@ function renderMarkSvg(item: ReviewItem, box: NormBox, selected: boolean) {
   return <svg width={1000} height={1000} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
     <g transform={`translate(${(box[0]-item.mark_box[0])*w} ${(box[1]-item.mark_box[1])*h})`} stroke="red" fill="none">
       {selected && <rect x={x*w-.6} y={y*h-.6} width={(u-x)*w+1.2} height={(v-y)*h+1.2} stroke="#007eaa" strokeWidth={.38} strokeDasharray="1 .6"/>}
-      {symbol.circle && <ellipse cx={(x+u)*w/2} cy={(y+v)*h/2} rx={(u-x)*w/2} ry={(v-y)*h/2} strokeWidth={.4}/>}
+      {symbol.circle && (symbol.boxes ?? [symbol.box]).map(([l,t,r,b],k) =>
+        <ellipse key={k} cx={(l+r)*w/2} cy={(t+b)*h/2} rx={(r-l)*w/2} ry={(b-t)*h/2} strokeWidth={.4}/>)}
       {symbol.paths.map((path,k)=>path.slice(1).map(([a,b],i)=>
         <line key={k+'-'+i} x1={path[i][0]} y1={path[i][1]} x2={a} y2={b}
           strokeLinecap={path.length===2?'round':'butt'} strokeWidth={path.length===2?.43:.25+.2*Math.sin(Math.PI*i/Math.max(1,path.length-2))}/>))}
@@ -1108,9 +1109,11 @@ function FastCropPreview({
       const iw=img.naturalWidth, ih=img.naturalHeight;
       extent.current=[sx/iw,sy/ih,sw/iw,sh/ih];
       if(symbol){
-        const [w,h]=symbol.paper,[x,y,u,v]=symbol.box;
+        const [w,h]=symbol.paper;
         ctx.save();ctx.translate(-sx,-sy);ctx.scale(iw/w,ih/h);ctx.strokeStyle='red';
-        if(symbol.circle){ctx.lineWidth=.4;ctx.beginPath();ctx.ellipse((x+u)*w/2,(y+v)*h/2,(u-x)*w/2,(v-y)*h/2,0,0,2*Math.PI);ctx.stroke();}
+        if(symbol.circle)for(const [x,y,u,v] of symbol.boxes ?? [symbol.box]){
+          ctx.lineWidth=.4;ctx.beginPath();ctx.ellipse((x+u)*w/2,(y+v)*h/2,(u-x)*w/2,(v-y)*h/2,0,0,2*Math.PI);ctx.stroke();
+        }
         for(const path of symbol.paths) path.slice(1).forEach(([a,b],i)=>{
           ctx.lineWidth=path.length===2?.43:.25+.2*Math.sin(Math.PI*i/Math.max(1,path.length-2));
           ctx.beginPath();ctx.moveTo(path[i][0],path[i][1]);ctx.lineTo(a,b);ctx.stroke();

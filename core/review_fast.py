@@ -96,6 +96,9 @@ def crop_boxes(run,row,question,aligned):
             boxes=[physical_box(box,frame) if valid_box(box) else None for box in boxes[:5]]+boxes[5:]
         target=question.get('write_box') if aligned else None
         if frame and valid_box(target):target=physical_box(target,frame)
+        if aligned and question.get('omr_boxes'):
+            number=question.get('number_bbox')
+            boxes.append(physical_box(number,frame) if frame else number)
     else:
         # An old project may have only a raw scan and an incompatible
         # template-space result. Open the full page in this case.

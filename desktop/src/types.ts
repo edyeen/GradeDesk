@@ -380,11 +380,14 @@ export interface TaskSnapshot<T = Record<string, unknown>> {
 
 // ── Step 1 ──
 
+export type CardPaper = 'blank' | 'student';
+
 export interface SetupPageMeta {
   index: number;
   name: string;
   pdf_mm: [number, number] | null;
   answer_key: boolean; teacher_demo?: boolean;
+  card_paper?: CardPaper | null;
   answer_mode: string | null;
   paper_reference: boolean;
   teacher_layout: string | null;
@@ -552,7 +555,7 @@ export interface ReviewItem {
   position_pending: boolean;
   geometry_review: boolean;
   geometry_note: string;
-  symbol?: {box: NormBox; paper: number[]; paths: number[][][]; circle: boolean} | null;
+  symbol?: {box: NormBox; boxes?: NormBox[]; paper: number[]; paths: number[][][]; circle: boolean} | null;
   mark_box: NormBox | null;
   check_style: string;
   reading_summary: string;

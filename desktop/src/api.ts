@@ -5,6 +5,7 @@ import type {
   BatchImportClassesResponse,
   BatchImportPreviewResponse,
   BatchesState,
+  CardPaper,
   ClassLearningSummary,
   Classroom,
   DeviceDetection,
@@ -38,6 +39,8 @@ const TOKEN_STORAGE_KEY = 'gradedesk_local_token';
 let cachedConfig: BackendConfig | null = null;
 
 export type ScanMode = 'flatbed' | 'feeder' | 'feeder_duplex';
+
+const scanQuery = (id?: string) => id ? '?scan_id=' + encodeURIComponent(id) : '';
 
 /** A named NAPS2 profile can keep its own source by omitting scan_mode. */
 export function singleScanSources(platform: SystemInfo['platform'], profile?: string) {
@@ -358,8 +361,8 @@ export const api = {
 
   // Step 1
   getSetupState: () => request<SetupState>('/api/setup/state'),
-  stopScan: () => request<{active:boolean}>('/api/scan/stop', {method:'POST'}),
-  scanStatus: () => request<{active:boolean; message:string}>('/api/scan/status'),
+  stopScan: (id:string) => request<{active:boolean}>('/api/scan/stop' + scanQuery(id), {method:'POST'}),
+  scanStatus: (id:string) => request<{active:boolean; message:string}>('/api/scan/status' + scanQuery(id)),
   saveCardTemplate: (path:string) => request('/api/setup/template', {method:'POST',body:JSON.stringify({path})}),
   importSetupFiles: (body: {
     scan?: boolean; duplex?: boolean; scan_mode?: ScanMode;
@@ -370,7 +373,8 @@ export const api = {
     student_answer_source?: boolean;
     physical?: boolean;
     answer_key?: boolean; teacher_demo?: boolean;
-  }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+    card_paper?: CardPaper;
+  }, scanId?:string) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import' + scanQuery(scanId), { method: 'POST', body: JSON.stringify(body) }),
   pdfImportStatus: (id: string, cancel = false) =>
     request<{ message: string; cancellable: boolean }>(
       '/api/setup/import-stack/' + encodeURIComponent(id) + (cancel ? '/cancel' : ''),
@@ -384,8 +388,8 @@ export const api = {
     duplex?: boolean;
     answer_source?: 'teacher' | 'student' | 'blank';
     name?: string; class_id?: string;
-  }) => request<{ teacher_pages: number; count: number; feed_warnings: string[]; setup: SetupState; state: WorkspaceState }>(
-    '/api/setup/import-stack', { method: 'POST', body: JSON.stringify(body) }),
+  }, scanId?:string) => request<{ teacher_pages: number; count: number; feed_warnings: string[]; setup: SetupState; state: WorkspaceState }>(
+    '/api/setup/import-stack' + scanQuery(scanId), { method: 'POST', body: JSON.stringify(body) }),
   deleteSetupPage: (kind: 'blank' | 'context', index: number) =>
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
   rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
@@ -443,8 +447,8 @@ export const api = {
 
   // Step 3
   getBatches: () => request<BatchesState>('/api/batches'),
-  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }) =>
-    request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import', {
+  importPendingPages: (body: { scan?:boolean; scan_mode?: ScanMode; side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean; name?: string; class_id?: string; booklet_pages?: string }, scanId?:string) =>
+    request<{ batches: BatchesState; state: WorkspaceState; batch_id?: string; count?: number }>('/api/batches/pending/import' + scanQuery(scanId), {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -470,8 +474,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ class_id }),
     }),
-  previewRescan: (batchId: string, index: number, body: {sheet_id: string; side: number; paths: string[]; scan_mode?: ScanMode}) =>
-    request<{token: string; images: string[]}>(`/api/batches/${batchId}/submissions/${index}/rescan`,
+  previewRescan: (batchId: string, index: number, body: {sheet_id: string; side: number; paths: string[]; scan_mode?: ScanMode}, scanId?:string) =>
+    request<{token: string; images: string[]}>(`/api/batches/${batchId}/submissions/${index}/rescan` + scanQuery(scanId),
       {method: 'POST', body: JSON.stringify(body)}),
   confirmRescan: (batchId: string, index: number, token: string) =>
     request<{batches: BatchesState; state: WorkspaceState; backup: string}>(`/api/batches/${batchId}/submissions/${index}/rescan/confirm`,
@@ -574,8 +578,9 @@ export const api = {
     measured=false,
     shifts?:[number,number,number,number]|null,
     scan_mode?:'flatbed'|'feeder',
+    scanId?:string,
   ) =>
-    request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet', {
+    request<{length:number;calibrated:boolean;shifts?:number[]|null;source?:string;rotated?:number}>('/api/settings/device-sheet' + scanQuery(scanId), {
       method:'POST',body:JSON.stringify({action,paper,printer,path,measured,shifts,scan_mode}),
     }),
   paperSetup: (action: string, side: number, batch_id: string, path?: string | null, crop_mm?: number[], numbers?: string, fixed_origin = false) =>

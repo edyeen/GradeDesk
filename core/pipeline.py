@@ -263,7 +263,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             if frame is not None or a is None:raise ValueError('涂卡需要完整对齐的标准模板原图')
             gray=omr_cv.cvtColor(a,omr_cv.COLOR_RGB2GRAY)
             baseline=omr_cv.cvtColor(ref,omr_cv.COLOR_RGB2GRAY) if ref is not None else None
-            for q in local:results.append(grade_omr(q,gray,reg,paper,baseline))
+            for q in local:results.append(grade_omr(q,gray,reg,paper,baseline,questions=peers))
             progress(f'第{page_no}面：本地识别 {len(local)} 道涂卡题')
             qs=[q for q in qs if not q.get('omr_boxes')]
             if not qs:continue
