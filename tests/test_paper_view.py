@@ -66,6 +66,17 @@ class PaperViewTest(TestCase):
             p['runs'].append(dict(run,submission=i))
         self.p = p
 
+    def test_batch_list_uses_same_size_as_review_when_old_project_has_no_paper(self):
+        from server.workflow_ops import get_batches_state
+        self.s.equipment['paper'] = [279.4,215.9]
+        for size in (PAPER, None):
+            if not size:
+                self.p['settings'].pop('paper')
+            with patch('core.paper_view.PaperViews', wraps=PaperViews) as views:
+                get_batches_state(self.s)
+                self.assertEqual(views.call_args.args[1], ops._paper_views(self.s).paper)
+                self.assertEqual(views.call_args.args[1], size or [279.4,215.9])
+
     def test_print_review_digital_and_proof_use_one_physical_plane(self):
         before = deepcopy(self.p)
         plan = ops._face_plan_for_batch(self.s,'b',1)

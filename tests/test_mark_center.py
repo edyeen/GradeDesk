@@ -50,6 +50,28 @@ class MarkCenter(TestCase):
     def restore(self):
         restore_reliable_positions(self.run_data,[self.q],PAPER)
 
+    def test_legacy_project_uses_calibrated_physical_size_for_center(self):
+        for size in ([210,297], [297,210], [176,250], [215.9,279.4], [195,270]):
+            with self.subTest(paper=size):
+                run = deepcopy(self.run_data)
+                run['registrations']['1']['print_frame'] = dict(
+                    matrix=[[1,0,0],[0,1,0]], source_size=[500,700], target_size=[500,700],
+                    paper_mm=size)
+                restore_reliable_positions(run, [self.q])
+                x, y, u, v = run['results'][0]['mark_box']
+                np.testing.assert_allclose([(u-x)*size[0], (v-y)*size[1]], [5.6,5.5])
+                np.testing.assert_allclose([(x+u)/2, (y+v)/2], [.4,.3])
+
+    def test_unusable_calibration_size_does_not_clear_position_review(self):
+        for size in ([210], [0,297], ['210',297], None, [210,float('nan')]):
+            run = deepcopy(self.run_data)
+            run['registrations']['1']['print_frame'] = dict(
+                matrix=[[1,0,0],[0,1,0]], source_size=[500,700], target_size=[500,700],
+                paper_mm=size)
+            restore_reliable_positions(run, [self.q])
+            self.assertIsNone(run['results'][0]['mark_box'])
+            self.assertTrue(run['results'][0]['position_pending'])
+
     def test_wide_and_choice_use_write_center_only_when_position_is_uncertain(self):
         for verdict in ('incorrect','correct','partial'):
             q = dict(self.q,choice_slot_box=[.21,.24,.28,.29])

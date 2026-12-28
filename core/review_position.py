@@ -133,6 +133,12 @@ def center_missing_position(run, row, question, paper, *, unlocated=False):
         frame = reg['print_frame']
         if not isinstance(frame,dict) or (frame.get('paper_mm') and paper and frame['paper_mm'] != list(paper)):
             return False
+        # 部分旧项目只在校版记录中保存了实物尺寸。不能用扫描图的像素比例推断纸型。
+        if not paper and 'paper_mm' in frame:
+            paper = frame['paper_mm']
+            if (not isinstance(paper, (list, tuple)) or len(paper) != 2
+                    or not all(isinstance(mm, (float, int)) and 70 <= mm <= 600 for mm in paper)):
+                return False
         try:
             area = physical_box(area, frame)
         except (KeyError, ValueError, TypeError, ArithmeticError, IndexError):

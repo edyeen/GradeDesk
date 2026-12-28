@@ -1350,7 +1350,9 @@ def _pending_snapshot(session):
 def get_batches_state(session):
     from core.paper_view import PaperViews
     with session._lock:
-        views = PaperViews(session.project,(session.project.get('settings') or {}).get('paper') or [195,270])
+        paper = ((session.project.get('settings') or {}).get('paper')
+                 or (getattr(session, 'equipment', None) or {}).get('paper') or [195,270])
+        views = PaperViews(session.project, paper)
         batches = session.project.get('batches', [])
         submissions = session.project.get('submissions', [])
         runs = session.project.get('runs', [])
