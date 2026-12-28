@@ -114,7 +114,11 @@ def _count(q):
 def _answer(q, item, page_count, names, *, electronic_key=False):
     # 模型另列小问、ID、疑点等字段时，不能将未理解的约束静默丢弃。
     if item.keys() != _FIELDS:
-        return '', '原题信息需核对'
+        if item.keys() - _FIELDS:
+            return '', '逐题结果有额外字段，无法排除小问或答案冲突'
+        fields = {'page': '页码', 'kind': '题型', 'option_count': '选项数', 'answer': '答案',
+                  'needs_context': '是否缺少材料的标记', 'context_note': '材料说明'}
+        return '', '逐题结果缺少' + '、'.join(name for key, name in fields.items() if key not in item)
     page = item.get('page')
     if type(page) is not int or not 1 <= page <= page_count:
         return '', '原卷页码无效'
@@ -154,20 +158,58 @@ def _unique_fields(pairs):
     return obj
 
 
+_CONTAINERS = {'items', 'answers', 'questions', 'results', 'solutions', 'list',
+               'data', 'result', 'response', 'output', '答案', '题目', '结果'}
+_COUNTS = {'count', 'total', 'item_count', 'total_count'}
+
+
+def _invalid_constant(_):
+    raise ValueError('模型返回的答案含无效数字，无法核对。原答案保持不变。')
+
+
+def _answer_items(obj):
+    """只沿唯一且明确的包装取完整列表，不遍历搜索、不拼接多个答案来源。"""
+    counts = []
+    while isinstance(obj, dict):
+        if obj.keys() == _FIELDS:
+            obj = [obj]
+            break
+        containers = obj.keys() & _CONTAINERS
+        if len(containers) > 1:
+            raise ValueError('模型返回了多份答案，无法确定应采用哪一份。原答案保持不变。')
+        if not containers:
+            raise ValueError('模型没有提供逐题答案列表，无法核对大题、任务和题号。原答案保持不变。')
+        # 仅接受可核验的附加信息，不能丢弃警告、冲突或第二份答案。
+        if (obj.keys() - containers - _COUNTS - {'status', 'success'}
+                or obj.get('success', True) is not True or obj.get('status', 'ok') not in ('ok', 'success')):
+            raise ValueError('答案列表带有额外信息或异常状态，无法排除冲突。原答案保持不变。')
+        counts.extend(obj[k] for k in obj.keys() & _COUNTS)
+        obj = obj[containers.pop()]
+    if not isinstance(obj, list) or not all(isinstance(item, dict) for item in obj):
+        raise ValueError('模型未逐题给出带题号的答案，不能按排列顺序填入答题卡。原答案保持不变。')
+    if not obj:
+        raise ValueError('模型返回的答案列表为空，请检查试题和材料是否齐全。原答案保持不变。')
+    if any(type(n) is not int or n != len(obj) for n in counts):
+        raise ValueError('模型声明的答案数量与实际条数不一致，可能缺题。原答案保持不变。')
+    return obj
+
+
 def _read(raw):
     # 通用解析器会抢救截断的列表，此处丢掉后半段可能漏掉重号或冲突。
+    if isinstance(raw, str):
+        raw = raw.strip().removeprefix('\ufeff').strip()
+        fence = re.fullmatch(r'```(?:json)?[ \t]*\r?\n(.*)\r?\n[ \t]*```', raw, re.I | re.S)
+        if fence:
+            raw = fence[1]
     try:
-        obj = json.loads(raw, object_pairs_hook=_unique_fields)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise ValueError('原试题未返回完整 JSON，未覆盖原答案。') from exc
-    items = obj.get('items') if isinstance(obj, dict) and obj.keys() == {'items'} else None
-    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
-        raise ValueError('原试题解题结果格式错误，未覆盖原答案。')
+        obj = json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    except (TypeError, json.JSONDecodeError, RecursionError):
+        raise ValueError('模型未返回一份完整的 JSON 答案，可能被截断或混入其他内容。原答案保持不变。') from None
     by_label = defaultdict(list)
-    for item in items:
+    for item in _answer_items(obj):
         key = _key(item)
         if not key or not isinstance(item.get('group'), str):
-            raise ValueError('原试题返回的题号或大题不完整，未覆盖原答案。')
+            raise ValueError('逐题答案缺少明确的大题或小题编号，无法与答题卡对应。原答案保持不变。')
         by_label[key[1]].append((key[0], item))
     return by_label
 
@@ -180,7 +222,10 @@ def _match(key, sources):
     if group:
         if not has_tasks and any(not g for g, _ in rows):
             return None, '原卷缺大题号'
-        rows = [(g, row) for g, row in rows if g == group]
+        matched = [(g, row) for g, row in rows if g == group]
+        if rows and not matched:
+            return None, '同号题的大题或任务与卡上不一致'
+        rows = matched
     elif has_tasks:
         return None, '卡上缺任务编号'
     if len(rows) > 1:

@@ -187,6 +187,74 @@ class CardPaperTests(unittest.TestCase):
             self.assertEqual(self.call.call_count, 1)
             self.assertEqual(self.records[-1]['stage'], '原试题独立解题')
 
+    def test_完整列表和唯一包装沿用逐题校验(self):
+        items = [source('2', 'C'), source('1', 'D')]
+        for payload in (items, {'answers': items}, {'questions': items}, {'results': items},
+                        {'data': {'items': items}}, {'result': {'questions': items}, 'count': 2},
+                        {'output': {'answers': items, 'total': 2}}, {'response': {'data': items}},
+                        {'success': True, 'status': 'ok', 'data': {'results': items}}):
+            with self.subTest(payload=payload):
+                rows = self.solve([card('1'), card('2')], json.dumps(payload))['questions']
+                self.assertEqual([r['answer'] for r in rows], ['D', 'C'])
+                self.assertTrue(all(not r['confirmed'] for r in rows))
+                self.call.assert_called_once()
+        body = json.dumps({'answers': items})
+        for raw in ('\ufeff' + body, '```json\n' + body + '\n```', '```\r\n' + body + '\r\n```'):
+            self.assertEqual(self.solve([card('1')], raw)['questions'][0]['answer'], 'D')
+            self.call.assert_called_once()
+
+    def test_唯一完整单题允许保留已答题和教师规则(self):
+        rows = [card('1', rubric='教师手调'), card('2', confirmed=True, answer='C')]
+        result = self.solve(rows, json.dumps(source('1')), student=True)
+        self.assertEqual(result['questions'][0]['answer'], 'B')
+        self.assertEqual(result['questions'][0]['rubric'], '教师手调')
+        self.assertEqual(result['questions'][1], rows[1])
+        self.call.assert_called_once()
+
+    def test_多来源截断或不明包装具体说明且不返回原文(self):
+        items = [source('1')]
+        raw = json.dumps(items)
+        marker = '模型内容勿外显'
+        failures = [
+            ({'items': items, 'answers': items}, '多份'),
+            ({'data': {'items': items}, 'result': {'questions': items}}, '多份'),
+            ({'data': {'answers': items, 'conflict': True}}, '额外'),
+            ({'answers': items, 'source': marker}, '额外'),
+            ({'data': items, 'success': False}, '异常状态'),
+            ({'data': items, 'status': 'incomplete'}, '异常状态'),
+            ({'items': items, 'total': 2}, '数量'),
+            ({'items': items, 'count': True}, '数量'),
+            ({'answers': {'1': 'A'}}, '逐题'),
+            ({'questions': ['B']}, '逐题'),
+            ({'data': {'answers': []}}, '空'),
+            ({marker: items}, '逐题'),
+            ('{"data":{"answers":' + raw + ',"answers":' + raw + '}}', '重复字段'),
+            ('{"answers":' + raw + ',"answers":null}', '重复字段'),
+            ('{"answers":' + raw + ',"count":NaN}', '无效数字'),
+            ('{"data":{"answers":' + raw + '}', '完整'),
+            ('```json\n' + raw, '完整'),
+            ('```json\n' + raw + '\n```\n' + marker, '完整'),
+            (raw + raw, '完整'),
+        ]
+        for payload, reason in failures:
+            body = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as error:
+                self.solve([card('1'), card('2', answer='C', confirmed=True)], body)
+            self.call.assert_called_once()
+            self.assertNotIn(marker, str(error.exception) + repr(self.records) + repr(self.progress))
+            self.assertFalse(self.records[-1]['output'])
+
+    def test_包装内缺题错组重号和选项越界仍拦截(self):
+        rows = [card(str(i), group='三·任务一') for i in range(1, 8)]
+        items = [source('1', group='三·任务二'), source('2', 'E'), source('3', option_count=2),
+                 source('4', kind='多选'), source('5', 'B'), source('5', 'C'), source('7', 'D')]
+        for item in items[1:]:
+            item['group'] = '第三大题任务1'
+        result = self.solve(rows, json.dumps({'result': {'answers': items}}))
+        self.assertEqual([q['answer'] for q in result['questions']], ['']*6 + ['D'])
+        self.assertTrue(all(q['needs_context'] for q in result['questions'][:6]))
+        self.call.assert_called_once()
+
     def test_无图无空题和取消均不产生新答案(self):
         for rows, pages in (([], [self.page]), ([card('1')], []), ([card('1')], [{}]),
                             ([card('1', confirmed=True)], [self.page])):

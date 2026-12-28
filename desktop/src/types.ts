@@ -420,6 +420,7 @@ export interface SetupState { card_mode?:boolean;
   card_scan_warning?: string;
   card_question_count?: number;
   can_redetect_card?: boolean;
+  can_repair_card?: boolean;
   retry_answers?: number;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
@@ -475,6 +476,31 @@ export interface QuestionsState {
   layout_issues: LayoutIssue[];
   notes: string;
   confirmed_count: number;
+}
+
+export interface CardLayoutPreview {
+  images: string[];
+  host?: string;
+  model?: string;
+  preview_id: string;
+}
+
+export interface CardLayoutChange {
+  question_type?: string;
+  id: string;
+  page: number;
+  kind: 'number' | 'box' | 'add';
+  before: string;
+  after: string;
+  write_box: NormBox;
+  number_bbox?: NormBox;
+  omr_boxes?: NormBox[];
+}
+
+export interface CardLayoutProposal {
+  proposal_id: string;
+  changes: CardLayoutChange[];
+  skipped_count: number;
 }
 
 // ── Step 3 ──

@@ -449,7 +449,7 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
 class RecoveryError(ValueError):pass
 
 
-def recovery_error(folder,exc,ack=None):
+def recovery_error(folder,exc,ack=None,*,completed=False):
     stopped=isinstance(exc,ScanStopped)
     reason='本次扫描已取消，未导入这次的页面。' if stopped else f'{exc} 本次未导入。'
     def nonempty(f):
@@ -464,7 +464,7 @@ def recovery_error(folder,exc,ack=None):
     else:
         saved='当前没有可恢复的扫描文件，请勿按驱动报数认定已保存。'
     if ack is False:reason+='未收到驱动停止回执，纸羽已停止接收，驱动可能仍在运行。请勿立即重扫。'
-    if _RECOVER not in reason:reason+='\n若 TWAIN 窗口仍在或驱动无响应，'+_RECOVER
+    if not completed and _RECOVER not in reason:reason+='\n若 TWAIN 窗口仍在或驱动无响应，'+_RECOVER
     text=f'{reason}\n{saved}\n{folder}'
     return ScanStopped(text) if stopped else RecoveryError(text)
 

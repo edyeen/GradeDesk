@@ -95,9 +95,11 @@ class Canvas:
         return fitz.Rect(f.x0+box[0]*f.width,f.y0+box[1]*f.height,
                          f.x0+box[2]*f.width,f.y0+box[3]*f.height)
 
+    def fits(self,r,avoid=()):
+        return self.bounds.contains(r) and not any(r.intersects(t) for t in (*self.reserved,*avoid))
+
     def open(self,r,avoid=()):
-        if not self.bounds.contains(r) or any(r.intersects(t) for t in (*self.reserved,*avoid)):
-            return False
+        if not self.fits(r,avoid):return False
         if self.mask is None:return True
         overlap=self.frame & r
         if overlap.is_empty:return True
@@ -115,35 +117,58 @@ class Canvas:
     def finish(self):
         for color,writer in self.writers.items():writer.write_text(self.page,color=color)
 
-    def place_rate(self,text,anchor,color,*,avoid=(),margin=False,same_row=False):
-        if not anchor:return False
-        limit=self.bounds.width
-        for size in (9,8):
-            w=self.font.text_length(text,size)+4
-            h=size+1.6
-            if w>limit:continue
-            y=(anchor.y0+anchor.y1-h)/2
-            trials=[(anchor.x1+3,y),(anchor.x1-w-1,y),(anchor.x0-w-3,y)]
-            if not same_row:
-                trials.extend(((anchor.x1-w,anchor.y0-h-1),(anchor.x0+1,anchor.y0-h-1),(anchor.x1-w,anchor.y1+1)))
-            if margin:
-                for shift in (7,12,18,25,33,42):
-                    trials.extend(((anchor.x1+shift,y),(anchor.x0-w-shift,y)))
-            if margin:
-                edges=[self.bounds.x0,self.bounds.x1-w]
-                if anchor.x0+anchor.x1>self.width:edges.reverse()
-                trials.extend((edge,y) for edge in edges)
+    def annotation(self,r,x,y,text,size,color):
+        # Printed ink may lie underneath, but never obscure another annotation.
+        if not self.open(r):
+            self.page.draw_rect(r,color=None,fill=(1,1,1),fill_opacity=.76)
+        self.text(x,y,text,size,color)
+        self.reserved.append(r)
+
+    def place_near(self,text,box,color,avoid,numbers,*,answer=False,inside=False):
+        if not box:return False
+        # Each question owns only its half of the gap in a shared row.
+        left,right=self.bounds.x0,self.bounds.x1
+        for b in avoid:
+            if b.y0>=box.y1 or b.y1<=box.y0:continue
+            if b.x1<=box.x0:left=max(left,(b.x1+box.x0)/2)
+            if b.x0>=box.x1:right=min(right,(b.x0+box.x1)/2)
+        cx,cy=(box.x0+box.x1)/2,(box.y0+box.y1)/2
+        lane=min(right-left,max(box.width,36*MM))
+        for size in (9,8,7):
+            lines=[text]
+            if answer and self.font.text_length(text,size)>lane-2:
+                lines=wrap(text,self.font,size,lane-2,keep_numbers=True)
+                if not lines or len(lines)>4:continue
+            height=size*(self.font.ascender-self.font.descender)
+            w=max(self.font.text_length(line,size) for line in lines)+2
+            h=(height+1)*len(lines)
+            if w>right-left:continue
+            x=max(left,min(right-w,cx-w/2))
+            if x>box.x1 or x+w<box.x0:continue
+            # No searching along the margin or at a distant question number.
+            sides=[(sx,cy-h/2) for sx in (box.x1+2,box.x0-w-2)
+                   if sx>=self.bounds.x0+3*MM and sx+w<=self.bounds.x1-3*MM]
+            vertical=[(x,box.y1+1),(x,box.y0-h-1)]
+            trials=vertical+sides if answer else sides+vertical
+            # On tightly stacked blanks, try the space beside the answer
+            # inside this slot only after exhausting both neighbouring lines.
+            if inside and size==7 and box.width>=w+4 and box.height>=h:
+                starts=[r.x1+3 for r in self.reserved if box.intersects(r)]
+                trials.extend((sx,cy-h/2) for sx in starts+[cx-w/2]
+                              if box.x0+2<=sx and sx+w<=box.x1-2)
             for x,y in trials:
-                x=max(self.bounds.x0,min(self.bounds.x1-w,x))
+                if x<left or x+w>right+.001:continue
                 r=fitz.Rect(x,y,x+w,y+h)
-                if self.open(r,avoid):
-                    self.text(x+2,y+size*.82,text,size,color)
-                    self.reserved.append(r)
-                    return True
+                if not self.fits(r,avoid) or any(r.intersects(n) for n in numbers):continue
+                for j,line in enumerate(lines):
+                    top=y+j*(height+1)
+                    area=fitz.Rect(x,top,x+w,top+height+1)
+                    self.annotation(area,x+1,top+.5+size*self.font.ascender,line,size,color)
+                return True
         return False
 
 
-def wrap(text,font,size,width):
+def wrap(text,font,size,width,*,keep_numbers=False):
     if width<=0:return []
     text=' '.join(text.split())
     if not text:return []
@@ -154,6 +179,9 @@ def wrap(text,font,size,width):
             line=add;continue
         if line:lines.append(line)
         line=''
+        if font.text_length(word,size)<=width:
+            line=word;continue
+        if keep_numbers and any(char.isdigit() for char in word):return []
         for char in word:
             if font.text_length(line+char,size)>width:
                 if not line:return []
@@ -251,7 +279,7 @@ def place_answer(c,text,box,q,color,avoid=()):
     below=min((b.y0 for b in avoid if b.y0>=box.y1-2 and b.x0<x2 and b.x1>x1),default=c.bounds.y1)
     for size in (10,9,8,7.5):
         if wrap_answer:
-            lines=wrap(text,c.font,size,x2-x1)
+            lines=wrap(text,c.font,size,x2-x1,keep_numbers=True)
             if not lines or len(lines)>8:continue
         else:
             lines=[' '.join(text.split())]
@@ -266,7 +294,8 @@ def place_answer(c,text,box,q,color,avoid=()):
             if not box.y0+1<=base<=box.y1+1:continue
             placed=[]
             for n,line in enumerate(lines):
-                y=base if n==0 else max(base+size+2.7,(rule or box.y1)+size*.80+3)+(n-1)*(size+2.7)
+                pitch=size*(c.font.ascender-c.font.descender)+1
+                y=base if n==0 else max(base+pitch,(rule or box.y1)+size*c.font.ascender+2)+(n-1)*pitch
                 w=c.font.text_length(line,size)
                 if wrap_answer or not (is_choice or q.get('answer_slot')):
                     xs=[x1,x1+1,x1+2,x1+3]
@@ -275,15 +304,14 @@ def place_answer(c,text,box,q,color,avoid=()):
                     xs=[mid+i for i in (0,-2,2,-4,4,-6,6)]
                 for x in xs:
                     if x<x1 or x+w>x2+.01:continue
-                    r=fitz.Rect(x-.5,y-size*.80,x+w+.5,y+size*.20)
-                    if n and (r.y1>below or not c.open(fitz.Rect(x1-.5,r.y0,x2+.5,r.y1),avoid)):
-                        continue
-                    if c.open(r,avoid):
+                    r=fitz.Rect(x-.5,y-size*c.font.ascender,x+w+.5,y-size*c.font.descender)
+                    if n and r.y1>below:continue
+                    if c.fits(r,avoid):
                         placed.append((x,y,line,r));break
                 else:break
             if len(placed)==len(lines):
                 for x,y,line,r in placed:
-                    c.text(x,y,line,size,color);c.reserved.append(r)
+                    c.annotation(r,x,y,line,size,color)
                 return True
     return False
 
@@ -297,11 +325,22 @@ def fill_card_answer(c,q,solution,color):
     indices={ord(ch)-65 for ch in letters}
     if any(i>=len(boxes) or not valid_box(boxes[i]) for i in indices):
         return False
-    for i in indices:
-        r=c.rect(boxes[i])
+    selected=[c.rect(boxes[i]) for i in indices]
+    if not all(c.fits(r) for r in selected):return False
+    for r in selected:
         dx,dy=r.width*.12,r.height*.14
         c.page.draw_rect(fitz.Rect(r.x0+dx,r.y0+dy,r.x1-dx,r.y1-dy),color=None,fill=color,overlay=True)
+        c.reserved.append(r)
     return True
+
+
+def report_slot(c,q):
+    cells=[c.rect(b) for b in q.get('omr_boxes') or [] if valid_box(b)]
+    if cells:
+        group=fitz.Rect(cells[0])
+        for cell in cells[1:]:group.include_rect(cell)
+        return group
+    return anchor(c,q,('choice_slot_box','write_box','bbox'))
 
 
 def mapped_question(q,registration):
@@ -354,77 +393,34 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                     extra[corner]=groups[max_rows:]
             samples=[{**i,'question':mapped_question(i['question'],registration)}
                      for i in stats['items'] if i['question']['page']==side]
-            slots={i['ordinal']:anchor(c,i['question'],('choice_slot_box','write_box','bbox')) for i in samples}
+            slots={i['ordinal']:report_slot(c,i['question']) for i in samples}
+            numbers=[c.rect(i['question']['number_bbox']) for i in samples if valid_box(i['question'].get('number_bbox'))]
             left={}
-            for i in samples:
-                q=i['question']; key=i['ordinal']; box=slots[key]
-                eligible=q.get('confirmed') and not q.get('needs_context') and (q.get('answer') or '').strip()
-                solution=q['answer'] if eligible else '未确认'
-                if opts.answers:
-                    if eligible:
-                        from core.spelling import printed_initial_suffix
-                        solution=printed_initial_suffix(q,solution) or solution
+            # Reserve answers before rates so a percentage never displaces a solution.
+            for kind,enabled in (('answer',opts.answers),('rate',opts.rates)):
+                if not enabled:continue
+                for i in samples:
+                    q=i['question']; key=i['ordinal']; box=slots[key]
+                    target=box or anchor(c,q,('number_bbox','prompt_bbox'))
                     exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
-                    if eligible and (fill_card_answer(c,q,solution,answer_color) or
-                                     place_answer(c,solution,box,q,answer_color,exclude)):
-                        total_inline+=1
-                    elif box and eligible and len(solution)<=48:
-                        # A faint rule or a speck inside the answer slot can reject all placements.
-                        # Reserve a short answer before attempting rates so they never cover it.
-                        baseline=printed_line(c,box) if len(solution)>1 else None
-                        size=min(9,(box.width-1)/max(.1,fonts.text_length(solution,1)))
-                        width=fonts.text_length(solution,size)
-                        x=box.x0+max(.5,(box.width-width)/2)
-                        y=baseline-1.5 if baseline else (box.y0+box.y1)/2+size*.29
-                        area=fitz.Rect(x,y-size*.8,x+width,y+size*.22)
-                        if size>=6 and c.bounds.contains(area) and not any(r.intersects(area) for r in c.reserved):
-                            c.text(x,y,solution,size,answer_color)
-                            c.reserved.append(area)
-                            total_inline+=1
-                        else:left.setdefault(key,{})['answer']=solution
-                    else:left.setdefault(key,{})['answer']=solution
-            for i in samples:
-                q=i['question']; key=i['ordinal']; box=slots[key]
-                rate=percentage(i['rate']) if i['rate'] is not None else '待统计'
-                if opts.rates:
-                    exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
-                    label=rate+('*' if i['pending'] and i['rate'] is not None else '')
-                    if c.place_rate(label,box,rate_color,avoid=exclude,same_row=True) or (not q.get('answer_slot') and
-                            c.place_rate(label,anchor(c,q,('number_bbox','prompt_bbox')) or box,rate_color,
-                                         avoid=exclude,margin=True,same_row=True)) or c.place_rate(label,box,rate_color,avoid=exclude,margin=True):
-                        total_inline+=1
-                    else:left.setdefault(key,{})['rate']=rate
-            # Keep coloured text on the question even if the original ink occupies its slot.
-            for item in samples:
-                key=item['ordinal']
-                if key not in left:continue
-                target=slots[key] or anchor(c,item['question'],('number_bbox','prompt_bbox'))
-                if not target:continue
-                for kind,value in list(left[key].items()):
-                    if kind=='rate':
-                        # On dense originals prefer a line beside the slot, clear of other annotations.
-                        width=c.font.text_length(value,7)
-                        rects=[fitz.Rect(x,target.y0,x+width,target.y0+9)
-                               for x in (target.x1+3,target.x0-width-3)]
-                        free=next((r for r in rects if c.bounds.contains(r)
-                                   and not any(b.intersects(r) for b in c.reserved)
-                                   and not any(b and b.intersects(r) for b in slots.values())),None)
-                        if not free:continue
-                        c.reserved.append(free)
-                        c.text(free.x0,free.y0+7,value,7,rate_color)
-                        total_inline+=1
-                        del left[key][kind]
-                        if not left[key]:del left[key]
-                        continue
-                    del left[key][kind]
-                    if not left[key]:del left[key]
-                    size=9
-                    width=c.font.text_length(value,fontsize=size)
-                    x=max(4,min(target.x0,w-width-4))
-                    y=target.y1-1
-                    for n,line in enumerate(wrap(value,c.font,size,w-8)):
-                        c.text(max(4,min(x,w-c.font.text_length(line,fontsize=size)-4)),max(size,min(h-5,y+n*(size+1))),line,size,answer_color)
-                    total_inline+=1
+                    if kind=='answer':
+                        eligible=q.get('confirmed') and not q.get('needs_context') and (q.get('answer') or '').strip()
+                        value='未确认'
+                        if eligible:
+                            from core.spelling import printed_initial_suffix
+                            value=printed_initial_suffix(q,q['answer']) or q['answer']
+                            value=' '.join(value.split())
+                        placed=eligible and (fill_card_answer(c,q,value,answer_color) if q.get('omr_boxes')
+                                             else place_answer(c,value,box,q,answer_color,exclude))
+                        if not placed:
+                            placed=c.place_near(value,target,answer_color,exclude,numbers,answer=True)
+                    else:
+                        value=percentage(i['rate']) if i['rate'] is not None else '待统计'
+                        if i['pending'] and i['rate'] is not None:value+='*'
+                        placed=c.place_near(value,target,rate_color,exclude,numbers,
+                                            inside=bool(box and not q.get('omr_boxes') and valid_box(q.get('write_box'))))
+                    if placed:total_inline+=1
+                    else:left.setdefault(key,{})[kind]=value
             overflow.extend((i,left[i['ordinal']]) for i in samples if i['ordinal'] in left)
             if opts.choices:
                 from core.choice_stats import locate_options,shared_picture_bank
@@ -548,6 +544,7 @@ def draw_counts(c,item,boxes,color):
             area=fitz.Rect(x,y-size,x+c.font.text_length(text,size),y+1)
         if (area.x0<2 or area.y0<2 or area.x1>c.width-2 or area.y1>c.height-2
                 or any(area.intersects(b) for b in rects.values())
+                or any(area.intersects(b) for b in c.reserved)
                 or any(area.intersects(label[0]) for label in labels)):return False
         labels.append((area,x,y,text,size))
     for area,x,y,text,size in labels:

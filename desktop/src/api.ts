@@ -7,6 +7,7 @@ import type {
   AnalyzeModel,
   BatchesState,
   CardPaper,
+  CardLayoutPreview,
   ClassLearningSummary,
   Classroom,
   DeviceDetection,
@@ -414,6 +415,14 @@ export const api = {
     }),
   redetectCard: (body: { layout_token: string }) =>
     request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/redetect-card', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  previewCardLayout: (body: { layout_token: string }) =>
+    request<CardLayoutPreview>('/api/questions/ai-layout/preview', { method: 'POST', body: JSON.stringify(body) }),
+  startCardLayout: (body: { layout_token: string; preview_id: string; consent: true }) =>
+    request<TaskSnapshot>('/api/questions/ai-layout', { method: 'POST', body: JSON.stringify(body) }),
+  applyCardLayout: (body: { layout_token: string; proposal_id: string; ids: string[]; types?: Record<string,string> }) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/ai-layout/apply', {
       method: 'POST', body: JSON.stringify(body),
     }),
   editQuestionBatch: (body: { layout_token: string } & (

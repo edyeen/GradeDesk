@@ -8,7 +8,7 @@ from core.geometry import decode, encode
 from core.scan_size import measurement
 
 
-def _edge(strip):
+def _edge(strip, min_width=10):
     # Driver inserts white padding outside the black backing. Ignore the white
     # border, then trace the first long dark band from the outside in.
     dark = strip < 46
@@ -18,7 +18,7 @@ def _edge(strip):
     end = ((strip > 94) & inside).argmax(axis=1)
     width = end - start
     counts = (dark & inside & (columns[None, :] < end[:, None])).sum(axis=1)
-    valid = (width >= 10) & (counts >= width * .85) & (start <= 40)
+    valid = (width >= min_width) & (counts >= width * .85) & (start <= 40)
     return np.where(valid, end, 0)
 
 
@@ -33,6 +33,17 @@ def _sheet_window(gray, target, dpi):
     left = _edge(gray[:, :search])
     right = _edge(gray[:, -search:][:, ::-1])
     both = (left > 0) & (right > 0)
+    # 进纸略斜时，一侧黑衬底会在纸端收窄到 5–9 像素。只在两侧绝大部分
+    # 已验证、另一侧连续且实测宽度吻合时补跟踪，不能用两条细印刷线认纸。
+    if both.sum() >= .85*th:
+        for weak, strong, strip in ((left,right,gray[:,:search]),(right,left,gray[:,-search:][:,::-1])):
+            missing = (weak == 0) & (strong > 0)
+            if missing.sum() < 2 or (strong > 0).sum() < .96*th:
+                continue
+            narrow = _edge(strip[missing], min_width=5)
+            weak[missing] = np.where((narrow>0) & (np.abs(width-strong[missing]-narrow-tw) <= dpi*.06),
+                                     narrow,0)
+        both = (left > 0) & (right > 0)
     rows = np.flatnonzero(both)
     if len(rows) < .92*th:
         return None
@@ -116,3 +127,26 @@ def fit_hanvon_page(page, paper):
             fitted['scan_policy'] = 'verify'
         fitted['pdf_mm'] = fitted['scan_mm'][:]
     return fitted
+
+
+def recover_blank_page(page, paper):
+    """按文件导入汉王保留的单面回传图时，沿用直扫的纸边、原图和尺寸保护。"""
+    import re
+    from core.image_store import cached_rgb
+    from core.reference_pair import mark_blank_reference
+    from core.scan_quality import enhance
+
+    if (page.get('pdf_mm') or page.get('scan_px') or not paper
+            or not re.fullmatch(r'(?:GradeDesk|Page)\d+\.png', page.get('name',''), re.I)):
+        return page
+    size = cached_rgb(page).size
+    if not all(abs(px-mm*300/25.4) < 4 for px,mm in zip(size,(210,297))):
+        return page
+    raw = dict(page, **measurement(list(size), paper, (300,300)))
+    fitted = fit_hanvon_page(raw, paper)
+    if not fitted.get('hanvon_crop_px') and not fitted.get('hanvon_paper_check'):
+        return page
+    result = enhance(fitted)
+    result['raw_scan'] = raw
+    mark_blank_reference(result, paper)
+    return result

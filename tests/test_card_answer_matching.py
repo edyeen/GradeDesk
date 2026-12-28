@@ -76,6 +76,17 @@ class CardAnswerMatchingTests(unittest.TestCase):
         self.assertEqual(parse_pasted_answers('1-2 AB  2.C  3.D', rows), 2)
         self.assertEqual([q['answer'] for q in rows], ['A', '', 'D'])
 
+    def test_跨组同号先核实整段(self):
+        rows = [slot(i,group='一') for i in (1,2)] + [slot(i,group='二·任务一') for i in (1,2,3)]
+        before = copy.deepcopy(rows)
+        for text in ('1-5 AABBA','3. A','一：1. A\n二·任务一：1-4 ABAB',
+                     '一：1. A\n二·任务一：1. A 2. E','一：1. A\n二：1. B'):
+            with self.assertRaises(ValueError):
+                parse_pasted_answers(text,rows)
+            self.assertEqual(rows,before)
+        self.assertEqual(parse_pasted_answers('一：1-2 AA\n二·任务一：1-3 BBA',rows),5)
+        self.assertEqual(''.join(q['answer'] for q in rows),'AABBA')
+
     def test_整叠卡无题号序列只允许从一开始连续对应(self):
         for numbers in ((1, 3), (2, 1), (2, 3), (1, 1)):
             for text in ('AB', 'A\nB', '一\n二'):

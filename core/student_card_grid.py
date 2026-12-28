@@ -3,7 +3,8 @@ import cv2
 import numpy as np
 
 from core.card_layout import _overlap_box
-from core.omr import rect, sort_bubble_groups
+from core.marks import valid_box
+from core.omr import _is_sample_group, rect, sort_bubble_groups
 
 
 def _ordered(rows):
@@ -84,8 +85,60 @@ def _pair_cells(ink, cx, cy, width, height, *, align=False):
     return cells
 
 
+def _pair_anchor(ink, box, dims):
+    x,y,r,b = np.array(box)*dims
+    cx, cy, cw, ch = (x+r)/2, (y+b)/2, (r-x)/2, b-y
+    if y >= .14*len(ink) and .8*ch < cw < 2.4*ch and _pair_cells(ink, cx, cy, cw, ch):
+        return cx,cy,cw,ch
+
+
+def _middle_pair(gray, ink, left, right, dims):
+    x,y,w,h = left
+    u,v,a,b = right
+    if not (5.5*w < u-x < 19*w and abs(v-y) < .5*h+.03*(u-x)
+            and .78 < a/w < 1.28 and .65 < b/h < 1.55):
+        return
+    # 中点只限定搜索范围。由空心格的窄外边定位，再核另一格的边框或实涂。
+    cx, cy, cw, ch = (x+u)/2, (y+v)/2, (w+a)/2, (h+b)/2
+    for shift in (0, -.12, .12, -.24, .24):
+        pair = _pair_cells(ink, cx+shift*cw, cy, cw, ch, align=True)
+        if not pair:
+            continue
+        # 不能从一组连续的多选项框中间截取两格。
+        if any(_frame(ink, np.array(cell)+[dx,0,dx,0])[0]
+               for cell,dx in zip(pair, (-cw,cw))):
+            return
+        cells = np.round(pair/dims, 6).tolist()
+        if not _is_sample_group(gray, cells):
+            return cells
+        return
+
+
+def middle_pair_boxes(gray, left_box, right_box):
+    """从同排左右两组 A/B 的归一化 write_box 复核中间格。仅返回两格坐标或 None，不推断题号。"""
+    if not valid_box(left_box) or not valid_box(right_box):
+        return
+    h, w = gray.shape
+    dims = np.array([w,h,w,h])
+    ink = gray < 210
+    left = _pair_anchor(ink, left_box, dims)
+    right = _pair_anchor(ink, right_box, dims)
+    if left and right:
+        return _middle_pair(gray, ink, left, right, dims)
+
+
+def _insert_pair(rows, q, cells):
+    box = rect(cells)
+    cy = (box[1]+box[3])/2
+    candidate = dict(q, omr_boxes=cells, bbox=box[:], write_box=box,
+                     anchor=[cells[0][2],cy], ink_row_y=cy, layout_confirmed=False)
+    candidate.pop('number_bbox', None)
+    candidate.pop('_printed_number', None)
+    _insert(rows, candidate)
+
+
 def horizontal_pairs(gray, groups, rows):
-    """横排 A/B 可以只有一行。仅在连续三组等距、端点仍有原图证据时补一组。"""
+    """同排两组可核对中间缺口，连续三组等距才探查端点。每组均需原图证据。"""
     h, w = gray.shape
     dims = np.array([w,h,w,h])
     if sum(len(q['omr_boxes']) == 2 for q in groups) < 2:
@@ -95,10 +148,10 @@ def horizontal_pairs(gray, groups, rows):
     for q in sorted(groups, key=lambda row: row['write_box'][0]):
         if len(q['omr_boxes']) != 2:
             continue
-        x,y,r,b = np.array(q['write_box'])*dims
-        cx, cy, cw, ch = (x+r)/2, (y+b)/2, (r-x)/2, b-y
-        if y < .14*h or not .8*ch < cw < 2.4*ch or not _pair_cells(ink, cx, cy, cw, ch):
+        anchor = _pair_anchor(ink, q['write_box'], dims)
+        if not anchor:
             continue
+        cx, cy, cw, ch = anchor
         for line in lines:
             px,py,pw,ph,_ = line[-1]
             if (2.5*pw < cx-px < 19*pw and abs(py-cy) < .5*ph+.03*(cx-px)
@@ -113,6 +166,10 @@ def horizontal_pairs(gray, groups, rows):
             continue
         for *_, q in line:
             _insert(rows, q)
+        for left, right in zip(line, line[1:]):
+            cells = _middle_pair(gray, ink, left[:4], right[:4], dims)
+            if cells:
+                _insert_pair(rows, left[4], cells)
         if len(line) < 3:
             continue
         for edge in (line[:3], line[-3:][::-1]):
@@ -125,12 +182,7 @@ def horizontal_pairs(gray, groups, rows):
             for shift in (0, -.12, .12):
                 pair = _pair_cells(ink, cx+shift*cw, cy, cw, ch, align=True)
                 if pair:
-                    cells = np.round(pair/dims, 6).tolist()
-                    box = rect(cells)
-                    candidate = dict(q, omr_boxes=cells, bbox=box[:], write_box=box,
-                                     anchor=[cells[0][2],cy/h], ink_row_y=cy/h, layout_confirmed=False)
-                    candidate.pop('number_bbox', None)
-                    _insert(rows, candidate)
+                    _insert_pair(rows, q, np.round(pair/dims, 6).tolist())
                     break
     rows[:] = _ordered(rows)
 
@@ -292,7 +344,8 @@ def clear_fills(rgb, light, questions):
         center = patch[pad:-pad,pad:-pad]
         # 只清理贴框的溢出，限制在相邻题框和题号之外。
         halo = min(round(.55*ch), round(.34*cw))
-        horizontal = round(.39*cw) if n == 2 else halo
+        # 连格按邻题的内缘估宽时会略偏窄，给斜涂笔尖留出余量，仍受相邻题号和空白间隙限制。
+        horizontal = round(.45*cw) if n == 2 else halo
         vertical = min(round(.8*ch), round(.48*cw)) if n == 2 else halo
         left, top = max(0,x-horizontal), max(0,y-vertical)
         right, bottom = min(w,r+horizontal), min(h,b+vertical)

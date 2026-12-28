@@ -56,6 +56,22 @@ class MixedCardWorkflow(unittest.TestCase):
         self.assertEqual([r['answer'] for r in self.p['questions']],[i['answer'] for i in self.items])
         self.assertEqual(len(self.request.call_args.args[2]),1)
 
+    def test_grouped_blank_uses_task_and_number_for_repeated_labels(self):
+        self.p['blank'][0].pop('student_card_template')
+        self.p['submissions'] = []
+        for source in ('blank','demo','key'):
+            with self.subTest(source=source):
+                self.p['questions'] = layout()[0]
+                page = dict(self.p['blank'][0],answer_key=True)
+                if source == 'blank':
+                    page.update(card_paper='blank')
+                if source == 'demo':
+                    page.update(teacher_demo=True)
+                self.p['context'] = [page]
+                result = wf.start_analyze_task(self.s,InlineTasks())
+                self.assertEqual(result['matched_count'],22)
+                self.assertEqual([q['answer'] for q in self.p['questions']],[i['answer'] for i in self.items])
+
     def test_partial_is_not_a_whole_project_gate_or_an_index_zip(self):
         self.rows[1].update(card_number_pending=True,card_number_source='pending')
         self.rows[5].update(answer='B',confirmed=True,needs_context=False)
@@ -185,6 +201,38 @@ class MixedCardWorkflow(unittest.TestCase):
                 with self.assertRaises(OSError):
                     self.retry(token)
             self.assertEqual(self.p,original)
+
+    def test_重新解题失败保留十八题手动重试只补四题(self):
+        missing = {5, 9, 15, 19}
+        first = [item for i, item in enumerate(self.items) if i not in missing]
+        rest = [item for i, item in enumerate(self.items) if i in missing]
+        self.request.return_value = (json.dumps(dict(items=first)), {})
+        initial = wf.start_analyze_task(self.s, InlineTasks())
+        self.assertEqual(initial['matched_count'], 18)
+        self.p['questions'][0].update(confirmed=True, answer='teacher')
+        saved = deepcopy(self.p['questions'])
+        token = wf.get_questions_state(self.s)['layout_token']
+        self.request.reset_mock()
+        raw = json.dumps(dict(items=rest, answers=first))
+        self.request.return_value = (raw, dict(output=raw))
+        with self.assertRaisesRegex(ValueError, '多份'):
+            self.retry(token, 'solve')
+        self.request.assert_called_once()
+        self.assertEqual(self.p['questions'], saved)
+        self.assertEqual(self.p['records'][-1]['output'], '')
+        self.request.reset_mock()
+        raw = json.dumps(dict(data=dict(questions=rest[::-1])))
+        self.request.return_value = (raw, dict(output=raw))
+        result = self.retry(token, 'solve')
+        self.request.assert_called_once()
+        self.assertEqual(result['matched_count'], 4)
+        self.assertEqual(sum(bool(q['answer']) for q in self.p['questions']), 22)
+        for i, q in enumerate(self.p['questions']):
+            if i in missing:
+                self.assertEqual(q['answer'], self.items[i]['answer'])
+                self.assertFalse(q['confirmed'])
+            else:
+                self.assertEqual(q, saved[i])
 
     def test_solve_again_skips_edits_missing_response_and_pending_groups(self):
         self.incomplete()

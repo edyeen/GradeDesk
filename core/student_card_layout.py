@@ -10,7 +10,7 @@ from core.geometry import decode, encode
 from core.layout import seed_layout
 from core.marks import valid_box
 from core.scan_size import scan_problem
-from core.student_card_numbers import bind_bubbles, bind_sections, number_candidates, recover_headings
+from core.student_card_numbers import _vertical_rule, bind_bubbles, bind_sections, number_candidates, recover_headings
 from core.student_card_grid import clear_fills, merge_rows, restore_rows
 from core.student_card_fill import recover_fill_rows
 from core.card_side import print_quality
@@ -129,6 +129,13 @@ def _number_box(gray, q):
     ink = (gray[y:b, left:right] < 165).astype('uint8')
     parts = cv2.connectedComponentsWithStats(ink)[2][1:]
     parts = sorted((int(i), int(j), int(i+a), int(j+d)) for i,j,a,d,n in parts if n >= 3)
+    # 首列搜索带会碰到左外框。只剔除与后续字形分离、上下贯通的左端竖线，
+    # 不能把紧邻的十位数字裁掉，也不据此推断题号。
+    if parts:
+        i,j,u,v = parts[0]
+        if ((j == 0 or v == height) and _vertical_rule(gray,left+i,y,left+u,b)
+                and (len(parts) == 1 or parts[1][0]-u >= .50*height)):
+            parts = parts[1:]
     if not 1 <= len(parts) <= 4:
         return None
     dot = parts[-1]

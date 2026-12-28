@@ -28,6 +28,34 @@ def sheet(*, settings=PAPER, slope=0., left=95, width=2303, height=3189, tail=Fa
 
 
 class HanvonPaperTests(unittest.TestCase):
+    def test_tapered_backing_and_recovered_image(self):
+        from core.hanvon_paper import recover_blank_page
+        from core.reference_pair import mark_blank_reference
+        p = sheet(left=65, slope=-.023)
+        fitted = fit_hanvon_page(p,PAPER)
+        self.assertEqual(fitted['scan_px'],[2303,3189])
+        self.assertGreater(fitted['hanvon_rotation'],1.2)
+        mark_blank_reference(fitted,PAPER)
+        raw = dict(image=p['image'],name='GradeDesk000000.png',pdf_mm=None)
+        recovered = recover_blank_page(raw,PAPER)
+        self.assertEqual(recovered['raw_scan']['image'],raw['image'])
+        self.assertEqual(recovered['pdf_mm'],PAPER)
+        self.assertEqual(recovered['hanvon_crop_px'],fitted['hanvon_crop_px'])
+        self.assertEqual(recovered['paper_reference'],fitted['paper_reference'])
+        for other in (dict(raw,name='ordinary.png'),dict(raw,pdf_mm=[210,297]),p):
+            self.assertIs(recover_blank_page(other,PAPER),other)
+
+    def test_taper_does_not_override_wrong_width_or_tail(self):
+        from core.hanvon_paper import recover_blank_page
+        from core.reference_pair import mark_blank_reference
+        for args in ({'width':2230},{'tail':True},{'rails':False}):
+            p = sheet(left=65,slope=-.023,**args)
+            self.assertNotIn('hanvon_crop_px',fit_hanvon_page(p,PAPER))
+            with self.assertRaisesRegex(ValueError,'未能确认'):
+                recover_blank_page(dict(image=p['image'],name='Page000001.png'),PAPER)
+        with self.assertRaisesRegex(ValueError,'实物扫描 PDF'):
+            mark_blank_reference({'pdf_mm':[210,297]},PAPER)
+
     def test_shifted_card_is_translated_without_resizing(self):
         page = sheet(left=72)
         work = fit_hanvon_page(page, PAPER)

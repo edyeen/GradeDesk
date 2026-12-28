@@ -338,14 +338,17 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
             pages.extend(load_pages(str(target)))
         if not pages:
             raise ValueError('所选文件中没有可导入的页面。')
-        seeded=[]
-        if kind=='blank' and target_project.get('card_mode'):
-            from core.card_layout import detect_card_questions
-            seeded=detect_card_questions(pages,use_ocr=True,read_teacher_fills=teacher_reference)
         if physical and kind == 'blank' and not student_answer_source:
             from core.reference_pair import mark_blank_reference
             for page in pages:
                 mark_blank_reference(page, paper)
+        seeded=[]
+        if kind=='blank' and target_project.get('card_mode'):
+            from core.blank_card_layout import detect_blank
+            if not scan and not physical and not teacher_reference:
+                from core.hanvon_paper import recover_blank_page
+                pages=[recover_blank_page(page,paper) for page in pages]
+            seeded=detect_blank(pages,teacher_reference)
         demo=teacher_demo or (scan and answer_key and not card_paper)
         if demo:
             if kind!='context' or not target_project.get('blank'):
@@ -423,10 +426,9 @@ def _edit_setup_page(session, kind: str, index: int, *, rotate: bool):
             # 旧题号、题框和示范卡依赖页序和方向，不能继续参与答案合并。
             questions = []
             if project.get('card_mode') and pages:
-                from core.card_layout import detect_card_questions
+                from core.blank_card_layout import detect_blank
                 pages = copy.deepcopy(pages)
-                questions = seed_layout(detect_card_questions(
-                    pages, use_ocr=True, read_teacher_fills=bool(project.get('teacher_answer_source'))))
+                questions = seed_layout(detect_blank(pages, bool(project.get('teacher_answer_source'))))
             project['questions'] = questions
             project['context'] = [p for p in project.get('context', []) if not p.get('teacher_demo')
                                   and (pages or not p.get('card_paper'))]
@@ -628,7 +630,12 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
     with session._lock:
         if not session.project.get('blank'):
             raise ValueError('请先导入空白试卷或教师参考卷。')
-        if card_retry or _student_card(session.project) or any(p.get('card_paper') for p in session.project.get('context', [])):
+        # 印刷任务内可重复小题号。示范卡和电子答案也要按大题、任务和小题联合匹配。
+        sources = session.project.get('context', [])
+        grouped_key = (session.project.get('card_mode') and any(p.get('answer_key') for p in sources)
+                       and any(q.get('card_number_source') and q.get('group')
+                               for q in session.project.get('questions', [])))
+        if card_retry or grouped_key or _student_card(session.project) or any(p.get('card_paper') for p in sources):
             return _start_card_source_task(session, tasks, instructions, card_retry, layout_token)
         if instructions is not None:
             session.project['teacher_instructions'] = str(instructions)
@@ -855,7 +862,7 @@ def add_question(session, payload: dict):
             item['number_bbox'] = payload['number_bbox']
         if _student_card(session.project) and not session.project.get('runs'):
             item.update(card_number_source='pending', card_number_pending=True,
-                        card_number_note='新增题框，请核对印刷题号')
+                        card_number_note='新增题框，请核对印刷题号',card_layout_edited=True,layout_source='manual')
         validate_questions({'questions': [item]}, blank_count)
         if payload.get('confirm'):
             if item['needs_context'] or not item['answer'] or not item['rubric']:
@@ -1460,9 +1467,9 @@ def run_scan_request(scan_id,fn):
             from core.hanvon_webscan import recovery_error
             from server.session import ProjectConflictError
             if isinstance(exc,ProjectConflictError):
-                raise ProjectConflictError(str(recovery_error(job.folder,exc)),code=exc.code) from exc
+                raise ProjectConflictError(str(recovery_error(job.folder,exc,completed=True)),code=exc.code) from exc
             if isinstance(exc,(ValueError,OSError)):
-                raise recovery_error(job.folder,exc) from exc
+                raise recovery_error(job.folder,exc,completed=True) from exc
         raise
     else:
         if job.folder:shutil.rmtree(job.folder,ignore_errors=True)

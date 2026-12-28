@@ -49,6 +49,16 @@ export function pendingNumbers(items: QuestionItem[]) {
   return items.filter(q => q.card_number_pending === true);
 }
 
+// 仅推进到筛选结果里的下一道待核题，不推算序号，也不确认整卡。
+export function quickNumber(items: QuestionItem[], selected: QuestionItem | null, draft: QuestionItem | null) {
+  if (!selected?.card_number_pending || selected.confirmed || draft?.id !== selected.id || !draft.label.trim()) return null;
+  const index = items.findIndex(q => q.id === selected.id);
+  if (index < 0 || JSON.stringify({ ...draft, group: selected.group, label: selected.label }) !== JSON.stringify(selected)) return null;
+  const next = items.slice(index + 1).find(q => q.card_number_pending && !q.confirmed);
+  const changed = draft.label !== selected.label || draft.group !== selected.group;
+  return changed || next ? { changed, next: next?.id } : null;
+}
+
 export function numberReason(item: QuestionItem) {
   if (!item.card_number_pending) return '';
   return item.card_number_note?.trim() || '请对照原卡的印刷题号和选项框，核对是否漏题、错号或误框示例。';

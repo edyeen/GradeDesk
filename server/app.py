@@ -825,6 +825,21 @@ def create_app(
     def questions_redetect_card(payload: dict[str, Any]):
         return _run(lambda: wf.redetect_card(session, payload.get('layout_token')))
 
+    @app.post('/api/questions/ai-layout/preview')
+    def preview_card_layout(payload: dict[str, Any]):
+        from server import card_ai
+        return _run(lambda: card_ai.preview(session, payload.get('layout_token')))
+
+    @app.post('/api/questions/ai-layout')
+    def propose_card_layout(payload: dict[str, Any]):
+        from server import card_ai
+        return _run(lambda: card_ai.start(session, tasks, payload))
+
+    @app.post('/api/questions/ai-layout/apply')
+    def apply_card_layout(payload: dict[str, Any]):
+        from server import card_ai
+        return _run(lambda: card_ai.apply_selected(session, payload))
+
     @app.post('/api/questions/approve-layout')
     def questions_approve_layout():
         return _run(lambda: wf.approve_question_layout(session))

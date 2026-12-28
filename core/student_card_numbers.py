@@ -23,6 +23,19 @@ def _same_line(box, word):
             and abs((t+v-y-b)/2) <= .52*h and min(b,v)-max(y,t) >= min(h,v-t)*.42)
 
 
+def _vertical_rule(gray, x, y, r, b):
+    """在候选框上下继续找竖边。单凭字窄不能把印刷数字 1 当作边框。"""
+    height = b-y
+    if height < 6 or not 0 < r-x <= max(3,.35*height):
+        return False
+    extra = max(3,round(.35*height))
+    if y < extra or b+extra > len(gray):
+        return False
+    drift = max(1,round(.08*height))
+    strip = gray[y-extra:b+extra,max(0,x-drift):r+drift] < 165
+    return bool(strip.any(axis=1).all())
+
+
 def _cue(q, words):
     """只排除与本行相邻的说明，不用一个页眉关键词遮掉整片题区。"""
     x, y, r, b = q['write_box']
@@ -73,6 +86,11 @@ def _recover_digits(gray, rows):
 def bind_bubbles(gray, bubbles, words, *, read_crops=False):
     words = [w for w in words if w.get('score', 0) >= .8 and valid_box(w.get('box')) and w.get('text')]
     digits = [(w['box'], _digit(w['text'])) for w in words if w['score'] >= .90 and _digit(w['text'])]
+    if gray is not None and digits:
+        # 整页识别也可能把表格竖边报成数字。先排除实证贯通的边线再核对冲突。
+        h,w = gray.shape
+        digits = [(box,n) for box,n in digits if not _vertical_rule(
+            gray, *(round(v*d) for v,d in zip(box,(w,h,w,h))))]
     for q in bubbles:
         hits = [(box,n) for box,n in digits if _same_line(q['write_box'], box)]
         if len(hits) == 1:

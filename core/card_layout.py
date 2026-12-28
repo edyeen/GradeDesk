@@ -530,7 +530,36 @@ def _answer_label(q):
     return str(int(match[1])) if match else label
 
 
-def parse_pasted_answers(text, questions):
+def _paste_groups(raw, questions):
+    """同一小题号出现在多组时，先按题组分开校验，整段通过才写入。"""
+    from copy import deepcopy
+    staged = deepcopy(questions)
+    groups = {}
+    for q in staged:
+        groups.setdefault((q.get('group') or '').strip(),[]).append(q)
+    parts = {}
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        split = re.split(r'[：:]',line,maxsplit=1)
+        name = split[0].strip()
+        if not name or name not in groups or len(split)!=2 or not split[1].strip():
+            raise ValueError('不同题组有相同题号。每行请先写题组名，例如「二·任务一：1-4 ABAB」。')
+        parts.setdefault(name,[]).append(split[1].strip())
+    applied = 0
+    for name,lines in parts.items():
+        count = parse_pasted_answers('\n'.join(lines),groups[name],_scoped=True)
+        if not count:
+            raise ValueError(f'请核对「{name}」的小题号和答案。本次未写入。')
+        applied += count
+    for original,updated in zip(questions,staged):
+        if updated != original:
+            original.clear()
+            original.update(updated)
+    return applied
+
+
+def parse_pasted_answers(text, questions, *, _scoped=False):
     """Parse flexible teacher-pasted answer keys into question list:
     Supports '1-5 ECABD', '1~5: E C A B D', '1.E 2.C', '6. town', '13-15 BAB', or plain line/space tokens.
     Returns count of updated questions.
@@ -542,8 +571,12 @@ def parse_pasted_answers(text, questions):
 
     stack = numbered_stack(questions)
     by_label = {}
+    group_by_label = {}
     for q in questions:
         label = _answer_label(q)
+        group = q.get('group') or ''
+        if stack and not _scoped and group_by_label.setdefault(label,group) != group:
+            return _paste_groups(raw,questions)
         by_label[label] = q if label and label not in by_label else None
     updates = {}
 
@@ -585,6 +618,8 @@ def parse_pasted_answers(text, questions):
         if not inline:
             # Also allow "1 A 2 B 3 C" when letter follows number
             inline = list(re.finditer(r'(?<!\S)(\d{1,4})\s+(?=[^\d\s])', line_s))
+        if _scoped and (not inline or inline[0].start() != 0):
+            return 0
         if inline:
             for idx, m in enumerate(inline):
                 lbl = str(int(m.group(1)))
@@ -594,6 +629,8 @@ def parse_pasted_answers(text, questions):
                 put(lbl, val)
 
     # 3. Fallback: if user pasted pure unnumbered lines or pure letter sequence (e.g. "ECABDBAB" or 16 lines)
+    if _scoped and (not updates or any(not by_label.get(k) or not v for k,v in updates.items())):
+        return 0
     if not updates:
         if re.search(r'(?<!\d)\d+\s*[-~～—–至到]\s*\d+', remaining):
             return 0
@@ -616,6 +653,7 @@ def parse_pasted_answers(text, questions):
                 for q, ln in zip(questions, lines):
                     put(_answer_label(q), ln)
 
+    expected = sum(not by_label[k].get('confirmed') for k in updates) if _scoped else None
     applied = 0
     for lbl, val in updates.items():
         q = by_label.get(lbl)
@@ -637,7 +675,7 @@ def parse_pasted_answers(text, questions):
             q.pop('context_note', None)
             q['confirmed'] = True
         applied += 1
-    return applied
+    return applied if not _scoped or applied == expected else 0
 
 
 def locate(rgb, questions):

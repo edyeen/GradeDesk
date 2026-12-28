@@ -17,7 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api, mediaUrl, subscribeTask } from '../api';
-import { numberConfirmation, numberReason, pendingNumbers, questionTitle } from '../cardNumbers';
+import { numberConfirmation, numberReason, pendingNumbers, questionTitle, quickNumber } from '../cardNumbers';
 import { boundedOffset, enclosedIds, marquee, origin, pagePoint, toggleId, translated, type Point } from '../questionSelection';
 import { Modal } from './Modal';
 import type { BackendConfig, NormBox, QuestionItem, QuestionsState, WorkspaceState } from '../types';
@@ -65,6 +65,8 @@ export function Step2AnswersView({
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
 
   const [draft, setDraft] = useState<QuestionItem | null>(null);
+  const numberInput = useRef<HTMLInputElement>(null);
+  const focusNumber = useRef('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -137,6 +139,15 @@ export function Step2AnswersView({
       return true;
     });
   }, [data, filter, search]);
+
+  const quick = !graded && !batchMode && !data?.layout_approved ? quickNumber(filteredItems, selected, draft) : null;
+  useEffect(() => {
+    if (!saving && focusNumber.current && draft?.id === focusNumber.current) {
+      focusNumber.current = '';
+      numberInput.current?.focus();
+      numberInput.current?.select();
+    }
+  }, [saving, draft?.id]);
 
   const pageQuestions = useMemo(
     () => (data?.items ?? []).filter((q) => (q.page || 1) === page),
@@ -266,10 +277,22 @@ export function Step2AnswersView({
       setData(res.questions);
       onStateChange(res.state);
       onNotify(confirmNow ? `已确认题目「${questionTitle(draft)}」` : '已保存题目修改');
+      return res.questions;
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveNumberAndAdvance() {
+    if (!quick || saving || gesture.current || drawStart || confirmAction) return;
+    const updated = quick.changed ? await handleSaveQuestion(false) : data;
+    const next = updated?.items.find(q => q.id === quick.next && q.card_number_pending && !q.confirmed);
+    if (next) {
+      focusNumber.current = next.id;
+      setSelectedId(next.id);
+      setPage(next.page);
     }
   }
 
@@ -924,11 +947,21 @@ export function Step2AnswersView({
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">题目编号</label>
                   <input
+                    ref={numberInput}
                     type="text"
                     value={draft.label}
+                    onKeyDown={e => {
+                      if (!quick || e.key !== 'Enter' || e.nativeEvent.isComposing || e.repeat) return;
+                      e.preventDefault();
+                      void saveNumberAndAdvance();
+                    }}
                     onChange={(e) => setDraft({ ...draft, label: e.target.value })}
                     className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-sm outline-none focus:border-teal-500"
                   />
+                  {quick && <button type="button" onClick={() => void saveNumberAndAdvance()}
+                    className="mt-1 text-left text-xs font-medium text-teal-800 underline">
+                    {quick.changed ? quick.next ? '保存草稿并下一题' : '保存题号草稿' : '下一待核题'} ↵
+                  </button>}
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">所在页码</label>

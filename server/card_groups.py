@@ -96,7 +96,16 @@ def retry_options(project):
         allowed = False
     else:
         allowed = True
-    return {'can_redetect_card': allowed, 'retry_answers': len(auto)}
+    return {'can_redetect_card': allowed, 'can_repair_card': not allowed and _can_repair(project),
+            'retry_answers': len(auto)}
+
+
+def _can_repair(project):
+    from core.card_gaps import gaps
+    return bool(project.get('card_mode') and not project.get('runs') and not project.get('teacher_layout_approval')
+                and len(project.get('blank',[])) in (1,2)
+                and all(p.get('student_card_template') for p in project['blank'])
+                and any(gaps(project.get('questions',[]))))
 
 
 def _auto_only(project, auto):
@@ -220,18 +229,27 @@ def redetect(session, token):
         with session._lock:
             validate()
             faces = len(project['blank'])
-            original = deepcopy(original_pages(project))
+            repair_only = retry_options(project).get('can_repair_card',False)
+            original = deepcopy(project['blank'] if repair_only else original_pages(project))
             previous = deepcopy(project.get('questions', []))
-        templates, rows, copied = rebuild(original, faces, previous)
+        if repair_only:
+            from core.card_gaps import repair
+            templates, rows = repair(original,previous)
+            copied = set()
+        else:
+            templates, rows, copied = rebuild(original, faces, previous)
         with session._lock:
             validate()
-            if original_pages(project) != original:
+            if repair_only:
+                if not _can_repair(project) or project['blank'] != original:
+                    raise ValueError('底图已变化，请刷新后重试。')
+            elif original_pages(project) != original:
                 raise ValueError('原卡或页序已变化，请刷新后重试。')
             old = project.copy()
             dirty = session.dirty
             try:
-                project.update(blank=templates, questions=rows, revision=project['revision']+1,
-                               notes=f'重新定位 {len(rows)} 题。')
+                note = f'本机补齐 {len(rows)-len(previous)} 题，原有答案已保留。' if repair_only else f'重新定位 {len(rows)} 题。'
+                project.update(blank=templates, questions=rows, revision=project['revision']+1, notes=note)
                 if copied:
                     draft = dict(project['drafts'][-1], generated_ids=sorted(copied),
                                  data=dict(questions=deepcopy(rows), notes=project['notes']))
