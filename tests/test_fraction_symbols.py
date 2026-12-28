@@ -1,8 +1,10 @@
 """Synthetic fraction slots, with no teacher scans or network calls."""
 import copy
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -311,3 +313,145 @@ class FractionSymbols(unittest.TestCase):
                 self.assertEqual(row['reason'], '教师确认')
                 self.assertEqual(row['transcription'], '<')
                 self.assertEqual(row['mark_box'], saved['mark_box'])
+
+
+class ClassicComparisonTicks(unittest.TestCase):
+    paper = [210, 297]
+
+    def project(self, *, scale=1, obstacles=()):
+        from core.project_store import new_project
+        template, scan, questions = sheet(['<'])
+        for dy in obstacles:
+            cv2.line(scan, (146, 200+dy), (174, 200+dy), (40,40,40), 2)
+        blank = dict(encode(template), pdf_mm=self.paper)
+        page = dict(encode(scan), pdf_mm=self.paper)
+        refine_layout(questions, [blank])
+        frames = {1:dict(paper_mm=self.paper, source_size=[900,1000], target_size=[900,1000],
+                         matrix=[[scale,0,450*(1-scale)],[0,scale,500*(1-scale)]])} if scale != 1 else None
+        reg = dict(accepted=True, alignment_checked=True, ink_status='available')
+        with patch('core.engine.call_model', return_value=(json.dumps({'items':readings(['<'])}), {})):
+            run = grade_template({'model':'fake'}, questions, [blank], {'mapping':[1]}, self.paper,
+                                 lambda _:None, prepared={1:(page,reg)}, paper_frames=frames)
+        run.update(revision=1, submission=0)
+        return dict(new_project(), revision=1, settings={'paper':self.paper}, blank=[blank],
+                    questions=questions, runs=[run], submissions=[
+                        dict(id='s', name='001', batch_id='b', mapping=[1], pages=[page])])
+
+    def refresh(self, project, *, new=False):
+        from app import App
+        from core.review import ReviewPane
+        app = MagicMock(project=project, grading_task=False)
+        app.paper_size.return_value = self.paper
+        run = project['runs'][0]
+        pane = app.reviewpane = object.__new__(ReviewPane)
+        pane.app, pane.run = app, run
+        App.refresh_paper_picker(app, run if new else None)
+        pane.load(run, draw=False)
+        return pane
+
+    def reopen(self, project, folder):
+        from core.project_store import write_project, load_project
+        from core.review_cleanup import repair_saved_review
+        path = Path(folder)/'sample.json'
+        write_project(path, project)
+        project = load_project(path)
+        repair_saved_review(project)
+        self.refresh(project)
+        return project
+
+    def test_verified_tick_survives_refresh_reopen_and_paper_output(self):
+        import fitz
+        from core.batching import print_plan
+        from core.digital import export
+        from core.marks import review_symbol
+        from core.print_output import write_face_pdf
+        for scale, obstacles in ((1, ()), (.85, (-30,))):
+            with self.subTest(scale=scale), TemporaryDirectory() as folder:
+                p = self.project(scale=scale, obstacles=obstacles)
+                original = p['runs'][0]['results'][0]['mark_box'][:]
+                self.refresh(p, new=True)
+                self.assertEqual(p['runs'][0]['results'][0]['mark_box'], original)
+                p = self.reopen(p, folder)
+                run, = p['runs']
+                row, = run['results']
+                preview = review_symbol(row, p['questions'][0], {}, self.paper, run=run)
+                self.assertEqual(preview['box'], original)
+                plan = print_plan(p, 'b', 1, require_calibration=False)
+                self.assertEqual(plan[0]['rows'][0]['mark_box'], original)
+                path, _, _ = write_face_pdf(plan, 1, self.paper, (0,0), folder)
+                digital = Path(folder)/'marked.pdf'
+                export(p, 'b', self.paper, digital)
+                for pdf in (path, digital):
+                    with fitz.open(pdf) as doc:
+                        segments = doc[0].get_drawings()
+                        points = [d['items'][0][1] for d in segments] + [segments[-1]['items'][-1][2]]
+                        np.testing.assert_allclose(np.array([list(pt) for pt in points])*25.4/72,
+                                                   preview['paths'][0], atol=.001)
+
+    def test_frame_change_invalidates_tick_but_does_not_remap_migrated_results(self):
+        from core.batching import corner_marks
+        from core.print_geometry import physical_box
+        p = self.project(scale=.85)
+        run, = p['runs']
+        row, = run['results']
+        original = row['mark_box'][:]
+        reg = run['registrations']['1']
+        reg['print_frame']['matrix'][0][2] += 20
+        reg['reframed_saved_results'] = True
+        corner_marks(p, run)
+        self.assertEqual(row['mark_box'], original)
+        reg.pop('reframed_saved_results')
+        corner_marks(p, run)
+        mapped = physical_box(p['questions'][0]['write_box'], reg['print_frame'])
+        self.assertEqual(row['mark_box'][2:], mapped[2:])
+        self.assertNotIn('comparison_tick', row)
+
+    def test_no_space_stays_pending_until_teacher_places_tick(self):
+        from core.batching import print_plan
+        with TemporaryDirectory() as folder:
+            p = self.reopen(self.project(obstacles=(-30,30)), folder)
+            pane = self.refresh(p)
+            row, = pane.run['results']
+            self.assertFalse(pane._auto_place_fallback(row))
+            self.assertTrue(row['position_pending'] and row['geometry_review'])
+            self.assertIsNone(row['mark_box'])
+            with self.assertRaisesRegex(ValueError, '位置待确认'):
+                print_plan(p, 'b', 1, require_calibration=False)
+            pane._place_point_mark(row, .25, .15)
+            placed = row['mark_box'][:]
+            self.refresh(p)
+            self.assertTrue(row['manual_mark'])
+            self.assertEqual(print_plan(p, 'b', 1, require_calibration=False)[0]['rows'][0]['mark_box'], placed)
+
+    def test_verdict_manual_and_changed_geometry_do_not_reuse_auto_tick(self):
+        from core.batching import corner_marks
+        p = self.project()
+        pane = self.refresh(p)
+        row, = pane.run['results']
+        q, = p['questions']
+        legacy = row.copy()
+        legacy.pop('comparison_tick')
+        corner_marks(p, pane.run, [legacy])
+        self.assertEqual(legacy['mark_box'][2:], q['write_box'][2:])
+        moved = dict(row, manual_mark=True, mark_box=[.11,.14,.14,.16])
+        corner_marks(p, pane.run, [moved])
+        self.assertEqual(moved['mark_box'], [.11,.14,.14,.16])
+        for change in (dict(comparison_tick=True), dict(mark_box=[.1,.1,.2,.2]), dict(uncertain=True),
+                       dict(transcription='>'), dict(region_stale=True), dict(is_blank=True)):
+            sample = dict(row, **change)
+            corner_marks(p, pane.run, [sample])
+            self.assertEqual(sample['mark_box'][2:], q['write_box'][2:])
+        for change in (dict(write_box=[.45,.45,.50,.50]), dict(region_version=1),
+                       dict(prompt='普通题', group='填空', answer='1')):
+            sample = row.copy()
+            changed = dict(q, **change)
+            corner_marks(dict(p, questions=[changed]), pane.run, [sample])
+            self.assertEqual(sample['mark_box'][2:], changed['write_box'][2:])
+        pane._apply_verdict(row, 'incorrect', '>', False)
+        self.assertEqual(row['mark_box'], q['write_box'])
+        self.assertTrue(row['teacher_verdict'])
+        self.assertNotIn('comparison_tick', row)
+        pane._place_point_mark(row, .25, .15)
+        placed = row['mark_box'][:]
+        self.refresh(p)
+        self.assertEqual(row['mark_box'], placed)

@@ -272,6 +272,33 @@ def _owns_margin(margin, key, matches, w, h):
     return True
 
 
+def _tick_evidence(row, q, paper):
+    """Bind a checked clear area to this question and its original placement."""
+    return dict(id=q['id'], page=q['page'], region=q.get('region_version', 0),
+                writing=list(q.get('write_box') or q['bbox']), paper=list(paper),
+                read=row['read_box'][:], ring=row['answer_bbox'][:], mark=row['mark_box'][:],
+                symbol=sign(q['answer']))
+
+
+def keep_comparison_tick(row, q, paper, frame):
+    """Only an unchanged, verified tick can bypass the classic corner placement."""
+    from core.print_geometry import physical_box
+    evidence = row.get('comparison_tick')
+    if (not isinstance(evidence, dict) or row.get('verdict') != 'correct'
+            or not is_comparison(q) or not q.get('confirmed') or q.get('needs_context')
+            or sign(row.get('transcription')) != sign(q['answer'])
+            or any(row.get(k) for k in ('is_blank', 'uncertain', 'comparison_hold', 'geometry_review',
+                                        'position_pending', 'region_stale', 'answer_stale', 'model_request_failed'))):
+        return False
+    mark, read = row.get('mark_box'), row.get('read_box')
+    if not valid_box(mark) or not valid_box(read):
+        return False
+    ring = physical_box(read, frame) if frame else read
+    return (valid_box(ring) and ring == row.get('answer_bbox')
+            and evidence == _tick_evidence(row, q, paper)
+            and (mark[3] < ring[1] or mark[1] > ring[3]))
+
+
 def _place_tick(row, scan, paper, frame, matches):
     """Keep the full check stroke off the student's sign, including in monochrome."""
     from core.print_geometry import physical_box
@@ -302,9 +329,10 @@ def _place_tick(row, scan, paper, frame, matches):
             box = physical_box(box, frame)
         if valid_box(box) and (box[3] < top or box[1] > bottom):
             row.update(mark_box=box, check_mm=size, geometry_note='红勾紧邻本圈，避开圈内笔迹')
-            return
+            return True
     row.update(mark_box=None, position_pending=True, geometry_review=True,
                geometry_note='圆圈上下留白不足，请指定勾的位置')
+    return False
 
 
 def grade_symbols(config, questions, peers, template, scan, paper, record, frame=None):
@@ -378,7 +406,8 @@ def grade_symbols(config, questions, peers, template, scan, paper, record, frame
                     row['answer_bbox'] = None
             # A blank must be circled at this slot, never at the shared question number.
             place_mark(row, dict(q, write_box=box, number_bbox=None), paper)
-            if row['verdict'] == 'correct' and not row.get('position_pending'):
-                _place_tick(row, scan, paper, frame, matches)
+            if (row['verdict'] == 'correct' and not row.get('position_pending')
+                    and _place_tick(row, scan, paper, frame, matches)):
+                row['comparison_tick'] = _tick_evidence(row, q, paper)
             results.append(row)
     return results

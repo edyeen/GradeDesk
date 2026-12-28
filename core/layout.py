@@ -90,10 +90,18 @@ def answer_needs_review(r):
                                       valid_box(r.get('ink_bbox')) or valid_box(r.get('final_answer_bbox'))))
 
 
+def needs_comparison_position(r,q):
+    """A circle without room for a tick needs a teacher, not a centred fallback."""
+    if not r.get('position_pending') or r.get('verdict') != 'correct':
+        return False
+    from core.fraction_symbols import is_comparison
+    return is_comparison(q)
+
+
 def can_use_safe_mark(r,q):
     """An established answer can use a template mark despite local position noise."""
     from core.answer_location import reliable_question
-    if q.get('auto_layout_note') and not reliable_question(q):
+    if needs_comparison_position(r,q) or (q.get('auto_layout_note') and not reliable_question(q)):
         return False
     return (r.get('verdict') in DECIDED and r.get('uncertain') is False
             and valid_box(q.get('write_box')) and not answer_needs_review(r)
