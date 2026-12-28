@@ -10,6 +10,7 @@ from core.auto_review import (_certain, _text as _normalized_text, review_plan, 
                              deduction_requires_review, final_locations_disagree)
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
+from core.review_position import hold_disputed_readings, hold_final_position
 from core.spending import SpendingStop
 from core.model_response import request_failure_reason
 
@@ -399,6 +400,14 @@ def _boundary_spelling_pair(first,second,q,initial_model,review_model):
 
 
 def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,precise=False):
+    row,state=_merge_answers(first,new,q,recovery=recovery,review_model=review_model,
+                             initial_model=initial_model,precise=precise)
+    # 分数冲突、插入补写和精确模式都可能提前返回，落点分歧须独立保留。
+    if state!='missing':hold_disputed_readings(row,first,new,recovery)
+    return row,state
+
+
+def _merge_answers(first,new,q,*,recovery,review_model,initial_model,precise):
     r=deepcopy(first)
     if not new:return r,'missing'
     if new.get('model_request_failed'):return r,'missing'
@@ -513,8 +522,6 @@ def _merge(first,new,q,*,recovery=None,review_model=None,initial_model=None,prec
                         f'复判「{value(new)}」（{VERDICTS.get(new.get("verdict"),"待复核")}）。请以原卷为准。')
         return r,'conflict'
     if final_locations_disagree(first,new):
-        r.update(geometry_review=True,reviewed=False,
-                 mapping_note='两遍对保留答案的定位范围不一致，请确认最终作答的落点')
         return r,'uncertain'
     if (_ready(first) and both and first.get('verdict')==new.get('verdict')
             and bool(first.get('is_blank'))==bool(new.get('is_blank'))
@@ -561,6 +568,14 @@ def _unsupported_grammar_half(q,vote):
 
 def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_model=None):
     """Confirm agreement with additional complete, attributable image evidence."""
+    row,state=_reconcile_answers(current,first,second,third,q,arbiter_model=arbiter_model,initial_model=initial_model)
+    # 仲裁可能用第三次读数替换整行。判分达成一致后仍需教师选择补写位置。
+    if state=='resolved' and current.get('final_source_conflict'):
+        hold_final_position(row)
+    return row,state
+
+
+def _reconcile_answers(current,first,second,third,q,*,arbiter_model,initial_model):
     if not third or third.get('model_request_failed'):return current,'missing'
     if _unsupported_grammar_half(q,third):return current,'uncertain'
     if third.get('source_location_conflict') or third.get('final_source_conflict'):

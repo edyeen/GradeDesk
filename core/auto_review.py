@@ -6,6 +6,7 @@ import unicodedata
 from core.choices import has_choice_rubric,single_letter,choice_letters
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
+from core.review_position import hold_disputed_readings
 from core.spelling import spelling_spec
 from core.spending import SpendingStop
 from core.model_response import request_failure_reason
@@ -151,7 +152,7 @@ def merge_auto_review(rows,replies,questions,plan):
     out=[];resolved=0
     for previous in rows:
         key=previous['id'];r=deepcopy(previous)
-        if key not in plan or r.get('teacher_verdict'):
+        if key not in plan or r.get('teacher_verdict') or r.get('manual_mark') or r.get('teacher_position'):
             out.append(r);continue
         deduction=deduction_requires_review(r,byid.get(key))
         new=second.get(key)
@@ -194,13 +195,11 @@ def merge_auto_review(rows,replies,questions,plan):
             else:r['reason']='两遍判分不一致，请按原卷和评分规则核对。'
         else:
             r['auto_review']='unresolved'
-            if final_locations_disagree(r,new):
-                r.update(geometry_review=True,reviewed=False,
-                         mapping_note='两遍对保留答案的定位范围不一致，请确认最终作答的落点')
             if r.get('revision_state')=='cancelled':
                 r.update(verdict='needs_review',reason='划改后是否另有新答案仍不明确，请核对原卷')
             elif deduction:
                 r.update(verdict='needs_review',reason='拟扣分的拼写未取得一致且清晰的复读结果，请核对原字迹')
+        hold_disputed_readings(r,previous,new)
         out.append(r)
     return out,resolved
 

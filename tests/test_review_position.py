@@ -3,12 +3,15 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from core.auto_review import grade_with_review
-from core.layout import output_issue
-from core.project_store import load_project
+from core.auto_review import grade_with_review, merge_auto_review
+from core.dual_review import _merge, verify
+from core.layout import approve_clear, output_issue, review_issue
+from core.project_store import load_project, write_project, write_review_edits
+from core.review_cleanup import repair_saved_review
 from server.review_print_ops import get_review_state, restore_review_item, update_review_item
 from server.session import WorkspaceSession
 
@@ -45,6 +48,181 @@ class ReviewPositionTests(unittest.TestCase):
         file.write_text(json.dumps(dict(version=1, revision=1, runs=[self.run], questions=[self.q])),
                         encoding='utf-8')
         return load_project(file)['runs'][0]
+
+    def rewrites(self):
+        self.q.update(confirmed=True, layout_confirmed=True)
+        self.run['registrations'] = {'1': dict(accepted=True, alignment_checked=True)}
+        def reading(box):
+            return dict(self.row, review_sample='synthetic', revision_state='replaced', final_answer_bbox=box, ink_bbox=box,
+                        answer_bbox=box, mark_box=box, geometry_review=False, position_pending=False)
+        return reading([.22, .32, .26, .34]), reading([.35, .32, .39, .34])
+
+    def assert_position_hold(self, row):
+        self.assertTrue(row.get('final_source_conflict'))
+        self.assertTrue(row['geometry_review'])
+        self.assertFalse(row['reviewed'])
+        self.assertFalse(row.get('auto_approved'))
+        self.assertTrue(review_issue(row))
+        self.assertEqual(output_issue(row), '位置待确认')
+
+    def test_两处补写只改分不能居中或沿用初读框(self):
+        first, second = self.rewrites()
+        for reply in (second, dict(second, transcription='12', verdict='correct')):
+            auto, count = merge_auto_review([first], [reply], [self.q], {'Q1': 'rewrite'})
+            self.assertEqual(count, 0)
+            for row in (auto[0], _merge(first, reply, self.q)[0], _merge(first, reply, self.q, precise=True)[0]):
+                self.row.clear()
+                self.row.update(row)
+                self.assert_position_hold(self.row)
+                self.assert_position_hold(self.grade()['results'][0])
+                item, = get_review_state(self.session)['issues']
+                self.assertTrue(item['geometry_review'])
+                self.assertFalse(item['can_keep_grade'])
+                self.assertIn('两遍', item['geometry_note'])
+                before = deepcopy(self.row)
+                result = self.edit(verdict='correct', reviewed=True, review_token=item['review_token'])
+                self.assertEqual(self.row['verdict'], 'correct')
+                self.assertEqual(self.row['mark_box'], first['mark_box'])
+                self.assertEqual(result['review']['total_issues'], 1)
+                self.assert_position_hold(self.row)
+                self.assertEqual(approve_clear(self.session.project, 'B', require_calibration=False), 0)
+                self.assert_position_hold(self.reopen()['results'][0])
+                restore_review_item(self.session, 0, 'Q1', result['before'])
+                self.assertEqual(before, self.row)
+
+    def test_冲突保留到教师明确确认或移位且撤销和重开一致(self):
+        first, second = self.rewrites()
+        self.run['dual_review'] = dict(items={'Q1': dict(first=first, second=second, state='uncertain')})
+        self.row.update(_merge(first, second, self.q)[0])
+        path = self.path / 'synthetic.json'
+        write_project(path, self.session.project)
+        def saved():
+            write_review_edits(path, self.session.project, self.run, [self.row])
+            return load_project(path)['runs'][0]['results'][0]
+        self.edit(verdict='partial', reviewed=True)
+        self.assert_position_hold(saved())
+        for payload in (dict(confirm_position=True), dict(mark_box=second['mark_box'])):
+            result = self.edit(**payload)
+            item = saved()
+            self.assertTrue(item['reviewed'])
+            self.assertIsNone(output_issue(item))
+            self.assertFalse(item.get('final_source_conflict'))
+            self.assertNotIn('两遍', item.get('geometry_note', ''))
+            self.assertEqual(item['score_ratio'], .5)
+            self.assertEqual(item['mark_box'], payload.get('mark_box', first['mark_box']))
+            self.assertEqual(result['review']['total_issues'], 0)
+            restore_review_item(self.session, 0, 'Q1', result['before'])
+            self.assert_position_hold(saved())
+        self.edit(mark_box=second['mark_box'], confirm_position=True)
+        self.edit(verdict='incorrect')
+        self.assertEqual(saved()['mark_box'], second['mark_box'])
+        self.assertIsNone(output_issue(saved()))
+
+    def test_旧记录只认同题两处补写证据或原有专用提示(self):
+        first, second = self.rewrites()
+        note = '两遍对保留答案的定位范围不一致，请确认最终作答的落点'
+        self.row.update(first, geometry_review=True, mapping_note=note, auto_review='unresolved')
+        self.assert_position_hold(self.reopen()['results'][0])
+        repair_saved_review(self.session.project)
+        self.assert_position_hold(self.row)
+        # 旧版只改过分，居中覆盖了提示，仍可从原复判记录查到两处不同补写。
+        self.row.clear()
+        self.row.update(first, teacher_verdict=True, reviewed=True, template_mark_fallback=True)
+        self.run['dual_review'] = dict(items={'Q1': dict(first=first, second=second, state='conflict')})
+        self.assert_position_hold(self.reopen()['results'][0])
+        self.row.update(manual_mark=True, teacher_position=True)
+        self.assertIsNone(output_issue(self.reopen()['results'][0]))
+
+    def test_复判和独立仲裁均完成仍须确认不同补写位置(self):
+        first, second = self.rewrites()
+        initial = dict(self.run, results=[first], grading_mode='precise')
+        with patch('core.pipeline.grade_template', side_effect=[dict(results=[second]), dict(results=[first])]):
+            result = verify(dict(model='alpha', _grading_mode='precise', _tie_breaker=dict(model='gamma')),
+                            dict(model='beta'), initial, [self.q], [], {}, [210, 297],
+                            lambda _: None, lambda _: None, scope='all')
+        self.assertEqual(result['precision_review']['items']['Q1']['state'], 'resolved')
+        self.assert_position_hold(result['results'][0])
+        self.assertEqual(result['auto_review_summary']['remaining'], 1)
+
+    def test_缺少复判或只有一处证据不能推断两处冲突(self):
+        first, second = self.rewrites()
+        for reply in (None, dict(second, model_request_failed=True), dict(second, final_answer_bbox=None),
+                      dict(second, final_answer_bbox=[.221, .321, .261, .341])):
+            row, state = _merge(first, reply, self.q, precise=True)
+            self.assertFalse(row.get('final_source_conflict'))
+            self.row.clear()
+            self.row.update(row, mark_box=None, position_pending=True, geometry_review=True)
+            self.run.update(grading_mode='precise', dual_review=dict(items={'Q1': dict(
+                state=state, first=first, second=reply)}))
+            reopened = self.reopen()['results'][0]
+            self.assertFalse(reopened.get('final_source_conflict'))
+            if state == 'missing':
+                self.assertTrue(reopened.get('incomplete_review_hold'))
+                self.assertIsNotNone(output_issue(reopened))
+            self.edit(verdict='incorrect')
+            self.assertIsNone(output_issue(self.row))
+            self.assertTrue(self.row.get('template_mark_fallback'))
+            x, y, u, v = self.row['mark_box']
+            self.assertAlmostEqual((x + u) / 2, .3)
+            self.assertAlmostEqual((y + v) / 2, .35)
+
+    def test_补写冲突又缺批注框时判空不能自动确认(self):
+        first, second = self.rewrites()
+        self.row.update(_merge(first, second, self.q)[0], mark_box=None)
+        self.edit(is_blank=True)
+        self.assertIsNone(self.row['mark_box'])
+        self.assert_position_hold(self.row)
+        self.edit(mark_box=second['mark_box'], confirm_position=True)
+        self.assertIsNone(output_issue(self.reopen()['results'][0]))
+
+    def test_旧版快刷只改分不能自动选点或假装手调(self):
+        from core.review import ReviewPane
+        first, second = self.rewrites()
+        pane = SimpleNamespace(app=SimpleNamespace(project=self.session.project, paper_size=lambda: [210, 297]),
+                               run=self.run, save_edits=lambda *_: True, _is_choice=lambda _: False)
+        pane._apply_verdict = lambda *args: ReviewPane._apply_verdict(pane, *args)
+        for missing in (False, True):
+            self.row.clear()
+            self.row.update(_merge(first, second, self.q)[0])
+            if missing:
+                self.row.update(mark_box=None, position_pending=True)
+            self.assertTrue(ReviewPane.review_card(pane, self.run, self.row, 'correct'))
+            self.assert_position_hold(self.row)
+            self.assertFalse(self.row.get('manual_mark'))
+            self.assertEqual(self.row['mark_box'], None if missing else first['mark_box'])
+            self.assertEqual(ReviewPane.confirm_card_position(pane, self.run, self.row), not missing)
+            if missing:
+                self.assert_position_hold(self.row)
+                self.assertTrue(ReviewPane.place_card_position(pane, self.run, self.row, .37, .33))
+            self.assertTrue(self.row['manual_mark'])
+            self.assertIsNone(output_issue(self.reopen()['results'][0]))
+
+    def test_先手调不替代缺失复判或解除判分分歧(self):
+        first, second = self.rewrites()
+        self.row.update(_merge(first, dict(second, verdict='correct'), self.q)[0])
+        self.run.update(grading_mode='precise', dual_review=dict(items={'Q1': dict(
+            first=first, second=None, state='missing')}))
+        self.edit(mark_box=second['mark_box'])
+        row = self.reopen()['results'][0]
+        self.assertTrue(row['incomplete_review_hold'])
+        self.assertFalse(row.get('geometry_review'))
+        self.assertFalse(row.get('final_source_conflict'))
+        self.assertFalse(row['reviewed'])
+        self.assertIsNotNone(output_issue(row))
+        self.edit(verdict='incorrect')
+        self.assertIsNone(output_issue(self.reopen()['results'][0]))
+        self.assertEqual(self.row['mark_box'], second['mark_box'])
+
+    def test_复判缺失错页错题和轻微框差不能补出冲突(self):
+        first, second = self.rewrites()
+        self.row.update(first, geometry_review=True, teacher_verdict=True)
+        for state, other in (('missing', second), ('uncertain', dict(second, id='Q2')),
+                             ('uncertain', dict(second, page=2)), ('uncertain', dict(second, model_request_failed=True)),
+                             ('agreed', dict(second, final_answer_bbox=[.225, .321, .265, .341]))):
+            self.run['dual_review'] = dict(items={'Q1': dict(first=first, second=other, state=state)})
+            row = self.reopen()['results'][0]
+            self.assertFalse(row.get('final_source_conflict'))
+            self.assertIsNone(output_issue(row))
 
     def test_reopen_and_new_grading_only_clear_verified_position(self):
         self.row.update(verdict='partial', score_ratio=.35)

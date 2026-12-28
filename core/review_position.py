@@ -4,6 +4,57 @@ from core.layout import (answer_needs_review, center_mark_allowed, center_write_
 from core.marks import DECIDED, paper_mark_inputs, valid_box
 
 
+FINAL_POSITION_NOTE = '两遍对保留答案的定位范围不一致，请确认最终作答的落点'
+
+
+def hold_final_position(row):
+    """两处补写位置有冲突。判分和落点分开保留，不能用其中一处自行作证。"""
+    row.update(final_source_conflict=True, geometry_review=True, reviewed=False,
+               mapping_note=FINAL_POSITION_NOTE, geometry_note=FINAL_POSITION_NOTE)
+    row.pop('auto_approved', None)
+
+
+def hold_disputed_readings(row, first, second, recovery=None):
+    """用两次成功的同题补写定位作证，缺读、请求失败、单独的判分分歧均不算。"""
+    if not second or not second.get('final_answer_bbox'):
+        return False
+    from core.auto_review import final_locations_disagree
+    if first and first.get('model_request_failed'):
+        first = recovery
+    for read in (first, second):
+        if (not read or read.get('model_request_failed')
+                or any(k in read and k in row and read[k] != row[k] for k in ('id', 'page'))):
+            return False
+    if not final_locations_disagree(first, second):
+        return False
+    hold_final_position(row)
+    return True
+
+
+def confirm_final_position(row):
+    """仅在教师明确选点、拖动或确认已有位置后解除两处补写的冲突。"""
+    if row.pop('final_source_conflict', None):
+        row.pop('template_mark_fallback', None)
+        row.pop('corner_target', None)
+        row.update(manual_mark=True, geometry_review=False, position_pending=False,
+                   geometry_note='教师已确认批注位置', mapping_note='教师已确认批注位置')
+
+
+def restore_final_position_conflict(run, row):
+    """旧版单次复读只留专用提示，双模型另存了同题两次读数。手调优先。"""
+    if (row.get('manual_mark') or row.get('teacher_position')) and valid_box(row.get('mark_box')):
+        return False
+    if not row.get('final_source_conflict'):
+        entry = ((run.get('dual_review') or {}).get('items') or {}).get(row.get('id'))
+        if entry:
+            return entry.get('state') != 'missing' and hold_disputed_readings(
+                row, entry.get('first'), entry.get('second'), entry.get('recovery'))
+        if row.get('mapping_note') != FINAL_POSITION_NOTE or not valid_box(row.get('final_answer_bbox')):
+            return False
+    hold_final_position(row)
+    return True
+
+
 def _inside(center, box):
     x, y = center
     return valid_box(box) and box[0] <= x <= box[2] and box[1] <= y <= box[3]
@@ -169,6 +220,11 @@ def restore_reliable_positions(run, questions, paper=None):
     changed = False
     for row in run.get('results', ()):
         if not isinstance(row, dict):
+            continue
+        if restore_final_position_conflict(run, row):
+            if not valid_box(row.get('mark_box')):
+                row['position_pending'] = True
+            changed = True
             continue
         q = by_id.get(row.get('id'))
         missing = not valid_box(row.get('mark_box'))

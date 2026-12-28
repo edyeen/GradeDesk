@@ -36,7 +36,8 @@ from core.project_stats import ALL_BATCHES, project_statistics
 from core.regrade import reconcile_teacher_transcription, reshape_mark_for_verdict
 from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
-from core.review_position import accept_position, can_keep_grade, center_missing_position, reliable_position
+from core.review_position import (accept_position, can_keep_grade, center_missing_position,
+                                  confirm_final_position, reliable_position, restore_final_position_conflict)
 from core.scorecard import render as render_scorecard
 from core.stat_sheet import ReportOptions, blank_overrides, report_pdf, write_report
 from core.report_background import aligned_candidates, requires_review, report_templates
@@ -100,6 +101,7 @@ def _enrich_row(session, run, row, question, original, planes=None):
             place(row, question, paper, run=run, questions=session.project['questions'])
     else:
         # 快刷只展示已有落点，不能把临时生成的居中占位框写进旧记录或撤销凭据。
+        restore_final_position_conflict(run, row)
         if not valid_box(row.get('mark_box')):
             row.update(mark_box=None, position_pending=True)
         elif reliable_position(run, row, question, interactive=True):
@@ -298,6 +300,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
         before = copy.deepcopy(row)
         saved_row = row
         row = dict(saved_row)
+        restore_final_position_conflict(run, row)
         q = next((item for item in session.project.get('questions', []) if item.get('id') == question_id), {})
         q_ver = int(q.get('region_version', 0))
         paper = (session.project.get('settings') or {}).get('paper') or session.equipment['paper']
@@ -382,6 +385,11 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row['check_style'] = str(payload['check_style'])
         position_confirmed = False
         keep_visible_box = False
+        # 教师先判空、再选落点时，旧补写墨迹不能让已确认的空白判分重新变成疑点。
+        if (not teacher_decided and not transcription_only_edit and row.get('teacher_verdict')
+                and row.get('final_source_conflict') and row.get('is_blank')
+                and ('mark_box' in payload or payload.get('confirm_position'))):
+            teacher_decided = can_keep_grade(run, dict(row, reviewed=True))
         if (payload.get('confirm_position') and 'mark_box' not in payload and not teacher_decided
                 and row.get('verdict') in DECIDED and not can_keep_grade(run, row)):
             raise ValueError('本题仍有判分疑点，请先核对原卷并判分。')
@@ -428,8 +436,12 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
             row['teacher_position'] = True
             position_confirmed = True
 
+        if position_confirmed:
+            confirm_final_position(row)
+
         # Blank items can anchor to the printed question number or write box when missing mark_box.
-        if teacher_decided and not q.get('omr_boxes') and row.get('is_blank') and not valid_box(row.get('mark_box')):
+        if (teacher_decided and not q.get('omr_boxes') and row.get('is_blank')
+                and not row.get('final_source_conflict') and not valid_box(row.get('mark_box'))):
             mark_q, _ = paper_mark_inputs(row, q, run)
             anchor = next((b for b in (row.get('print_number_bbox'), mark_q.get('number_bbox'), mark_q.get('write_box')) if valid_box(b)), None)
             if anchor is not None:

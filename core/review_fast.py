@@ -298,15 +298,18 @@ class FastReviewWindow(tk.Toplevel if tk is not None else object):
             text=_reading_text(run,row,originals.get(row['id']))
             reasons=[row.get('reason'),row.get('note'),row.get('mapping_note') or row.get('geometry_note')]
             for value in dict.fromkeys(v for v in reasons if v):text+='\n\n'+value
-            if row.get('position_pending'):
+            if row.get('final_source_conflict'):
+                text+='\n\n请点图中保留答案的位置。仅判分会保留位置疑点。'
+            elif row.get('position_pending'):
                 text+=('\n\n判分已出：按 Enter 直接按题框默认落点通过，或点图中新答案位置一步完成。'
                        if row.get('verdict') in DECIDED else '\n\n按 1/2/3/4 可直接判分并自动落点；也可先点图中保留答案位置再判分。')
             elif row.get('geometry_review'):
                 text+='\n\n按 Enter 或 1/2/3/4 可一步确认；点图中任意位置可直接改落点。'
             try:self.current_crop=self.load_crop(run,row,q)
             except (IndexError,KeyError,OSError,ValueError):pass
-            can_auto_place=(row.get('verdict') in DECIDED and (
-                self.pane._can_confirm_position(row) or valid_box(q.get('write_box')) or valid_box(q.get('number_bbox'))))
+            fallback=(not row.get('final_source_conflict') and
+                      (valid_box(q.get('write_box')) or valid_box(q.get('number_bbox'))))
+            can_auto_place=row.get('verdict') in DECIDED and (self.pane._can_confirm_position(row) or fallback)
             has_position=bool(self.current_crop) and (row.get('geometry_review') or row.get('position_pending')) and can_auto_place
             if has_position:
                 verdict_name={'correct':'正确 ✓','incorrect':'错误 '+wrong_symbol(self.app.mark_options),'partial':'半对 ✓/'}.get(row.get('verdict'),'原判分')
