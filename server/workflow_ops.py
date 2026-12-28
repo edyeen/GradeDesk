@@ -2185,6 +2185,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                             if teacher_moved_mark and valid_box(live_row.get('mark_box')):
                                 merged_row['mark_box'] = copy.deepcopy(live_row['mark_box'])
                                 merged_row['manual_mark'] = True
+                                if live_row.get('manual_omr_size'):
+                                    merged_row['manual_omr_size'] = True
                                 merged_row['mark_region_version'] = live_q_versions.get(qid, 0)
                                 merged_row.pop('corner_target', None)
                                 merged_row['position_pending'] = False

@@ -123,6 +123,47 @@ class OmrMarks(unittest.TestCase):
         self.assert_ellipse(item['symbol']['box'], self.cells[2])
         self.assertFalse(item['issue'])
 
+    def test_drag_automatic_mark_uses_filled_cell_not_legacy_row_size(self):
+        from core.regrade import merge_results
+        for letter, wrong in [('D','circle'),('D','cross'),('B','circle')]:
+            with self.subTest(letter=letter,wrong=wrong):
+                row = self.read(letter)
+                fresh = dict(deepcopy(self.run_data),auto_review_summary={})
+                row['mark_box'] = self.q['write_box'][:]
+                self.s.save_mark_settings(dict(placement='question_center',sizing='write',
+                                               wrong=wrong,wrong_pct=175,check_pct=75))
+                item = get_review_run(self.s,0)['items'][0]
+                for dx,dy in ((.1,.13),(-.035,.04)):
+                    start = item['symbol']['box']
+                    target = [v+d for v,d in zip(start,(dx,dy)*2)]
+                    item = self.edit(mark_box=target,drag_from=start,confirm_position=True,
+                                     action='drag',review_token=item['review_token'])
+                    np.testing.assert_allclose(item['symbol']['box'],target,atol=3e-5)
+                self.assertTrue(row['manual_mark'])
+                reopened = WorkspaceSession(self.s.data_dir)
+                reopened.open_project(str(self.s.path))
+                shown = get_review_run(reopened,0)['items'][0]['symbol']
+                np.testing.assert_allclose(shown['box'],target,atol=3e-5)
+                plan = _face_plan_for_batch(reopened,'b',1)
+                self.assertEqual(plan[0]['rows'][0]['_display_box'],shown['box'])
+                merged = merge_results(reopened.project['runs'][0],fresh,None,[self.q],PAPER,
+                                       preserve_teacher=True)
+                kept = review_symbol(merged['results'][0],self.q,reopened.mark_options,PAPER,run=merged)
+                self.assertEqual(kept['box'],shown['box'])
+
+    def test_multi_move_does_not_collapse_other_marks(self):
+        self.q.update(type='涂卡多选',answer='AB')
+        row = self.read('AC')
+        item = get_review_run(self.s,0)['items'][0]
+        before = deepcopy(row)
+        boxes = item['symbol']['boxes']
+        for changes in (dict(action='move',mark_box=[.3,.4,.5,.6]),
+                        dict(action='position'),dict(action='drag',drag_from=boxes[1],mark_box=boxes[0])):
+            with self.assertRaisesRegex(ValueError,'多个填涂批注'):
+                self.edit(**changes,confirm_position=True,review_token=item['review_token'])
+            self.assertEqual(row,before)
+            self.assertEqual(get_review_run(self.s,0)['items'][0]['symbol']['boxes'],boxes)
+
     def test_multi_separate_symbols_legacy_preview_and_both_pdf_exports(self):
         self.q.update(type='涂卡多选', answer='AB')
         row = self.read('AC')

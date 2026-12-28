@@ -75,7 +75,8 @@ def _ordinary_box(row,question,options,paper,*,run=None):
     if not valid_box(original) or verdict not in DECIDED:return original
     box=display_mark_box(original,verdict,opts,paper,manual_size=row.get('manual_cross_size'))
     position=opts.get('placement','') if not (row.get('manual_mark') or row.get('teacher_position')) else ''
-    sizing=opts.get('sizing')
+    # 从自动涂卡标记转为手调后仍按单格尺寸绘制，不放大到整个选项行。
+    sizing=None if row.get('manual_omr_size') else opts.get('sizing')
     # 错叉和放大的勾原以右下角缩放。自动居中时沿用样式尺寸，再按原中心对齐。
     centered=row.get('template_mark_fallback') and not (row.get('manual_mark') or row.get('teacher_position'))
     if not sizing and not position:
@@ -106,6 +107,38 @@ def _display_boxes(row,q,options,paper,run,questions):
             boxes=mark_boxes(row,q,paper,run=run,questions=questions)
             return [display_mark_box(box,row['verdict'],options,paper) for box in boxes]
     return [_ordinary_box(row,q,options,paper,run=run)]
+
+def dragged_mark_box(row,question,options,paper,target,*,run=None):
+    """Translate the displayed symbol, returning an unscaled manual mark_box."""
+    if not valid_box(target) or not valid_box(row.get('mark_box')):
+        raise ValueError('批注位置超出纸面，请重新拖动。')
+
+    # 手动落点停用 placement。指定 sizing 时按原框中心重画，
+    # 否则勾、叉从右下角缩放，圈从中心缩放。保留原始尺寸，避免重复放大。
+    opts=mark_options(options)
+    if row.get('manual_omr_size'):opts.pop('sizing',None)
+    verdict=row.get('verdict')
+    manual_size=row.get('manual_cross_size')
+    original=row['mark_box']
+    base=base_mark_box(original,verdict,opts,paper,manual_size=manual_size)
+    for source in (original,base):
+        reference=source if opts.get('sizing') else display_mark_box(source,verdict,opts,paper,manual_size=manual_size)
+        dx=(target[0]+target[2]-reference[0]-reference[2])/2
+        dy=(target[1]+target[3]-reference[1]-reference[3])/2
+        moved=[x+d for x,d in zip(source,(dx,dy,dx,dy))]
+        if opts.get('sizing') and not valid_box(moved):
+            # 固定或跟随题框的尺寸可能远小于原笔迹，靠纸边时仅缩短不可见的定位框。
+            cx,cy=(target[0]+target[2])/2,(target[1]+target[3])/2
+            rx,ry=min((source[2]-source[0])/2,cx,1-cx),min((source[3]-source[1])/2,cy,1-cy)
+            moved=[cx-rx,cy-ry,cx+rx,cy+ry]
+        # 与复核保存精度一致，避免舍入后触发长勾或错叉尺寸阈值。
+        moved=[round(float(n),5) for n in moved]
+        if not valid_box(moved):continue
+        manual=dict(row,manual_mark=True,mark_box=moved)
+        check=styled_box(manual,question,opts,paper,run=run)
+        if valid_box(check) and max(abs(i-j) for i,j in zip(check,target)) < 3e-5:
+            return moved
+    raise ValueError('该位置无法保留当前批注大小，请向纸内移动或调整样式。')
 
 def styled_box(row,question,options,paper,*,run=None):
     boxes=_display_boxes(row,question,options,paper,run,())

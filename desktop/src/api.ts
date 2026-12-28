@@ -537,6 +537,7 @@ export const api = {
       is_blank?: boolean;
       transcription?: string;
       mark_box?: NormBox;
+      drag_from?: NormBox;
       confirm_position?: boolean;
       reviewed?: boolean;
       check_style?: string;
