@@ -10,10 +10,20 @@ export type ScanGradeResult = {
   summary_message: string;
 };
 
+export function scanGradeDevice(info: SystemInfo, state: WorkspaceState) {
+  if (info.platform !== 'windows' || !info.scan_capabilities?.feeder) return '';
+  if (usesWebScan(info.platform, state.devices)) return '汉王 WebScan · 免调图';
+  if (info.scan_capabilities.scan_grade !== true) return '';
+  const profile = state.devices?.scanner_profile ?? '';
+  const exe = state.devices?.scanner_exe ?? '';
+  return /^(wia|twain):\s*\S/.test(profile) && /[\\/]naps2\.console\.exe$/i.test(exe)
+    ? 'NAPS2 · ' + profile : '';
+}
+
 export function scanGradeBlocker(info: SystemInfo, state: WorkspaceState, data: BatchesState | null) {
   if (!data) return '正在读取批次…';
-  if (!usesWebScan(info.platform, state.devices) || !info.scan_capabilities?.feeder)
-    return '边扫边批仅支持 Windows 汉王 WebScan 输稿器，其他设备请先扫描导入。';
+  if (!scanGradeDevice(info, state))
+    return '边扫边批需要 Windows 汉王 WebScan 或 NAPS2 WIA/TWAIN 单面输稿器。其他设备请先扫描导入。';
   if (data.blank_count !== 1 || data.pending.duplex)
     return '边扫边批需要单面模板，双面或多页请先扫描导入。';
   if (data.pending.active || data.pending.front_count || data.pending.back_count || data.pending.rows.length)

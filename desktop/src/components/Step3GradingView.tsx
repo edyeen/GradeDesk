@@ -21,7 +21,7 @@ import {
 import { scanHint } from '../hanvon';
 import { api, mediaUrl, pickOpenFiles, singleScanSources, submissionMediaUrl, subscribeTask, type ScanMode } from '../api';
 import { gradeNotification, type GradeResult } from '../gradeNotification';
-import { scanGradeBlocker, scanGradeOutcome, type ScanGradeResult } from '../scanGrade';
+import { scanGradeBlocker, scanGradeDevice, scanGradeOutcome, type ScanGradeResult } from '../scanGrade';
 import type { GradeTrial } from '../gradeTrial';
 import { GradeTrialNotice } from './GradeTrialNotice';
 import { pairingEdits, suggestedPairings } from '../pairingChanges';
@@ -91,7 +91,10 @@ export function Step3GradingView({
   const pendingClass = classes.find(c => c.id === pendingClassId);
   const scanGradeReason = scanGradeBlocker(info, state, data) ||
     (pendingClassId && !pendingClass ? '关联班级不可用，请重新选择班级或选择不关联。' : '');
-  useEffect(() => { setConfirmScanGrade(false); }, [visible, state.project.revision, gradeMode, scanGradeReason]);
+  const streamDevice = scanGradeDevice(info, state);
+  const streamLabel = streamDevice.startsWith('NAPS2') ? '扫描并批改' : '边扫边批';
+  useEffect(() => { setConfirmScanGrade(false); }, [visible, state.project.revision, gradeMode, scanGradeReason, streamDevice,
+    state.devices?.scanner_exe, state.project.paper[0], state.project.paper[1]]);
   const [bookletPages, setBookletPages] = useState('');
   const {scanning, setScanning, scanMessage, stopScan, stopping} = useScanProgress();
   const webScanHint = scanHint(info.platform, state.devices, state.project.paper, info.papers);
@@ -662,7 +665,7 @@ export function Step3GradingView({
           >
             <FilePlus2 className="h-3.5 w-3.5" />
             {data?.pending.active ? `继续配对草稿（${data.pending.front_count} 张）` :
-              scanGradeReason ? '导入新批次学生卷' : '导入新批次 / 边扫边批'}
+              scanGradeReason ? '导入新批次学生卷' : '导入新批次 / ' + streamLabel}
           </button>
         </div>
 
@@ -757,14 +760,14 @@ export function Step3GradingView({
         </div>
       )}
 
-      {scanGradePhase && !task && <p role="status" className="bg-teal-50 px-5 py-2 text-xs text-teal-900">正在启动边扫边批…</p>}
+      {scanGradePhase && !task && <p role="status" className="bg-teal-50 px-5 py-2 text-xs text-teal-900">正在启动{streamLabel}…</p>}
       {task && (
         <div className="flex items-center justify-between gap-4 border-b border-teal-200 bg-teal-50 px-5 py-2.5 text-xs text-teal-950">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 font-medium">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
               <span role="status" className={scanGradePhase ? 'min-w-0 break-words' : 'truncate'}>
-                {scanGradePhase === 'stopping' ? '已请求停止，请等滚轮停止和任务回执。' : task.message || (scanGradePhase && '正在边扫边批…')}
+                {scanGradePhase === 'stopping' ? '已请求停止，请等滚轮停止和任务回执。' : task.message || (scanGradePhase && '正在' + streamLabel + '…')}
               </span>
               {grading && !scanGradePhase && <span className="shrink-0 text-teal-700">可核对名单和已批作业</span>}
             </div>
@@ -802,7 +805,7 @@ export function Step3GradingView({
           <h2 className="text-base font-semibold text-slate-900">尚未导入学生作业批次</h2>
           <p className="max-w-md text-sm text-slate-500">
             {data?.blank_count
-              ? `当前试题模板为 ${data.blank_count} 页。可扫描、导入 PDF 或照片${scanGradeReason ? '。' : '，也可选择边扫边批。'}`
+              ? `当前试题模板为 ${data.blank_count} 页。可扫描、导入 PDF 或照片${scanGradeReason ? '。' : '，也可选择' + streamLabel + '。'}`
               : '请先在第 1 步导入试题，再到第 2 步核对答案。'}
           </p>
           {data && data.blank_count > 0 && (
@@ -1070,24 +1073,25 @@ export function Step3GradingView({
       {/* Import & Pairing Wizard Modal */}
       <Modal
         open={wizardOpen && confirmScanGrade}
-        title="确认边扫边批"
+        title={'确认' + streamLabel}
         widthClass="max-w-md"
         onClose={() => setConfirmScanGrade(false)}
       >
         <div className="space-y-3 break-words text-sm leading-6 text-slate-700">
-          <p>汉王 WebScan · 输稿器单面 · 免调图 · {info.mode_labels[gradeMode]}</p>
+          <p>{streamDevice} · 输稿器单面 · {state.project.paper.join(' × ')} mm · {info.mode_labels[gradeMode]}</p>
+          {streamDevice.startsWith('NAPS2') && <p>请确认设备带输稿器，每批最多 200 面。逐页导出的设备可边扫边批，整叠导出的设备会在扫描完成后开始批改。</p>}
           <p>直接新建批次「{pendingName.trim() || '自动命名'}」，
             {pendingClass ? `关联「${pendingClass.name}」` : '不关联班级'}。
             跳过事前配对，完成后可核对名单。</p>
           <p className="rounded-lg bg-amber-50 p-3 text-amber-950">
-            扫描时将按所选模式批改，发给模型的请求可能计费。停止或扫描中断时不提交本次成绩，已收到的扫描页保留在恢复目录。
+            确认后将按所选模式批改。停止或扫描中断时不提交本次成绩，已发给模型的请求仍可能计费。已落盘的页面保留在恢复目录。
           </p>
           {scanGradeReason && <p role="alert" className="text-amber-800">{scanGradeReason}</p>}
           <div className="flex flex-wrap justify-end gap-2">
             <button type="button" className="rounded-lg border px-3 py-2" onClick={() => setConfirmScanGrade(false)}>返回</button>
             <button type="button" disabled={locked || pairingDirty || !!scanGradeReason}
               className="rounded-lg bg-teal-700 px-3 py-2 text-white disabled:opacity-40" onClick={() => void handleScanGrade()}>
-              确认开始边扫边批
+              确认开始{streamLabel}
             </button>
           </div>
         </div>
@@ -1204,15 +1208,17 @@ export function Step3GradingView({
                 disabled={busy} onClick={() => void handlePendingImport('duplex', false, true, 'feeder_duplex')}>
                 输稿器{booklet ? '双面连续扫描' : '双面扫描'}
               </button>}
-              <button type="button" disabled={locked || pairingDirty || !!scanGradeReason}
+              {streamDevice && !booklet && !data?.pending.duplex && <button type="button" disabled={locked || pairingDirty || !!scanGradeReason}
                 className="inline-flex items-center gap-1 rounded-lg border border-teal-500 bg-teal-50 px-3 py-2 text-sm font-medium text-teal-900 disabled:opacity-50"
                 aria-describedby="scan-grade-hint" onClick={() => setConfirmScanGrade(true)}>
-                <Sparkles className="h-4 w-4" />边扫边批 · {info.mode_labels[gradeMode]}
-              </button>
+                <Sparkles className="h-4 w-4" />{streamLabel} · {info.mode_labels[gradeMode]}
+              </button>}
             </div>
-            <p id="scan-grade-hint" className="text-xs leading-5 text-slate-600">
-              {scanGradeReason || '边扫边批将直接新建批次，确认后开始。需先核对页序请选单面扫描。'}
-            </p>
+            {streamDevice && !booklet && !data?.pending.duplex && <p id="scan-grade-hint" className="text-xs leading-5 text-slate-600">
+              {scanGradeReason || (streamDevice.startsWith('NAPS2')
+                ? '确认后新建批次。逐页导出时可边扫边批，整叠导出时扫完再批。需先核对页序请选普通扫描。'
+                : '边扫边批将直接新建批次，确认后开始。需先核对页序请选单面扫描。')}
+            </p>}
             {data?.pending.duplex && <div className="flex flex-wrap items-center gap-2">
               {scanSources.map(({ mode, label }) => (
                 <button key={label} type="button" className="rounded-lg bg-teal-700 px-3 py-2 text-sm text-white disabled:opacity-40"

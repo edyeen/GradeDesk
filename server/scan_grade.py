@@ -1,7 +1,12 @@
 """Single-sided feeder batch. Stage marks until the driver has verified the final page order."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from copy import deepcopy
+import os
+from pathlib import Path
+import shutil
 import sys
+import tempfile
 from threading import Lock, Event
 import time
 from uuid import uuid4
@@ -13,6 +18,23 @@ from core.scan_size import scan_problem
 from core.scan_staging import ScanStaging
 from core.spending import request_stopped
 from server.question_batch import layout_token
+
+
+@contextmanager
+def _naps_recovery(enabled):
+    if not enabled:
+        yield None
+        return
+    root = Path(os.environ.get('LOCALAPPDATA',tempfile.gettempdir()))/'GradeDesk'/'ScanRecovery'
+    root.mkdir(parents=True,exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix='naps2-',dir=root)).resolve()
+    try:
+        yield folder
+    except Exception as exc:
+        raise ValueError(f'{exc}\n未提交本批成绩。请等进纸停止，再核对恢复目录中的 verified（已核验页）'
+                         f'与 driver（驱动文件，可能不完整）。两处可能重复，勿重复导入。\n{folder}') from exc
+    else:
+        shutil.rmtree(folder,ignore_errors=True)
 
 
 class _StopRequests:
@@ -49,9 +71,16 @@ class ScanBatch:
     def preflight(self,session):
         from server.workflow_ops import layout_is_approved
         session._ensure_no_active_project_task('边扫边批')
-        profile = session.local_preferences.devices.get('scanner_profile') or PROFILE
-        if sys.platform!='win32' or profile not in (PROFILE,DRIVER_UI):
-            raise ValueError('边扫边批目前支持 Windows 汉王 WebScan 单面输稿器。')
+        devices = session.local_preferences.devices
+        profile = devices.get('scanner_profile') or ''
+        self.naps = profile.startswith(('twain:', 'wia:')) and bool(profile.partition(':')[2].strip())
+        caps = session._scan_capabilities(profile)
+        if (sys.platform!='win32' or not (self.naps or profile in (PROFILE,DRIVER_UI))
+                or not caps.get('feeder')):
+            raise ValueError('边扫边批需要 Windows 汉王 WebScan 或 NAPS2 WIA/TWAIN 单面输稿器。')
+        self.executable = devices.get('scanner_exe') or ''
+        if self.naps and not caps.get('scan_grade'):
+            raise ValueError('请先核对是否支持输稿器，并在设备设置中选择 NAPS2.Console.exe。')
         self.profile = profile
         project = session.project
         if len(project.get('blank',()))!=1 or self._pending(project) or getattr(session,'scan_stop',None):
@@ -68,7 +97,7 @@ class ScanBatch:
     @staticmethod
     def _pending(project):
         pending = project.get('pending_scan') or {}
-        return bool(pending.get('fronts') or pending.get('backs'))
+        return bool(pending)
 
     def bind(self,session,rev,paper,start):
         self.project = session.project
@@ -80,7 +109,8 @@ class ScanBatch:
         p = session.project
         if (p is not self.project or p['revision']!=self.rev or layout_token(session)!=self.token
                 or p['blank']!=self.blank or self._pending(p) or len(p['submissions'])!=self.start
-                or (session.local_preferences.devices.get('scanner_profile') or PROFILE)!=self.profile
+                or session.local_preferences.devices.get('scanner_profile')!=self.profile
+                or (self.naps and session.local_preferences.devices.get('scanner_exe')!=self.executable)
                 or list(p.get('settings',{}).get('paper') or session.equipment['paper'])!=self.paper):
             raise ValueError('作业、模板或扫描设置已变更，未写入本次批次。')
 
@@ -115,7 +145,7 @@ class ScanBatch:
                 page = check_single_sides([page],lambda _:None,cancel)[0]
             # Do the full-size image check off the driver's callback thread. A minor
             # dimension difference still goes through normal registration.
-            issue = scan_problem([page])
+            issue = scan_problem([page],teacher=self.naps)
             if page.get('card_scan_faint'):
                 issue = '疑似空白背面或过浅'
             elif page.get('hanvon_paper_check') and page.get('scan_policy')=='verify':
@@ -131,7 +161,7 @@ class ScanBatch:
             return process(item)
 
         def scan():
-            report('正在连接单面输稿器…',.01)
+            report('正在等待 NAPS2 导出完整单面扫描页，部分驱动会在整叠扫完后导出…' if self.naps else '正在连接单面输稿器…',.01)
             with session._lock:
                 self._validate(session)
             pool_size = max(1,min(4,workers))
@@ -139,6 +169,9 @@ class ScanBatch:
                 def receive(pages):
                     if cancel.is_set():
                         return
+                    if len(pages)<len(self.seen) or any(
+                            a is not b and a!=b for a,b in zip(self.seen,pages)):
+                        raise ValueError('本次回传页面的内容或顺序已改变，已停止批改。')
                     stage.push(pages)
                     for page in pages[len(self.seen):]:
                         idx = len(subs)
@@ -153,7 +186,9 @@ class ScanBatch:
 
                 try:
                     pages = wf.capture(session,self.paper,False,scan_mode='feeder',
-                                       on_pages=receive,cancel_event=cancel)
+                                       on_pages=receive,cancel_event=cancel,naps2_folder=folder)
+                    if self.naps and not self.seen:
+                        report('驱动已完成整叠导出，正在按页批改…',.1)
                     receive(pages)
                     if not pages or len(pages)!=len(self.seen) or any(
                             a is not b and a!=b for a,b in zip(self.seen,pages)):
@@ -205,7 +240,8 @@ class ScanBatch:
                         remaining=remaining,summary_message=msg)
 
         try:
-            return wf.run_scan_request(self.batch['id'],scan)
+            with _naps_recovery(self.naps) as folder:
+                return wf.run_scan_request(self.batch['id'],scan)
         except Exception:
             # The model may already have billed these calls even though no batch was installed.
             with session._lock:

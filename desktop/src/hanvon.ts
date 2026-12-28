@@ -19,7 +19,7 @@ export function windowsScanners(scanners: DetectedDevice[]) {
 }
 
 export function usesWebScan(platform: string, devices: Record<string, string>) {
-  const profile = devices?.scanner_profile || webScanProfile;
+  const profile = devices?.scanner_profile || '';
   return platform === 'windows' && windowsProfile(profile) === webScanProfile;
 }
 

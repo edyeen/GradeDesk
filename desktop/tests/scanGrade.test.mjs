@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, mediaUrl } from '../src/api.ts';
+import { api, mediaUrl, singleScanSources } from '../src/api.ts';
 import { webScanProfile } from '../src/hanvon.ts';
-import { scanGradeBlocker, scanGradeOutcome } from '../src/scanGrade.ts';
+import { scanGradeBlocker, scanGradeDevice, scanGradeOutcome } from '../src/scanGrade.ts';
 
-const info = { platform: 'windows', scan_capabilities: { feeder: true } };
+const info = { platform: 'windows', scan_capabilities: { feeder: true, scan_grade: true } };
 const state = { devices: { scanner_profile: webScanProfile }, model_configured: true };
 const empty = { active: false, duplex: false, front_count: 0, back_count: 0, rows: [] };
 const data = { blank_count: 1, questions_ready: true, layout_approved: true, pending: empty };
 
-test('只允许 Windows 汉王 WebScan 免调图输稿器和单面已确认模板', () => {
+test('边扫边批需要明确的 Windows 输稿器和单面已确认模板', () => {
   assert.equal(scanGradeBlocker(info, state, data), '');
   assert.ok(scanGradeBlocker(info, state, null));
   for (const platform of ['linux', 'macos'])
@@ -22,6 +22,22 @@ test('只允许 Windows 汉王 WebScan 免调图输稿器和单面已确认模�
   for (const flag of ['layout_approved', 'questions_ready'])
     assert.match(scanGradeBlocker(info, state, { ...data, [flag]: false }), /第 2 步/);
   assert.match(scanGradeBlocker(info, { ...state, model_configured: false }, data), /配置批改模型/);
+});
+
+test('WIA/TWAIN 仅配套 NAPS2 单面启用，未选择、命名配置和其他平台保留普通扫描', () => {
+  const configured = scanner_profile => ({ ...state, devices: { scanner_profile, scanner_exe: 'C:/NAPS2/NAPS2.Console.exe' } });
+  for (const profile of ['wia:Scanner', 'twain:HW-3100 系列-TWAIN']) {
+    const s = configured(profile);
+    assert.equal(scanGradeBlocker(info, s, data), '');
+    assert.equal(scanGradeDevice(info, s), 'NAPS2 · ' + profile);
+    assert.equal(scanGradeDevice({ ...info, platform: 'macos' }, s), '');
+    assert.equal(scanGradeDevice({ ...info, scan_capabilities: { feeder: true, scan_grade: false } }, s), '');
+    assert.ok(scanGradeBlocker(info, s, { ...data, pending: { ...empty, duplex: true } }));
+    assert.deepEqual(singleScanSources('windows', profile).map(s => s.mode), ['flatbed', 'feeder']);
+  }
+  for (const profile of ['', 'wia: ', 'twain:', 'mac-ic:Test', '本机配置', '汉王 HW-3125（直连）'])
+    assert.equal(scanGradeDevice(info, configured(profile)), '');
+  assert.deepEqual(singleScanSources('macos', webScanProfile).map(s => s.mode), ['flatbed', 'feeder']);
 });
 
 test('有配对草稿或残留页面就拦截，清空后重新判断', () => {

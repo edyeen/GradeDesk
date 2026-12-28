@@ -318,8 +318,16 @@ class WorkspaceSession:
     def _scan_capabilities(self, profile):
         from core.hanvon_stack import HANVON_PROFILE
         from core.hanvon_webscan import DRIVER_UI, PROFILE
-        if profile in (HANVON_PROFILE, PROFILE, DRIVER_UI):
+        if sys.platform == 'win32' and profile in (HANVON_PROFILE, PROFILE, DRIVER_UI):
             return {'flatbed': False, 'feeder': True, 'feeder_duplex': True}
+        if sys.platform == 'win32' and profile.startswith(('wia:', 'twain:')):
+            # 检测到只有平板时不提供自动送批。普通扫描仍可按驱动实际能力选择。
+            flat_only = any(item['name']==profile and item.get('note','').startswith('平板')
+                            for item in getattr(self,'_detected_scanners',()))
+            exe = Path(self.local_preferences.devices.get('scanner_exe') or '')
+            ready = (not flat_only and exe.is_absolute() and exe.name.lower()=='naps2.console.exe'
+                     and exe.is_file())
+            return {'flatbed': True, 'feeder': True, 'feeder_duplex': True, 'scan_grade': ready}
         # Discovery notes describe a preferred source, not a complete list of capabilities.
         return {'flatbed': True, 'feeder': True, 'feeder_duplex': True}
 

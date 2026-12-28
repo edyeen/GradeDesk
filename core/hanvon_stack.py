@@ -25,7 +25,7 @@ def split_stack(pages, duplex):
     return pages[:faces], pair_pages(students[::faces], students[1::2] if duplex else None)
 
 
-def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE,notify=None,cancel=None,*,flatbed=False):
+def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE,notify=None,cancel=None,*,flatbed=False,live=False):
     if flatbed and (duplex or profile==HANVON_PROFILE):
         raise ValueError('请使用支持稿台的设备进行单面扫描。')
     if not Path(executable).is_file():
@@ -36,30 +36,42 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
         raise ValueError('请在设备设置中重新选择 TWAIN 或 WIA 扫描仪。')
     source = 'glass' if flatbed else ('duplex' if duplex else 'feeder')
     is_hanvon = profile == HANVON_PROFILE
+    if live and (duplex or flatbed or is_hanvon or not notify or cancel is None):
+        raise ValueError('边扫边批只允许已确认的单面输稿器任务。')
     suffix = 'png' if is_hanvon else 'jpg'
     args = [str(executable), '--noprofile', '--driver', driver, '--device', device,
             '--source', source, '--dpi', '300', '--bitdepth', 'color',
             '--pagesize', f'{paper[0]:g}x{paper[1]:g}mm']
     on_line=None
+    reported=0
     if not is_hanvon:
         args.extend(['--jpegquality', '92', '-v'])
         import re
         scanned_re=re.compile(r'Scanned page (\d+)\.')
         export_re=re.compile(r'Exporting image (\d+) of (\d+)')
         def on_line(line):
+            nonlocal reported
             match=scanned_re.search(line)
             if match:
+                reported=max(reported,int(match.group(1)))
                 progress(f'已扫描 {match.group(1)} 面')
                 return
             match=export_re.search(line)
             if match:
+                reported=max(reported,int(match.group(2)))
                 progress(f'已扫描 {match.group(2)} 面，正在保存 {match.group(1)}/{match.group(2)}')
     args.extend(['-o', str(folder / f'page-$(nnnn).{suffix}')])
     progress('正在扫描稿台 · 300 DPI 彩色' if flatbed else '扫描仪正在连续进纸 · 300 DPI 彩色')
-    from core.early_scan import run_feeder
+    from core.early_scan import NapsPages, run_feeder, run_naps_feeder
     from core.scan_control import check,console
-    result = run_feeder(lambda:console(args,cancel,timeout=1200,on_line=on_line,
-                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)),folder,paper,notify)
+    stream = NapsPages(folder,paper,notify,cancel) if live else None
+    def run():
+        return console(args,stream or cancel,timeout=1200,on_line=on_line,
+                       creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    try:
+        result = run_naps_feeder(run,stream) if stream else run_feeder(run,folder,paper,notify)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError('扫描超过 20 分钟，请先确认进纸已停止。') from exc
     check(cancel)
     def output_detail():
         parts = []
@@ -80,6 +92,14 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
     if not files or [p.stem for p in files] != [f'page-{i:04d}' for i in range(1,len(files)+1)]:
         detail = output_detail()
         raise ValueError('驱动返回的扫描页为空或编号不连续，请核对纸张。' + (detail[-450:] if detail else ''))
+    if stream:
+        if reported>len(files):
+            raise ValueError('驱动报数超过最终扫描文件数，请核对是否缺页。')
+        if any(path not in files for path in folder.iterdir()):
+            raise ValueError('扫描目录存在额外或未完成的文件，请核对页面。')
+        pages=stream.finish(files)
+        progress(scan_summary(pages,paper))
+        return pages
     pages = []
     for i, path in enumerate(files, 1):
         check(cancel)

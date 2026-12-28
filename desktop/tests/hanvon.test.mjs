@@ -5,8 +5,8 @@ import { scanHint, usesWebScan, webScanProfile, windowsProfile, windowsScanners 
 const legacy = '汉王 HW-3125（WebScan 驱动调图）';
 const papers = { 'A4 · 210 × 297 mm': [210, 297], '16K · 195 × 270 mm': [195, 270] };
 
-test('汉王 WebScan 旧配置和默认通道均免调图，提示按实际选择的纸型更新', () => {
-  for (const scanner_profile of ['', webScanProfile, legacy]) {
+test('汉王 WebScan 旧配置和显式选择的通道均免调图，提示按实际选择的纸型更新', () => {
+  for (const scanner_profile of [webScanProfile, legacy]) {
     for (const hanvon_quality of ['driver', 'software', undefined]) {
       const devices = { scanner_profile, hanvon_quality };
       assert.ok(usesWebScan('windows', devices));
@@ -20,7 +20,7 @@ test('汉王 WebScan 旧配置和默认通道均免调图，提示按实际选�
 });
 
 test('非 WebScan 设备和非 Windows 平台不显示汉王提示', () => {
-  for (const scanner_profile of ['wia:Other', 'twain:HW-3100 系列-TWAIN', '汉王 HW-3125（直连）', '扫描作业']) {
+  for (const scanner_profile of ['', 'wia:Other', 'twain:HW-3100 系列-TWAIN', '汉王 HW-3125（直连）', '扫描作业']) {
     assert.equal(scanHint('windows', { scanner_profile }, [195, 270], papers), '');
   }
   assert.equal(scanHint('macos', {}, [195, 270], papers), '');

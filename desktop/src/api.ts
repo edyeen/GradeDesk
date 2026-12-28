@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { usesWebScan } from './hanvon.ts';
 import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   BackendConfig,
@@ -47,7 +48,8 @@ const scanQuery = (id?: string) => id ? '?scan_id=' + encodeURIComponent(id) : '
 /** A named NAPS2 profile can keep its own source by omitting scan_mode. */
 export function singleScanSources(platform: SystemInfo['platform'], profile?: string) {
   const sources: { label: string; mode?: ScanMode }[] = [];
-  const hanvon = platform === 'windows' && (!profile || profile.startsWith('汉王 HW-3125（'));
+  const hanvon = platform === 'windows' && (profile === '汉王 HW-3125（直连）' ||
+    usesWebScan(platform, { scanner_profile: profile ?? '' }));
   if (platform === 'windows' && profile && !hanvon && !/^(twain|wia|mac-ic):/.test(profile)) {
     sources.push({ label: '按 NAPS2 配置' });
   }

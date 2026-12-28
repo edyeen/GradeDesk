@@ -120,14 +120,19 @@ class WebScanRecovery(unittest.TestCase):
         self.assertEqual(self.commands().count('scan'), 2)
 
     def test_single_sided_stack_and_no_configuration(self):
+        from fastapi import HTTPException
         from server.app import StackImportBody
         session, routes = self.routes('')
+        with self.assertRaisesRegex(HTTPException,'设备设置'):
+            routes['/api/setup/import-stack'](StackImportBody(scan_mode='feeder'), 'unset')
+        self.ws.send.assert_not_called()
+        session.local_preferences.devices['scanner_profile'] = web.PROFILE
         self.frames(*([self.image]*9), '@HWNum@9', '@HWStateInfo@-1')
         result = routes['/api/setup/import-stack'](StackImportBody(scan_mode='feeder'), 'simplex')
         self.assertEqual((result['teacher_pages'], result['count']), (1,8))
         params = json.loads(self.ws.send.call_args.args[0])
         self.assertEqual((params['showui'],params['duplex']), (0,0))
-        self.assertEqual(session.local_preferences.devices['scanner_profile'], '')
+        self.assertEqual(session.local_preferences.devices['scanner_profile'], web.PROFILE)
 
     def test_fit_working_copy_after_preserving_a4_and_enhance_once(self):
         from core import scan_quality

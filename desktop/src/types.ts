@@ -128,7 +128,7 @@ export interface ModelDiscoverResult {
 
 export interface SystemInfo {
   platform: 'macos' | 'windows' | 'linux';
-  scan_capabilities: { flatbed: boolean; feeder: boolean; feeder_duplex: boolean };
+  scan_capabilities: { flatbed: boolean; feeder: boolean; feeder_duplex: boolean; scan_grade?: boolean };
   app_name: string;
   version: string;
   steps: string[];

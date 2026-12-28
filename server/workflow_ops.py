@@ -345,7 +345,10 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
         seeded=[]
         if kind=='blank' and target_project.get('card_mode'):
             from core.blank_card_layout import detect_blank
-            if not scan and not physical and not teacher_reference:
+            import sys
+            from core.hanvon_webscan import PROFILE, DRIVER_UI
+            if (not scan and not physical and not teacher_reference and sys.platform == 'win32'
+                    and session.local_preferences.devices.get('scanner_profile') in (PROFILE, DRIVER_UI)):
                 from core.hanvon_paper import recover_blank_page
                 pages=[recover_blank_page(page,paper) for page in pages]
             seeded=detect_blank(pages,teacher_reference)
@@ -1351,7 +1354,7 @@ def get_batches_state(session):
     from core.paper_view import PaperViews
     with session._lock:
         paper = ((session.project.get('settings') or {}).get('paper')
-                 or (getattr(session, 'equipment', None) or {}).get('paper') or [195,270])
+                 or (getattr(session, 'equipment', None) or {}).get('paper') or [210,297])
         views = PaperViews(session.project, paper)
         batches = session.project.get('batches', [])
         submissions = session.project.get('submissions', [])
@@ -1481,7 +1484,7 @@ def run_scan_request(scan_id,fn):
 
 
 def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_card_side=False,
-            check_card_faces=False, on_pages=None, cancel_event=None):
+            check_card_faces=False, on_pages=None, cancel_event=None, naps2_folder=None):
     import sys
     import threading
     from core.scan_capture import capture_scan, normalize_scan_mode
@@ -1496,9 +1499,11 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_
     with session._lock:
         if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
         settings=dict(session.local_preferences.devices)
+        if naps2_folder is not None:
+            settings['_naps2_live_folder']=naps2_folder
         if auto_card_side:
             from core.hanvon_webscan import DRIVER_UI, PROFILE
-            if (sys.platform != 'win32' or (settings.get('scanner_profile') or PROFILE) not in (PROFILE, DRIVER_UI)
+            if (sys.platform != 'win32' or settings.get('scanner_profile') not in (PROFILE, DRIVER_UI)
                     or not duplex or mode != 'feeder_duplex'):
                 raise ValueError('自动选正面仅支持 Windows 汉王 WebScan 双面采集。')
         event=session.scan_stop=cancel_event if cancel_event is not None else threading.Event()
@@ -1519,8 +1524,6 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_
             settings['scan_unit']='flatbed' if mode=='flatbed' else 'feeder'
             pages=scan_pages(settings['scanner_profile'],paper,duplex,progress,event,settings=settings)
         else:
-            from core.hanvon_webscan import PROFILE
-            if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
             # 接受旧版 hanvon_batch_driver 参数，始终使用免窗口 WebScan。
             pages=capture_scan(settings,paper,progress,duplex,event,scan_mode=mode)
             if auto_card_side:
@@ -1531,6 +1534,8 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_
             pages=check_single_sides(pages,progress,event)
     except Exception as exc:
         failure=ScanStopped() if event.is_set() and not isinstance(exc,ScanStopped) else exc
+        if naps2_folder is not None and isinstance(failure,ScanStopped):
+            failure=ScanStopped('已停止扫描，已发出的批改请求仍可能计费。')
         if folder:=getattr(event,'webscan_folder',None):
             from core.hanvon_webscan import recovery_error
             failure=recovery_error(folder,failure)
@@ -1543,6 +1548,8 @@ def capture(session,paper,duplex,scan_mode=None,*,hanvon_batch_driver=None,auto_
     folder=getattr(event,'webscan_folder',None)
     if event.is_set():
         from core.hanvon_webscan import recovery_error
+        if naps2_folder is not None:
+            raise ValueError('已停止扫描，已发出的批改请求仍可能计费。')
         failure=recovery_error(folder,ScanStopped()) if folder else ScanStopped()
         raise ValueError(str(failure))
     if folder:

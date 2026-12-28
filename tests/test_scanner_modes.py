@@ -60,6 +60,18 @@ class ScanSessionTests(unittest.TestCase):
                 self.assertIsNone(self.session.scan_stop)
                 save.assert_not_called()
 
+    def test_generic_blank_filename_is_not_a_webscan_device(self):
+        self.session.project['card_mode']=True
+        path=Path(self.enterContext(tempfile.TemporaryDirectory()))/'Page000001.png'
+        Image.new('RGB',(120,180),'white').save(path)
+        for platform,profile,expected in [('win32','',0),('win32','twain:HW-3100',0),
+                                          ('darwin',PROFILE,0),('win32',DRIVER_UI,1)]:
+            self.session.local_preferences.devices['scanner_profile']=profile
+            with patch('sys.platform',platform), patch('core.blank_card_layout.detect_blank',return_value=[]), \
+                    patch('core.hanvon_paper.recover_blank_page',side_effect=lambda p,_:p) as fit:
+                wf.import_setup_files(self.session,kind='blank',paths=[str(path)])
+                self.assertEqual(fit.call_count,expected)
+
     @patch('sys.platform', 'win32')
     @patch('core.scan_capture.capture_scan', return_value=[])
     def test_setup_mode_only_duplex_and_separate_batch_backs(self, driver):
