@@ -14,13 +14,17 @@
 
 **① 导入试卷 → ② 核对答案与题框 → ③ 选模式批改、配名单 → ④ 快刷疑点 → ⑤ 打印与讲评**
 
-## 教师下载与使用 · Windows Alpha.11.1 修正版 · Mac 第八次预览版
+## 教师下载与使用 · Windows Alpha.12 预览版 · Mac 第八次预览版
 
-两版都已内置运行环境，无需安装 Python。Windows 已修复外部改写项目后可能误用旧复核记录的问题。已下载 Alpha.11 的老师请改用本版。新增学生整叠答题卡制版、对应试题解题和单面输稿器扫描并批改。[查看答题卡操作步骤](先读这里.md#用答题卡批改)。
+两版都已内置运行环境，无需安装 Python。Windows 可分班核对、按题赋分，按需打印分数或等级。边扫边批需用单面模板和单面输稿器，驱动整叠交图时需等扫描结束。
+
+有同版空白卡时，纯涂卡可在 Windows 本机批改。用 AI 识别混合示范卡的手写答案时，可能向所选模型发送手写题所在面的整页图像，请先移除个人信息。[查看答题卡操作步骤](先读这里.md#用答题卡批改)。
+
+Windows 可单独使用自定义 OpenAI 兼容网关或本机 Ollama 的视觉模型。火山方舟默认沿用所选模型或接入点拆题，复核和终审可分层使用其他模型。请核对各步骤的模型设置。
 
 | 电脑 | 下载与启动 |
 | --- | --- |
-| Windows 64 位 | [下载单文件 EXE](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.11.1/GradeDesk-3.0.0-alpha.11.1-Windows-x64.exe)，双击启动，首次加载请稍候。无需解压或复制旧版文件夹。 |
+| Windows 64 位 | [下载单文件 EXE](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.12/GradeDesk-3.0.0-alpha.12-Windows-x64.exe)，双击启动，首次加载请稍候。无需解压或复制旧版文件夹。 |
 | Mac 苹果芯片（M 系列） | [下载 DMG](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-macOS-arm64.dmg)，打开后将 GradeDesk 拖入「应用程序」。请用「图像捕捉」或厂商软件扫描后导入，打印可先导出 PDF。 |
 
 Windows 版尚未签署发布者证书，Mac 版未经 Apple 公证。请核实下载来源，学校电脑遵循管理员要求。升级前先保存项目，备份项目文件、同名的 `.assets` 文件夹和可能存在的 `.review.json` 批注记录。GitHub 的 Source code 压缩包仅供开发。
