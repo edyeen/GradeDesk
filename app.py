@@ -549,8 +549,8 @@ class App(Workflow):
  def _auto_seed_card_questions(self):
   if not self.project.get('card_mode') or not self.project.get('blank') or self.project.get('questions'):
    return 0
-  from core.card_layout import detect_card_questions
-  detected=detect_card_questions(self.project['blank'],use_ocr=True,read_teacher_fills=bool(self.teacher_answers.get()))
+  from core.blank_card_layout import detect_blank
+  detected=detect_blank(self.project['blank'],teacher=bool(self.teacher_answers.get()))
   if detected:
    self.project['questions']=seed_layout(detected)
    for page in self.project['blank']:
@@ -619,17 +619,6 @@ class App(Workflow):
    if not pages:return
    self.project['context']=[p for p in self.project['context'] if not p.get('answer_key')]+[dict(p,answer_key=True,teacher_demo=scan) for p in pages]
    if not self.project['questions']:self._auto_seed_card_questions()
-   qs=self.project['questions']
-   if scan and qs and all(q.get('omr_boxes') for q in qs):
-    from core.card_layout import check_key
-    from core.geometry import decode
-    for side,page in enumerate(pages[:len(self.project['blank'])],1):
-     check_key(decode(page),[q for q in qs if q['page']==side],external=True)
-    for q in qs:
-     if q.get('omr_boxes') and q.get('answer') and not q.get('context_status_error'):q['confirmed']=True
-    self.invalidate();self.refresh();self.checkpoint();self.tabs.select(1)
-    self.status.set('已在本地读取教师示范卡填涂答案（0 次大模型请求），请核对题框后开始批改。')
-    return
    self.refresh();self.checkpoint();self.analyze()
   if scan:self.scan_worker(lambda:self.scan_pages(cfg,size),done)
   else:self.worker(lambda:[p for path in paths for p in load_pages(path)],done)
@@ -998,6 +987,24 @@ class App(Workflow):
   from core.scan_size import scan_problem
   if scan_problem(self.project['blank'],teacher=True):self.resolve_teacher_size();return
   if not self.project['blank']:messagebox.showinfo('导入空白卷','请先导入空白卷。');return
+  from core.demo_answers import demo_route,read_demo
+  from core.omr_pair import card_templates
+  demos=[p for p in self.project.get('context',[]) if p.get('teacher_demo')]
+  route=demo_route(self.project) if demos and not prefetched else ''
+  if route:
+   if self.project.get('runs'):
+    messagebox.showinfo('示范卡','已有批改结果，请另建作业后再生成答案。');return
+   config=dict(model='本地 OMR',_omr_only=True)
+   if route=='mixed' and messagebox.askyesno('混合答题卡','涂卡题在本机读取。是否将有其他空题的示范卡整页发给模型？请先遮住个人信息，可能计费。选择否仅本机读取涂卡。'):
+    config=self.config()
+   project=self.project;qs=copy.deepcopy(project['questions']);blanks=copy.deepcopy(card_templates(project))
+   def done_demo(obj):
+    if project is not self.project or qs!=project['questions'] or project.get('runs'):return
+    project.update(questions=obj['questions'],notes=obj['notes'])
+    self.invalidate();self.refresh();self.checkpoint();self.tabs.select(1);self.status.set(obj['notes'])
+   self.worker(lambda:read_demo(config,qs,demos,self.record,lambda *_:None,threading.Event(),templates=blanks),
+               done_demo,answer_task=True)
+   return
   mode=self.project['blank'][0].get('answer_mode')
   if not prefetched and not mode and not messagebox.askyesno('发送到模型','请确认试题及补充资料中已去除学生姓名、学号和其他个人信息。将按页生成答案，可能计费。确认发送？'):return
   if not prefetched and len(self.project['blank'])+len(self.project['context'])>8:
@@ -1031,7 +1038,9 @@ class App(Workflow):
    prefetched=None
   def job():
    from core.vision_layout import generate,primary_layout
-   obj=prefetched or generate(c,layout_key,prompt,answer_pages,n,self.record,lambda text:self.events.put(('progress',text)))
+   from core.privacy import masked_card_sources
+   outgoing=masked_card_sources(answer_pages,p,c) if card else answer_pages
+   obj=prefetched or generate(c,layout_key,prompt,outgoing,n,self.record,lambda text:self.events.put(('progress',text)))
    work=obj.pop('_vision_work',None)
    from core.pdf_reference import apply_native_pages
    from core.table_slots import split_comparison_rows
@@ -1450,19 +1459,20 @@ class App(Workflow):
   from core.layout_approval import approved
   if not approved(self.project):self.template_editor();return
   pure_omr=bool(qs) and all(q.get('omr_boxes') for q in qs)
-  try:c,reviewer,scope=self.grade_connections()
-  except ValueError as e:
-   if pure_omr:
-    c={'model':'本地涂卡识别','provider':'本地 OMR','_grading_mode':self.grading_mode.get(),'key':''}
-    reviewer,scope=None,'issues'
-   else:
+  if pure_omr:
+   c={'model':'本地涂卡识别','provider':'本地 OMR','_grading_mode':self.grading_mode.get(),'key':''}
+   reviewer,scope=None,'issues'
+  else:
+   try:c,reviewer,scope=self.grade_connections()
+   except ValueError as e:
     messagebox.showerror('检查模型设置',str(e));return
   if not pure_omr:
    audit=f'审核：{reviewer["model"]}（{SCOPES[scope]}）' if reviewer else '原模型复读疑点'
    if not messagebox.askyesno('发送学生卷',f'批改：{c["model"]}；{audit}。可能计费，是否继续？'):return
   rev=self.project['revision']
   from core.auto_review import grade_with_review
-  blank=copy.deepcopy(self.project['blank']);paper=self.paper_size()
+  from core.omr_pair import card_templates
+  blank=copy.deepcopy(card_templates(self.project));paper=self.paper_size()
   def done(run):
    self.project['runs'].append({**run,'submission':index,'model':c['model'],'provider':c['provider'],'revision':rev,'time':time.strftime('%Y-%m-%d %H:%M:%S')});self.refresh();self.checkpoint();self.tabs.select(3)
    summary=run['auto_review_summary']

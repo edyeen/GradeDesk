@@ -1,6 +1,25 @@
 """OpenAI-compatible JSON / SSE decoding. Never treat a partial reply as usable."""
 import json
+import re
 import time
+
+
+def read_model_json(raw):
+    """只接受单个完整 JSON 或单个围栏，避免同名字段、拼接残片和非有限常量。"""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('模型回复包含重复字段。')
+        return obj
+
+    def invalid(_):
+        raise ValueError('模型回复包含无效数字。')
+
+    if not isinstance(raw, str):
+        raise ValueError('模型未返回文本。')
+    raw = raw.strip()
+    fenced = re.fullmatch(r'\x60{3}(?:json)?\s*(.*?)\s*\x60{3}', raw, re.S | re.I)
+    return json.loads(fenced[1] if fenced else raw, object_pairs_hook=unique, parse_constant=invalid)
 
 
 def request_options(config):

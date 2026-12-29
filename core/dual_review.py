@@ -549,6 +549,7 @@ def pending_ties(run,questions,breaker):
     audits=run.get('dual_review',{}).get('items',{})
     held=locked_choice_conflicts(run,questions)
     return {r['id']:'arbiter' for r in run['results'] if r['id'] not in completed|held
+            and not byid.get(r['id'],{}).get('omr_boxes')
             and not r.get('comparison_hold')
             and review_issue(r) and not any(r.get(k) for k in ('tf_status','revision_expert','glyph_expert','reviewed','teacher_verdict','manual_mark'))
             and valid_box(byid.get(r['id'],{}).get('write_box'))

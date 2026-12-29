@@ -34,6 +34,21 @@ def ocr_rows(page):
             rows.append({'text':text,'score':float(score),'box':[float(lo[0]/w),float(lo[1]/h),float(hi[0]/w),float(hi[1]/h)]})
     page['local_ocr']={'sha256':digest,'rows':rows};return rows
 
+def prepare_cached_number_reader():
+    """有整页缓存但未初始化识别器时，仅用已安装的本机文件补读小题号。"""
+    global _OCR
+    with _OCR_LOCK:
+        if _OCR is not None:return False
+        try:
+            from core.ocr_setup import create_rapidocr, find_local_models
+            models=find_local_models()
+            if not all(models.get(k+'.model_path') for k in ('Det','Cls','Rec')):return False
+            _OCR=create_rapidocr({'Det.limit_side_len':1600,**models})
+        except Exception:
+            return False
+    return True
+
+
 def recognize_number_crops(crops):
     """Reuse a loaded recognizer only. Never switch the shared page detector off."""
     with _OCR_LOCK:

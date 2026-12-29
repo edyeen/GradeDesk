@@ -101,6 +101,9 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
         from core.paper_setup import select_sheets
         selected=select_sheets([dict(sheet_no=numbers[i],index=i) for i in indices],sheet_numbers)
         indices=[p['index'] for p in selected]
+    from core.paper_scores import stamps, settings as score_settings
+    show_scores = side == 1 and score_settings(project)['enabled']
+    paper_stamps = stamps(project) if show_scores else {}
     plans=[]
     for i in indices:
         s=project['submissions'][i];run=runs.get(i)
@@ -143,6 +146,8 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True,*,sh
             corner_marks(project,run,missing)
         plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':output_rows,
                       'scan':s['pages'][s['mapping'].index(side)],'projection':projection,'student_scan':by_scan})
+        if show_scores:
+            plans[-1]['paper_stamp'] = paper_stamps.get(i)
         if auto is not None:
             plans[-1].update(master_note=views.summary(batch_id,side), aligned=run['review_pages'][str(side)])
     return list(reversed(plans)) if reverse else plans

@@ -415,7 +415,29 @@ export interface SubjectSettings {
   current: string | null;
 }
 
+export interface DemoPreview {
+  preview_id: string;
+  compare_only: boolean;
+  model: string;
+  host?: string | null;
+  count: number;
+  bubbles: number;
+  sides: number[];
+  images: string[];
+}
+export interface DemoProposal {
+  proposal_id: string;
+  compare_only: boolean;
+  same: number;
+  skipped: number;
+  changes: {
+    id: string; page: number; label: string; before: string; after: string;
+    question_type?: string; confirmed: boolean;
+  }[];
+}
+
 export interface SetupState { card_mode?:boolean;
+  demo_omr?: 'local' | 'mixed' | '';
   student_card_template?: boolean;
   card_scan_warning?: string;
   card_question_count?: number;
@@ -439,6 +461,7 @@ export interface SetupState { card_mode?:boolean;
 export type NormBox = [number, number, number, number];
 
 export interface QuestionItem {
+  paper_points?: number;
   id: string;
   card_number_pending?: boolean;
   card_number_note?: string;
@@ -479,6 +502,8 @@ export interface QuestionsState {
 }
 
 export interface CardLayoutPreview {
+  redo: boolean;
+  read_only: boolean;
   images: string[];
   host?: string;
   model?: string;
@@ -489,7 +514,11 @@ export interface CardLayoutChange {
   question_type?: string;
   id: string;
   page: number;
-  kind: 'number' | 'box' | 'add';
+  kind: 'number' | 'box' | 'add' | 'keep';
+  locked?: string;
+  old_write_box?: NormBox;
+  old_number_bbox?: NormBox;
+  old_omr_boxes?: NormBox[];
   before: string;
   after: string;
   write_box: NormBox;
@@ -536,6 +565,7 @@ export interface SubmissionSummary {
   student_name: string;
   student_match_status: string;
   student_binding_locked: boolean;
+  teacher_scored?: boolean;
   graded: boolean;
   run_index: number | null;
   issue_count: number;
@@ -554,6 +584,7 @@ export interface BatchSummary {
 }
 
 export interface BatchesState {
+  local_omr?: boolean;
   blank_count: number;
   questions_ready: boolean;
   layout_approved: boolean;
@@ -564,6 +595,13 @@ export interface BatchesState {
 // ── Step 4: Review & Fast Queue ──
 
 export interface ReviewRunSummary {
+  max_score: number;
+  score_text: string;
+  score_pending: boolean;
+  rank_pending: boolean;
+  paper_stamp: import('./paperScore').Stamp | null;
+  class_id?: string;
+  class_name?: string;
   run_version: string;
   paper_warning?: string;
   run_index: number;
@@ -583,6 +621,8 @@ export interface ReviewRunSummary {
 }
 
 export interface ReviewItem {
+  points: number;
+  group?: string;
   review_token: string;
   id: string;
   page: number;
@@ -630,6 +670,8 @@ export interface JournalCategoryStat {
 }
 
 export interface ReviewState {
+  paper_score: import('./paperScore').Rules;
+  paper_score_version: string;
   working: boolean;
   runs: ReviewRunSummary[];
   issues: ReviewIssueItem[];
@@ -685,6 +727,7 @@ export interface ProjectStatsSummary {
   pending: number;
   average: number | null;
   mean_rate: number | null;
+  max_score: number;
   bands: [number, number][];
   items: ProjectStatsItem[];
 }
@@ -705,6 +748,8 @@ export interface PrintJobRecord {
 }
 
 export interface PrintState {
+  score_mode?: 'score' | 'grade' | '';
+  pending_stamps?: number;
   needs_report_background?: boolean;
   printable: number[];
   omitted: number[];

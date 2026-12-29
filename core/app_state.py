@@ -113,8 +113,10 @@ def compute_step_states(project):
     active_faces={(s.get('batch_id'),side,s.get('id') or i) for i,s in active.items()
                   if s.get('batch_id') and not s.get('teacher_scored') for side in s.get('mapping',())}
     finished=set()
+    from core.paper_scores import outdated_jobs
+    expired=outdated_jobs(project,project.get('print_jobs',()))
     for job in project.get('print_jobs',()):
-        if job.get('stale') or job.get('revision')!=revision or job.get('status')!='教师确认完成':
+        if job.get('stale') or job.get('id') in expired or job.get('revision')!=revision or job.get('status')!='教师确认完成':
             continue
         bid,side=job.get('batch_id'),job.get('side')
         faces=(1,2) if side==0 else (side,)

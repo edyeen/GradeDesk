@@ -54,11 +54,15 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
             match=scanned_re.search(line)
             if match:
                 reported=max(reported,int(match.group(1)))
+                if live and (update:=getattr(cancel,'scan_grade_progress',None)):
+                    update(reported,'driver')
                 progress(f'已扫描 {match.group(1)} 面')
                 return
             match=export_re.search(line)
             if match:
                 reported=max(reported,int(match.group(2)))
+                if live and (update:=getattr(cancel,'scan_grade_progress',None)):
+                    update(reported,'export')
                 progress(f'已扫描 {match.group(2)} 面，正在保存 {match.group(1)}/{match.group(2)}')
     args.extend(['-o', str(folder / f'page-$(nnnn).{suffix}')])
     progress('正在扫描稿台 · 300 DPI 彩色' if flatbed else '扫描仪正在连续进纸 · 300 DPI 彩色')

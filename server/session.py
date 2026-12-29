@@ -228,7 +228,9 @@ class WorkspaceSession:
         official = fields.get('mode_connection') == OFFICIAL
         has_flash = bool(str(fields.get('mode_flash_key', '')).strip())
         has_relay = bool(str(fields.get('mode_relay_key', '')).strip())
-        ready = (['dashscope'] if has_flash else []) + (['custom'] if (not official and has_relay) else [])
+        # 旧版只保存中转站时也允许教师选用，仍须主动切换到模型中心才改变实际分工。
+        ready = [vid for vid in base_summary['ready_vendors']
+                 if (vid == 'dashscope' and has_flash) or (vid == 'custom' and has_relay)]
         return {
             **base_summary,
             'configured': configured,
@@ -244,12 +246,22 @@ class WorkspaceSession:
             'warnings': [],
         }
 
+    @staticmethod
+    def _settings_summary(hub):
+        summary = summarize_hub_routes(hub)
+        # 目录的默认视觉型号不一定安装在本机，不能把它当成用户填写的纯文本型号。
+        active = hub['active_vendor']
+        if hub['preset'] != 'custom_stages' and not summary['vendor_vision'][active]:
+            summary['configured'] = False
+            summary['warnings'].insert(0, '主力模型缺失或不支持读图，请选择能读图的模型。纯文本模型可单独用于语义判分。')
+        return summary
+
     def route_summary(self):
         try:
             hub = self.model_profile.get('hub') or default_hub_config()
             if hub.get('enabled'):
                 return {
-                    **summarize_hub_routes(hub),
+                    **self._settings_summary(hub),
                     'analyze_choices': analyze_choices(hub),
                     'analyze_override': copy.deepcopy(hub.get('analyze_override')),
                 }
@@ -310,7 +322,7 @@ class WorkspaceSession:
         try:
             hub = self.model_profile.get('hub') or {}
             if hub.get('enabled'):
-                return bool(summarize_hub_routes(hub)['configured'])
+                return bool(self._settings_summary(hub)['configured'])
             return self._legacy_model_is_configured()
         except Exception:
             return False
@@ -415,19 +427,21 @@ class WorkspaceSession:
                 code='task_busy',
             )
 
-    def same_project_target(self, target_project, target_gen: int, target_pid: str) -> bool:
+    def same_project_target(self, target_project, target_gen: int, target_pid: str | None) -> bool:
         return (
             self.project is target_project
             and self.project_generation == target_gen
-            and project_id(self.project) == target_pid
+            and self.project.get('project_id') == target_pid
         )
 
     @contextmanager
-    def project_operation(self):
+    def project_operation(self, *, allocate_id=True):
         """Guard a multi-step operation so project switches cannot race with writes."""
         token = f'op-{uuid.uuid4().hex[:12]}'
         with self._lock:
-            target = (self.project, self.project_generation, project_id(self.project), token)
+            # 纯预览或尚未保存的题框重建只比对现有标识，保存成功时再分配 ID。
+            pid = project_id(self.project) if allocate_id else self.project.get('project_id')
+            target = (self.project, self.project_generation, pid, token)
             self._active_project_tasks.add(token)
         try:
             yield target
@@ -980,6 +994,18 @@ class WorkspaceSession:
             out['clear_status'] = res
             return out
 
+    def _settings_hub(self, payload, incoming):
+        if payload.get('hub') is not None:
+            return payload['hub']
+        # 只改用量、超时等限制的请求不能让现有模型中心退回旧版百炼连接。
+        # 旧客户端明确修改传统连接时仍按原约定处理。
+        current = self.model_profile['fields']
+        limits = {'token_limit', 'call_limit', 'timeout_seconds', 'max_output_tokens', 'parallel_limit'}
+        if isinstance(incoming, dict) and all(
+                k in limits or k not in current or v == current[k] for k, v in incoming.items()):
+            return self.model_profile.get('hub')
+        return None
+
     def preview_model_settings(self, payload: dict):
         with self._lock:
             defaults = default_model_fields()
@@ -989,12 +1015,12 @@ class WorkspaceSession:
                 for key in MODEL_FIELDS:
                     if key in incoming and type(incoming[key]) is type(defaults[key]):
                         fields[key] = incoming[key]
-            raw_hub = payload.get('hub')
+            raw_hub = self._settings_hub(payload, incoming)
             if isinstance(raw_hub, dict):
                 enable_hub = bool(raw_hub.get('enabled', True))
                 hub = normalize_hub_config({**raw_hub, 'enabled': enable_hub}, fields)
                 if enable_hub:
-                    return summarize_hub_routes(hub)
+                    return self._settings_summary(hub)
                 return self._legacy_route_summary(fields, hub)
             hub = normalize_hub_config(self.model_profile.get('hub'), fields)
             return self._legacy_route_summary(fields, hub)
@@ -1031,8 +1057,8 @@ class WorkspaceSession:
                 fields['rev_output'],
                 fields['rev_stream'],
             ]
-            if isinstance(payload.get('hub'), dict):
-                raw_hub = payload['hub']
+            raw_hub = self._settings_hub(payload, incoming)
+            if isinstance(raw_hub, dict):
                 enable_hub = bool(raw_hub.get('enabled', True))
                 if enable_hub:
                     # Validate all non-empty vendor URLs BEFORE persisting to Keychain (P1-8)
@@ -1043,7 +1069,9 @@ class WorkspaceSession:
                     hub = normalize_hub_config({**raw_hub, 'enabled': True}, fields)
                     for vid, vcfg in hub['vendors'].items():
                         validate_vendor_url_syntax(vcfg.get('url'), CATALOG_BY_ID[vid]['name'])
-                    summarize_hub_routes(hub)
+                    summary = self._settings_summary(hub)
+                    if hub['preset'] != 'custom_stages' and not summary['vendor_vision'][hub['active_vendor']]:
+                        raise ValueError(summary['warnings'][0])
                     ds_key = str(hub['vendors'].get('dashscope', {}).get('key') or '')
                     fields['mode_flash_key'] = ds_key
                     fields['legacy_grade'] = False
@@ -1064,17 +1092,22 @@ class WorkspaceSession:
             self._model_error = None
             return self.get_model_settings()
 
+    @staticmethod
+    def _probe_key(payload, saved, url):
+        if payload.get('key') is not None:
+            return str(payload['key'])
+        # 省略密钥时只允许复用配置内的原地址。编辑中的新连接须显式提供密钥。
+        if url.rstrip('/') != str(saved.get('url') or '').strip().rstrip('/'):
+            return ''
+        return str(saved.get('key') or '')
+
     def probe_model(self, payload: dict):
         vid = str(payload.get('vendor_id') or 'custom').strip()
         with self._lock:
             saved_vcfg = ((self.model_profile.get('hub') or {}).get('vendors') or {}).get(vid, {})
         spec = CATALOG_BY_ID.get(vid, {})
         url = str(payload.get('url') or saved_vcfg.get('url') or spec.get('default_url') or '').strip()
-        key = payload.get('key')
-        if key is None:
-            key = str(saved_vcfg.get('key') or '')
-        else:
-            key = str(key)
+        key = self._probe_key(payload, saved_vcfg, url)
         model = str(payload.get('model') or saved_vcfg.get('model') or '').strip()
         protocol = str(payload.get('protocol') or saved_vcfg.get('protocol') or spec.get('protocol') or 'openai')
         vision = payload.get('vision') if isinstance(payload.get('vision'), (bool, str)) else saved_vcfg.get('vision')
@@ -1088,11 +1121,7 @@ class WorkspaceSession:
             saved_vcfg = ((self.model_profile.get('hub') or {}).get('vendors') or {}).get(vid, {})
         spec = CATALOG_BY_ID.get(vid, {})
         url = str(payload.get('url') or saved_vcfg.get('url') or spec.get('default_url') or '').strip()
-        key = payload.get('key')
-        if key is None:
-            key = str(saved_vcfg.get('key') or '')
-        else:
-            key = str(key)
+        key = self._probe_key(payload, saved_vcfg, url)
         protocol = str(payload.get('protocol') or saved_vcfg.get('protocol') or spec.get('protocol') or 'openai')
         current_model = str(payload.get('model') or saved_vcfg.get('model') or '').strip()
         return discover_vendor_models(

@@ -1,4 +1,4 @@
-"""Project-wide, reviewed-result statistics (one equal-weight point per item)."""
+"""已核对作业的统计。分数使用各题权重，正确率仍按题数计算。"""
 import csv
 import re
 from collections import Counter
@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.layout import answer_needs_review, row_incomplete_review_reason
 from core.marks import DECIDED, score
+from core.paper_scores import maximum, points
 from core.roster_matcher import pairing_locked
 
 
@@ -110,9 +111,10 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
     selections={q['id']:dict.fromkeys((*options(q),'未答','不明'),0) for q in questions if options(q)}
     counts = Counter()
     fully_reviewed = []
+    earned_scores = []
     for index, run in latest.items():
         rows = {r['id']: r for r in run['results']}
-        correct = reviewed = 0
+        correct = reviewed = earned = 0
         for q in questions:
             r = rows.get(q['id'], {})
             if not score_issue(q, r, run, project['submissions'][index]):
@@ -125,20 +127,23 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
                 counts[(q['id'],value)]+=1
                 reviewed += 1
                 correct += value
+                earned += value * points(q)
         if reviewed == len(questions):
             fully_reviewed.append(correct)
+            earned_scores.append(round(earned, 3))
     items = []
     for i,q in enumerate(questions,1):
         correct,partial,wrong=(counts[(q['id'],value)] for value in (1,.5,0))
         n=correct+partial+wrong
         items.append(dict(question=q,ordinal=i,choice_counts=selections.get(q["id"]),correct=correct,partial=partial,wrong=wrong,reviewed=n,
                           pending=len(active)-n,rate=(correct+.5*partial)/n if n else None))
-    averages = sum(fully_reviewed)/len(fully_reviewed) if fully_reviewed else None
+    averages = sum(earned_scores)/len(earned_scores) if earned_scores else None
     distribution = Counter(band(n,len(questions)) for n in fully_reviewed)
     batches = {project['submissions'][i].get('batch_id') for i in active}
     return dict(name=name,items=items, papers=len(active), batches=len(batches), complete=len(fully_reviewed),
                 pending=len(active)-len(fully_reviewed), average=averages,
-                mean_rate=averages/len(questions) if averages is not None else None,
+                max_score=maximum(questions),
+                mean_rate=sum(fully_reviewed)/len(fully_reviewed)/len(questions) if fully_reviewed else None,
                 bands=[(n,distribution[n]) for n in range(100,-1,-10)])
 
 
@@ -224,7 +229,7 @@ def write_project_csv(path, stats):
         write(['有效作业',stats['papers']])
         write(['整卷已审核（纳入分布）',stats['complete']])
         write(['整卷待审核或未完成',stats['pending']])
-        write(['每卷满分（每题1分）',len(stats['items'])])
+        write(['每卷满分',stats.get('max_score',len(stats['items']))])
         write(['平均分',f'{stats["average"]:.2f}' if stats['average'] is not None else '—'])
         write(['平均正确率',percentage(stats['mean_rate'])])
         write([])

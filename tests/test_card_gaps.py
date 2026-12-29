@@ -39,6 +39,7 @@ class GapTests(unittest.TestCase):
             s.project.update(card_mode=True,blank=templates,questions=rows)
             token = layout_token(s)
             before = deepcopy(s.project)
+            self.assertNotIn('project_id',before)
             setup = wf.get_setup_state(s)
             self.assertTrue(setup['can_repair_card'])
             self.assertFalse(setup['can_redetect_card'])
@@ -46,6 +47,7 @@ class GapTests(unittest.TestCase):
                 wf.redetect_card(s,token)
             self.assertEqual(s.project,before)
             wf.redetect_card(s,token)
+            self.assertTrue(s.project.get('project_id'))
             result = s.project['questions']
             self.assertEqual(result[0],rows[0])
             self.assertEqual([q['label'] for q in result],list('123'))

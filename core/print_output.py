@@ -70,6 +70,7 @@ def build_print_signature(plan, side, paper, offset, calibration):
             'submission': item.get('submission'),
             'label': item.get('student'),
             'projection': item.get('projection'),
+            'paper_stamp': item.get('paper_stamp'),
             'marks': mark_options(item.get('marks')),
             'rows': [{field: row.get(field) for field in fields} for row in item['rows']],
         }
@@ -149,7 +150,8 @@ def proof_png(item, side, paper, offset, calibration, crop_mm):
 
     def draw(doc, correction):
         draw_overlay_pages(doc, deepcopy(item['rows']), [side], *paper, *offset,
-                           calibration=correction, projection=item.get('projection'), marks=item.get('marks'))
+                           calibration=correction, projection=item.get('projection'), marks=item.get('marks'),
+                           paper_stamp=item.get('paper_stamp'))
 
     # 补偿后的打印指令仍可能越界。沿用输出端的检查，但不把指令坐标叠到扫描图。
     if calibration is not None and any(calibration):
@@ -180,10 +182,11 @@ def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=Non
             try:
                 if direct:
                     draw_overlay_pages(doc,deepcopy(item['rows']),[side],*paper,*offset,calibration=calibration,
-                                       projection=item.get('projection'),marks=item.get('marks'))
+                                       projection=item.get('projection'),marks=item.get('marks'),paper_stamp=item.get('paper_stamp'))
                 else:
                     with fitz.open(stream=overlay_pdf(deepcopy(item['rows']),[side],*paper,*offset,calibration=calibration,
-                                                      projection=item.get('projection'),marks=item.get('marks')),filetype='pdf') as part:
+                                                      projection=item.get('projection'),marks=item.get('marks'),
+                                                      **({'paper_stamp':item['paper_stamp']} if item.get('paper_stamp') else {})),filetype='pdf') as part:
                         doc.insert_pdf(part)
             except ValueError as exc:
                 raise ValueError(f"{item['student']}：{exc}") from exc

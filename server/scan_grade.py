@@ -66,6 +66,9 @@ class ScanBatch:
         self.blocked = {}
         self.lock = Lock()
         self.seen = []
+        self.scanned = self.completed = self.finished = 0
+        self.phase = ''
+        self.closed = False
         self.abort = Event()
 
     def preflight(self,session):
@@ -116,10 +119,35 @@ class ScanBatch:
                 or list(p.get('settings',{}).get('paper') or session.equipment['paper'])!=self.paper):
             raise ValueError('作业、模板或扫描设置已变更，未写入本次批次。')
 
-    def progress(self,report,ordinal=0,msg=''):
+    def progress(self,report,ordinal=0,msg='',*,scanned=0,phase=''):
+        # 驱动报数、稳定页、完成批改分别计数。未完成或被拦截的页不计入已批。
         with self.lock:
-            counts = f'已收 {len(self.seen)} 面 · 已批 {len(self.runs)} 份'
-        report(counts+(f' · 第 {ordinal} 份：{msg}' if ordinal else ''))
+            self.scanned = max(self.scanned,scanned)
+            if phase:
+                self.phase = phase
+            received = len(self.seen)
+            count = max(received,self.scanned)
+            waiting = self.phase in ('driver','export') and count>received
+            prefix = '驱动报数' if waiting else '已扫'
+            parts = [f'{prefix} {count} 面', f'已收 {received} 面', f'已批 {self.completed} 份']
+            if self.blocked:
+                parts.append(f'待核对纸面 {len(self.blocked)} 份')
+            if ordinal:
+                parts.append(f'第 {ordinal} 份：{msg}')
+            elif self.closed:
+                parts.append('已收齐，正在汇总批改结果')
+            elif waiting:
+                parts.append('正在导出' if self.phase=='export' else '等待完整图像，部分驱动扫完才导出')
+            elif self.phase=='bulk':
+                parts.append('驱动整叠导出，正在逐页核验并批改')
+            elif self.phase=='verify':
+                parts.append('正在核对导出页序')
+            elif count>received:
+                parts.append('正在处理扫描图像')
+            elif received:
+                parts.append('等待下一面或驱动确认结束')
+            ratio = .1+.83*self.finished/max(1,count) if self.closed else None
+            report(' · '.join(parts),ratio)
 
     def save_run(self,run):
         enforce_run_review_holds(run)
@@ -156,11 +184,39 @@ class ScanBatch:
                 with self.lock:
                     self.blocked[idx] = issue
                 return idx,None,None
+            if grader['_cancel_event'].is_set():
+                return idx,None,None
             if per_page:
                 with grader['_request_lock']:
                     meter = grader['_meter']
                     meter['scan_call_limit'] = meter.get('scan_call_limit',0)+per_page
+            if trace:=getattr(cancel,'scan_grade_record',None):
+                trace('grade_start',item[0])
+            self.progress(report,item[0],'开始批改')
             return process(item)
+
+        # 原图、增强图和配准后的复核底图共用一个后台写入队列。图片按对象匹配，
+        # 即使批改乱序完成，也不会影响提交顺序。失败时由 ScanStaging 回退到内存原图。
+        staged, reviews = [], []
+
+        def tracked_worker(item,stage):
+            result = worker(item)
+            idx,counts,_ = result
+            with self.lock:
+                review = self.runs.get(idx,{}).get('review_pages') or {}
+                for key,page in review.items():
+                    if isinstance(page,dict) and 'image' in page:
+                        staged.append(page)
+                        reviews.append((review,key))
+                stage.push(staged)
+                self.finished += 1
+                if counts and not counts.get('partial_run'):
+                    self.completed += 1
+                    if trace:=getattr(cancel,'scan_grade_record',None):
+                        trace('graded',self.completed)
+            if not grader['_cancel_event'].is_set():
+                self.progress(report)
+            return result
 
         def scan():
             report('正在等待 NAPS2 导出完整单面扫描页，部分驱动会在整叠扫完后导出…' if self.naps else '正在连接单面输稿器…',.01)
@@ -169,28 +225,38 @@ class ScanBatch:
             pool_size = max(1,min(4,workers))
             with ScanStaging() as stage, ThreadPoolExecutor(max_workers=pool_size) as pool:
                 def receive(pages):
-                    if cancel.is_set():
+                    if cancel.is_set() or self.abort.is_set():
                         return
                     if len(pages)<len(self.seen) or any(
                             a is not b and a!=b for a,b in zip(self.seen,pages)):
                         raise ValueError('本次回传页面的内容或顺序已改变，已停止批改。')
-                    stage.push(pages)
+                    with self.lock:
+                        staged.extend(pages[len(self.seen):])
+                        stage.push(staged)
                     for page in pages[len(self.seen):]:
                         idx = len(subs)
-                        self.seen.append(page)
-                        number = len(self.seen)
+                        with self.lock:
+                            self.seen.append(page)
+                            number = len(self.seen)
                         subs.append(dict(id=uuid4().hex, batch_id=self.batch['id'], pages=[page],
                                          mapping=[1], name=f"{self.batch['name']} / {number:03d}",
                                          paper_confirmed=True))
                         items.append((idx,None,None))
-                        futures.append(pool.submit(worker,(number,items[-1])))
+                        futures.append(pool.submit(tracked_worker,(number,items[-1]),stage))
                     self.progress(report)
 
                 try:
-                    pages = wf.capture(session,self.paper,False,scan_mode='feeder',
-                                       on_pages=receive,cancel_event=cancel,naps2_folder=folder)
-                    if self.naps and not self.seen:
-                        report('驱动已完成整叠导出，正在按页批改…',.1)
+                    # 只在已确认的单面任务期间启用落盘监听，不影响普通采集和双面。
+                    cancel.scan_grade_progress = lambda count,phase: self.progress(report,scanned=count,phase=phase)
+                    cancel.scan_grade_abort = self.abort
+                    try:
+                        pages = wf.capture(session,self.paper,False,scan_mode='feeder',
+                                           on_pages=receive,cancel_event=cancel,naps2_folder=folder)
+                    finally:
+                        del cancel.scan_grade_progress
+                        del cancel.scan_grade_abort
+                    with self.lock:
+                        self.closed = True
                     receive(pages)
                     if not pages or len(pages)!=len(self.seen) or any(
                             a is not b and a!=b for a,b in zip(self.seen,pages)):
@@ -203,8 +269,11 @@ class ScanBatch:
                         if cancel.is_set():
                             raise ValueError('已取消边扫边批。')
                         self.progress(report)
-                    report('正在保存扫描页与批改结果…',.96)
-                    saved = stage.finish(pages)
+                    report(f'已扫 {len(pages)} 面 · 已批 {self.completed} 份 · 正在保存扫描页与批改结果…',.96)
+                    saved = stage.finish([*pages,*(review[key] for review,key in reviews)])
+                    for (review,key),page in zip(reviews,saved[len(pages):]):
+                        review[key] = page
+                    saved = saved[:len(pages)]
                     with session._lock:
                         self._validate(session)
                         if cancel.is_set() or (hasattr(cancel,'begin_save') and not cancel.begin_save()):
@@ -257,3 +326,6 @@ class ScanBatch:
                     except (OSError,ValueError,RuntimeError):
                         session.dirty = True
             raise
+        finally:
+            if hasattr(cancel,'scan_grade_record'):
+                del cancel.scan_grade_record

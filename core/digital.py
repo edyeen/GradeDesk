@@ -31,12 +31,15 @@ def sheets(project,bid,numbers='',current=None):
     return select_sheets(plan,numbers)
 
 
-def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numbers='',current=None):
+def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numbers='',current=None,paper_stamps=None):
     from core.image_store import pdf_image_bytes
     items=sheets(project,bid,numbers,current)
     runs={}
     if annotated:
         from core.paper_view import PaperViews
+        from core.paper_scores import stamps
+        if paper_stamps is None:
+            paper_stamps = stamps(project)
         views=PaperViews(project,paper)
         if current is not None:
             if current.get('revision')!=project.get('revision'):
@@ -80,7 +83,8 @@ def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numb
                             else views.plane(run,side))
                 draw_overlay_pages(doc,output_rows(rows,project,marks,paper,run=run),[side],*paper,
                                    backgrounds=[_compact_jpeg(page,paper,projection)],
-                                   projection=projection,marks=marks)
+                                   projection=projection,marks=marks,
+                                   paper_stamp=paper_stamps.get(index) if side==1 else None)
         if not len(doc):raise ValueError('没有可导出的作业')
         with tempfile.NamedTemporaryFile(dir=path.parent,delete=False,suffix='.pdf') as f:
             temp=Path(f.name)

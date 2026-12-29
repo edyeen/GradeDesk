@@ -221,7 +221,7 @@ def finish_retry(result, previous, staged, auto):
 
 def redetect(session, token):
     """Explicit user action only, never run on load or as a side effect of solving."""
-    with session.project_operation() as (project,gen,pid,op):
+    with session.project_operation(allocate_id=False) as (project,gen,pid,op):
         def validate():
             session._ensure_no_active_project_task('重新定位',exclude=op)
             if not session.same_project_target(project,gen,pid) or token != layout_token(session):

@@ -502,7 +502,7 @@ export default function App() {
               <span>
                 {state.model_configured
                   ? `${state.route_summary?.active_vendor_name || '模型'} 已就绪`
-                  : '模型未配置'}
+                  : state.route_summary?.ready_vendors?.length ? '模型分工待设置' : '模型未配置'}
               </span>
               {state.model_configured && state.route_summary?.heterogeneous && (
                 <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700">
@@ -511,7 +511,7 @@ export default function App() {
               )}
               {state.model_configured && state.route_summary?.local_only && (
                 <span className="rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-700">
-                  离线
+                  本机接口
                 </span>
               )}
             </button>

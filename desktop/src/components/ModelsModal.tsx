@@ -17,7 +17,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { api } from '../api';
-import { singleModelRoute, stageModelIds } from '../modelRouting';
+import { connectionKey, initialVendor, isSingleRoute, legacyManualDraft, singleCandidates, singleModelRoute, stageModelIds } from '../modelRouting';
 import type {
   HubStageConfig,
   HubVendorConfig,
@@ -47,7 +47,7 @@ interface ModelsModalProps {
 const CATEGORY_GROUPS: { key: ProviderCategory; label: string }[] = [
   { key: 'domestic', label: '国内直连' },
   { key: 'global', label: '国际与聚合' },
-  { key: 'local', label: '本机离线（免 Key）' },
+  { key: 'local', label: '本机服务（回环地址可免 Key）' },
   { key: 'custom', label: '自定义网关' },
 ];
 
@@ -74,6 +74,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
   const [discoverNotes, setDiscoverNotes] = useState<Record<string, { text: string; warn: boolean }>>({});
   const previewSeq = useRef(0);
   const vendorEdits = useRef<Record<string, symbol>>({});
+  const [keyReset, setKeyReset] = useState<Record<string, boolean>>({});
 
   const catalogMap = useMemo(() => {
     const map = new Map<string, ProviderCatalogItem>();
@@ -85,22 +86,30 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
+    setShowSecrets(false);
+    setFields(null);
+    setHub(null);
+    setPreview(null);
     setError(null);
     setProbeResults({});
     setDiscoveredModels({});
     setDiscoverNotes({});
     vendorEdits.current = {};
+    setKeyReset({});
     api
       .getModelSettings()
       .then((res) => {
+        if (!active) return;
         setFields(res.fields);
         setHub(res.hub);
         setPreview(res.route_summary);
-        setSelectedVendor(res.hub.active_vendor || 'dashscope');
-        setTab(res.hub.preset === 'custom_stages' ? 'stages' : 'quick');
+        setSelectedVendor(initialVendor(res.hub, res.route_summary));
+        setTab(res.configured && res.hub.preset === 'custom_stages' ? 'stages' : 'quick');
         if (res.error) setError(res.error);
       })
-      .catch((e) => setError((e as Error).message));
+      .catch((e) => { if (active) setError((e as Error).message); });
+    return () => { active = false; previewSeq.current++; };
   }, [open]);
 
   // Single-source-of-truth route preview computed by Python backend
@@ -130,6 +139,10 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
 
   function patchVendor(vendorId: string, patch: Partial<HubVendorConfig>) {
     vendorEdits.current[vendorId] = Symbol();
+    const current = hub?.vendors[vendorId];
+    if (patch.key !== undefined || (current?.key && !connectionKey(current, patch))) {
+      setKeyReset(prev => ({ ...prev, [vendorId]: patch.key === undefined }));
+    }
     if ('url' in patch || 'key' in patch || 'protocol' in patch) {
       setDiscoveredModels((prev) => ({ ...prev, [vendorId]: [] }));
     }
@@ -160,6 +173,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
       const nextVendorCfg: HubVendorConfig = {
         ...cur,
         ...patch,
+        key: connectionKey(cur, patch),
         enabled:
           patch.enabled !== undefined
             ? patch.enabled
@@ -191,15 +205,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
 
   function handleSelectVendor(vendorId: string) {
     setSelectedVendor(vendorId);
-    // Navigating vendor tabs alone must not force-enable hub over legacy settings or enable local daemons.
-    setHub((prev) => {
-      if (!prev || !prev.enabled) return prev;
-      const spec = catalogMap.get(vendorId);
-      if (spec?.requires_key && !readySet.has(prev.active_vendor)) {
-        return { ...prev, active_vendor: vendorId };
-      }
-      return prev;
-    });
+    setError(null);
   }
 
   function patchStage(stageId: StageId, patch: Partial<HubStageConfig>) {
@@ -331,10 +337,20 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
     setSaving(true);
     setError(null);
     try {
+      const check = await api.previewModelSettings(fields, hub);
+      setPreview(check);
+      if (!check.configured && singleCandidates(hub, check).length &&
+          !window.confirm('当前分工仍缺模型，保存后不能直接批改。要仅保存设置吗？取消可返回选择“仅用此模型”。')) {
+        setTab('quick');
+        setSelectedVendor(initialVendor(hub, check));
+        setError('请选择“仅用此模型”，或补齐分工后保存。');
+        return;
+      }
       // Pass hub.enabled faithfully so editing ONLY token/timeout/parallel limits on legacy configs preserves legacy routing (P1-6).
       const saved = await api.saveModelSettings(fields, hub);
       await onSaved();
-      onNotify(saved.error ? `已保存新配置。${saved.error}` : '已加密保存模型连接与路由配置');
+      onNotify(saved.error ? `已保存新配置。${saved.error}` : saved.configured
+        ? '已加密保存模型连接与路由配置' : '已保存设置，模型连接仍需补全。');
       onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -366,6 +382,10 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
 
   const judgeMountedToSelected =
     hub?.preset === 'custom_stages' && hub.stages.judge?.vendor === selectedVendor;
+  const canUseOnly = hub && preview && singleCandidates(hub, preview).includes(selectedVendor);
+  const isOnly = hub && isSingleRoute(hub, selectedVendor);
+  const showShortcut = currentSpec && tab === 'quick' && canUseOnly && !isOnly;
+  const legacyDraft = hub && fields && legacyManualDraft(hub, fields);
 
   return (
     <Modal
@@ -373,16 +393,25 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
       title="AI 模型中心与工序路由"
       subtitle={securityNote}
       widthClass="max-w-4xl"
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose(); }}
       footer={
-        <div className="flex w-full items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs text-slate-500">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-teal-600" />
-            <span>支持按换行或逗号填写同厂商多个 Key 自动轮换并发。</span>
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1 basis-44 text-xs text-slate-600">
+            {error ? <span role="alert" className="break-words text-red-700">{error}</span>
+              : showShortcut ? <span>仅用{currentSpec.short_name}将统一拆题和批改，关闭独立复核。保存后生效。</span>
+              : isOnly && preview?.configured ? <span>拆题和批改均使用{currentSpec?.short_name}，保存后生效。</span>
+              : <span><ShieldCheck className="mr-1 inline h-4 w-4 text-teal-600" />保存不发起模型请求。</span>}
           </div>
-          <div className="flex items-center gap-2.5">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {showShortcut && <button type="button" disabled={saving}
+              className="rounded-lg border border-teal-600 px-2.5 py-1.5 text-sm font-medium text-teal-800"
+              onClick={() => {
+                setError(null);
+                setHub(prev => prev && singleModelRoute(prev, selectedVendor));
+              }}>仅用此模型</button>}
             <button
               type="button"
+              disabled={saving}
               onClick={onClose}
               className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
@@ -400,12 +429,6 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
         </div>
       }
     >
-      {error && (
-        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
-          {error}
-        </div>
-      )}
-
       {!fields || !hub || !preview ? (
         <div className="py-14 text-center text-sm text-slate-400">正在读取本机模型中心配置…</div>
       ) : (
@@ -426,7 +449,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                       preview.configured ? 'bg-teal-600' : 'bg-amber-500'
                     }`}
                   />
-                  {preview.configured ? '当前链路已就绪' : '待补全当前链路所需密钥或模型'}
+                  {preview.configured ? '当前分工已配置' : singleCandidates(hub,preview).length ? '已有连接，请选择实际使用的模型' : '请补全连接并选择读图模型'}
                 </span>
                 {preview.heterogeneous && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
@@ -437,7 +460,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                 {preview.local_only && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
                     <WifiOff className="h-3 w-3" />
-                    纯本机离线推理（零公网请求）
+                    已选本机接口
                   </span>
                 )}
                 {!hub.enabled && (
@@ -446,7 +469,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                   </span>
                 )}
                 <span className="text-xs text-slate-400">
-                  已就绪 {preview.ready_vendors.length} 家厂商
+                  已填连接 {preview.ready_vendors.length} 家
                 </span>
               </div>
 
@@ -482,20 +505,24 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
             </div>
 
             {preview.warnings && preview.warnings.length > 0 && (
-              <div className="mt-2 space-y-1 border-t border-amber-200/70 pt-2">
+              <details open={preview.warnings.length === 1 || preview.configured}
+                className="mt-2 space-y-1 border-t border-amber-200/70 pt-2">
+                <summary className="cursor-pointer text-xs text-amber-900">
+                  {preview.configured ? '模型提醒' : '查看当前分工缺少的配置'}（{preview.warnings.length}）
+                </summary>
                 {preview.warnings.map((w) => (
                   <div key={w} className="flex items-start gap-1.5 text-[11px] text-amber-800">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
                     <span>{w}</span>
                   </div>
                 ))}
-              </div>
+              </details>
             )}
           </div>
 
           {/* Layer Switcher Tabs */}
-          <div className="flex items-center justify-between border-b border-slate-200">
-            <div className="flex gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-200">
+            <div className="flex flex-wrap gap-1">
               <button
                 type="button"
                 onClick={() => setTab('quick')}
@@ -531,9 +558,22 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
           {tab === 'quick' ? (
             <div className="space-y-4">
               {/* Two-column Vendor Directory + Editor */}
-              <div className="grid grid-cols-12 gap-4">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-slate-600">不用百炼也可以接入</span>
+                {['custom','ollama'].filter(id => catalogMap.has(id)).map(id =>
+                  <button type="button" key={id} onClick={() => handleSelectVendor(id)}
+                    className="rounded-md border border-teal-300 bg-teal-50 px-2 py-1 text-teal-900">
+                    {id === 'custom' ? '自定义 OpenAI 兼容' : '本机 Ollama'}
+                  </button>)}
+                {legacyDraft && <button type="button" className="rounded-md border border-teal-300 bg-teal-50 px-2 py-1 text-teal-900"
+                  onClick={() => {
+                    handleSelectVendor('custom');
+                    patchVendor('custom', legacyDraft);
+                  }}>载入旧版手动连接</button>}
+              </div>
+              <div className="grid grid-cols-12 gap-3">
                 {/* Left Vendor List */}
-                <div className="col-span-4 max-h-[395px] space-y-3 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50/60 p-2.5">
+                <div className="col-span-12 max-h-32 space-y-3 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50/60 p-2.5 sm:col-span-4 sm:max-h-[395px]">
                   {CATEGORY_GROUPS.map((group) => {
                     const vendors = (info.provider_catalog || []).filter((v) => v.category === group.key);
                     if (!vendors.length) return null;
@@ -607,7 +647,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
 
                 {/* Right Vendor Detail Panel */}
                 {currentSpec && currentVendorCfg && (
-                  <div className="col-span-8 flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4">
+                  <div className="col-span-12 flex min-w-0 flex-col justify-between rounded-xl border border-slate-200 bg-white p-3 sm:col-span-8">
                     <div className="space-y-3.5">
                       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                         <div>
@@ -617,7 +657,13 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                               {PROTOCOL_LABELS[currentVendorCfg.protocol]}
                             </span>
                           </div>
-                          <p className="mt-1 text-xs text-slate-500">{currentSpec.description}</p>
+                          <p className="mt-1 text-xs text-slate-600">
+                            {currentSpec.id === 'ollama'
+                              ? '先启动本机 Ollama，启用后填写已安装的视觉模型完整 ID（含标签）。只连接回环地址时可免 Key。请确认模型不会转发到云端。'
+                              : currentSpec.category === 'custom' && currentVendorCfg.protocol === 'openai'
+                                ? '填写服务地址、该服务的 Key 和视觉模型 ID。选择“仅用此模型”并保存，无需百炼。'
+                                : currentSpec.description}
+                          </p>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -813,9 +859,16 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                           placeholder={currentSpec.category === 'custom' ? 'https://api.example.com/v1' : currentSpec.default_url}
                           className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs outline-none focus:border-teal-500"
                         />
+                        {keyReset[currentSpec.id] && (
+                          <p role="status" className="mt-1 text-xs text-amber-800">
+                            服务地址已更换，草稿已清空旧密钥。请填写新服务的密钥，或取消以保留原配置。
+                          </p>
+                        )}
                         {currentSpec.category === 'custom' && (
                           <p className="mt-1 text-[11px] text-slate-500">
-                            只填域名时自动补上 {currentVendorCfg.protocol === 'gemini' ? '/v1beta' : '/v1'}。有专用路径时请填写完整接口地址。
+                            {currentVendorCfg.protocol === 'openai'
+                              ? '例如 https://api.example.com/v1，使用 /chat/completions。兼容网关需填写 Key，免密本机服务请选择专用入口。'
+                              : '有专用路径时请填写完整接口地址。'}
                           </p>
                         )}
                       </div>
@@ -931,25 +984,9 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                             {currentDiscoverNote.text}
                           </p>
                         )}
-                        {currentSpec.category === 'custom' && !currentIsTextOnly && currentVendorCfg.model.trim() && (
-                          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                            {hub.enabled && hub.active_vendor === selectedVendor && hub.preset === 'single_direct' ? (
-                              <span className="text-teal-700">单模型直通，拆题和批改均使用此中转站。</span>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={!readySet.has(selectedVendor)}
-                                  onClick={() => setHub((prev) => prev && singleModelRoute(prev, selectedVendor))}
-                                  className="rounded-lg bg-teal-600 px-2.5 py-1.5 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                                >
-                                  仅用此模型
-                                </button>
-                                <span className="text-slate-500">拆题和批改都走此网关，关闭独立复核。保存后生效。</span>
-                              </>
-                            )}
-                          </div>
-                        )}
+                        {currentIsTextOnly && <p className="mt-2 text-xs text-amber-800">
+                          纯文本模型不能读图，无法单独完成拆题和批改。
+                        </p>}
                       </div>
                     </div>
 

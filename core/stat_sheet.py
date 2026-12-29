@@ -212,10 +212,10 @@ def summary_card(c,r,stats,color):
     title='全卷汇总' if title=='全部批次' else title+'汇总'
     while c.font.text_length(title,10)>r.width-12:title=title[:-2]+'…'
     c.text(r.x0+3,r.y0+9,title,10,color)
-    n=len(stats['items'])
-    avg='—' if stats['average'] is None else f'{stats["average"]:.2f}/{n}'
+    n=stats.get('max_score',len(stats['items']))
+    avg='—' if stats['average'] is None else f'{stats["average"]:.2f}/{n:g}'
     c.text(r.x0+3,r.y0+20,f'平均正确率 {percentage(stats["mean_rate"])}    平均分 {avg}',9,color)
-    c.text(r.x0+3,r.y0+30,f'整卷已审核 {stats["complete"]}/{stats["papers"]} 人    分段人数（半对计 ½ 分）',8,color)
+    c.text(r.x0+3,r.y0+30,f'整卷已审核 {stats["complete"]}/{stats["papers"]} 人    正确率分段（半对计 ½ 题）',8,color)
     for i,(key,count) in enumerate(stats['bands']):
         c.text(r.x0+3+(i%4)*(r.width-12)/4,r.y0+41+(i//4)*9,
                f'{band_name(key)}: {count}',8,color)

@@ -33,6 +33,8 @@ from core.print_output import (
     write_print_probe,
 )
 from core.project_stats import ALL_BATCHES, project_statistics
+from core import paper_scores
+from server.paper_scoring import version as paper_score_version
 from core.regrade import reconcile_teacher_transcription, reshape_mark_for_verdict
 from core.review_fast import _reading_text, crop_boxes
 from core.review_journal import db as journal_db, record as record_journal
@@ -116,6 +118,7 @@ def _enrich_row(session, run, row, question, original, planes=None):
         'id': row['id'],
         'page': side,
         'label': (question or {}).get('label') or row['id'],
+        'group': str((question or {}).get('group') or ''),
         'type': (question or {}).get('type') or '',
         'prompt': (question or {}).get('prompt') or '',
         'expected': (question or {}).get('answer') or '',
@@ -139,7 +142,8 @@ def _enrich_row(session, run, row, question, original, planes=None):
         'reading_summary': _reading_text(run, row, original),
         'crop_rect': crop_rect,
         'target_box': target_box,
-        'score': score(row),
+        'score': round(score(row) * paper_scores.points(question), 3),
+        'points': paper_scores.points(question),
         'review_token': _review_token(session, run, saved_row, planes),
     }, planes)
 
@@ -178,6 +182,7 @@ def get_review_state(session):
     with session._lock:
         subs = session.project.get('submissions', [])
         batches = {b['id']: b.get('name', b['id']) for b in session.project.get('batches', [])}
+        classrooms = {b['id']: b.get('classroom') or {} for b in session.project.get('batches', [])}
         qs = {q['id']: q for q in session.project.get('questions', [])}
         sheet_nos = {}
         per_batch = Counter()
@@ -189,6 +194,7 @@ def get_review_state(session):
         run_summaries = []
         issues = []
         views = _paper_views(session)
+        totals = paper_scores.calculate(session.project)
         for run_idx, run in _active_runs(session):
             planes = views.planes(run)
             sub_idx = run['submission']
@@ -200,7 +206,7 @@ def get_review_state(session):
             partial = sum(1 for r in results if r.get('verdict') == 'partial')
             incorrect = sum(1 for r in results if r.get('verdict') == 'incorrect')
             pending = sum(1 for r in results if _pending_review(r, qs.get(r['id'])))
-            total_score = sum(score(r) for r in results)
+            total = totals[sub_idx]
             run_summaries.append({
                 'run_index': run_idx,
                 'run_version': _run_version(session, run, planes),
@@ -209,6 +215,8 @@ def get_review_state(session):
                 'sheet_no': sheet_nos.get(sub_idx, sub_idx + 1),
                 'batch_id': bid,
                 'batch_name': batches.get(bid, '未分批'),
+                'class_id': classrooms.get(bid, {}).get('id') or '',
+                'class_name': classrooms.get(bid, {}).get('name') or '',
                 'name': sub.get('name', f'第 {sub_idx + 1} 份'),
                 'student_name': sub.get('student_name') or '',
                 'mapping': list(sub.get('mapping', [1])),
@@ -217,7 +225,12 @@ def get_review_state(session):
                 'partial': partial,
                 'incorrect': incorrect,
                 'pending': pending,
-                'score': round(total_score, 2),
+                'score': total['score'],
+                'max_score': total['max_score'],
+                'score_text': total['text'],
+                'score_pending': not total['complete'],
+                'rank_pending': total['rank_pending'],
+                'paper_stamp': total['stamp'],
             })
             for row in sorted(results, key=lambda r: r.get('page', 1)):
                 if _pending_review(row, qs.get(row['id'])):
@@ -235,6 +248,8 @@ def get_review_state(session):
             'runs': run_summaries,
             'issues': issues,
             'total_issues': len(issues),
+            'paper_score': paper_scores.settings(session.project),
+            'paper_score_version': paper_score_version(session),
             'working': bool(getattr(session, '_active_project_tasks', ())),
             'marks': session.mark_options,
             'journal': _journal_summary(session),
@@ -275,6 +290,16 @@ def _invalidate_review_print(session, run, row):
     subs = session.project.get('submissions', ())
     sub_bid = subs[sub_idx].get('batch_id') if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs) else None
     if sub_bid and row.get('page') is not None:
+        config = paper_scores.settings(session.project)
+        if config['enabled']:
+            ranking = config['mode'] == 'grade' and config['metric'] == 'rank'
+            affected = {sub_bid}
+            if ranking:
+                rooms = {b['id']: (b.get('classroom') or {}).get('id') for b in session.project.get('batches', [])}
+                if rooms.get(sub_bid):
+                    affected.update(k for k, room in rooms.items() if room == rooms[sub_bid])
+            invalidate_print_jobs(session.project, faces={1}, batch_ids=affected, revision=run.get('revision'),
+                                  reason='卷面成绩可能变化，请重新导出')
         invalidate_print_jobs(
             session.project, faces={int(row['page'])}, batch_ids={sub_bid},
             revision=run.get('revision'), reason='教师复核已修改批注或判分，需重新打印',
@@ -502,14 +527,26 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 row.pop('auto_approved', None)
 
         action = str(payload.get('action') or row.get('verdict') or 'edit')
+        # 先把复核样本 ID 与判分一起保存。保存冲突时不能让一次“采用”留在
+        # 内存或成为历史中的成功事件，随后又被其他操作写回项目。
+        row['review_sample'] = row.get('review_sample') or uuid.uuid4().hex
         saved_row.clear()
         saved_row.update(row)
         row = saved_row
+        current_jobs = [(job, job.copy()) for job in session.project.get('print_jobs', []) if not job.get('stale')]
+        try:
+            if any(row.get(k) != before.get(k) for k in ('verdict', 'is_blank', 'mark_box', 'manual_mark', 'transcription',
+                                                          'position_pending', 'geometry_review')):
+                _invalidate_review_print(session, run, row)
+            _checkpoint(session)
+        except Exception:
+            row.clear()
+            row.update(before)
+            for job, original in current_jobs:
+                job.clear()
+                job.update(original)
+            raise
         record_journal(session, run, [row], action=action, before=before)
-        if any(row.get(k) != before.get(k) for k in ('verdict', 'is_blank', 'mark_box', 'manual_mark', 'transcription',
-                                                      'position_pending', 'geometry_review')):
-            _invalidate_review_print(session, run, row)
-        _checkpoint(session)
         detail = get_review_run(session, run_index)
         return {
             'before': dict(before, _after_token=_review_token(session, run, row)),
@@ -679,6 +716,7 @@ def get_print_state(session, batch_id: str | None = None):
                     'pending': raw_stats['pending'],
                     'average': round(raw_stats['average'], 2) if raw_stats['average'] is not None else None,
                     'mean_rate': raw_stats['mean_rate'],
+                    'max_score': raw_stats['max_score'],
                     'bands': raw_stats['bands'],
                     'items': [
                         {
@@ -699,9 +737,20 @@ def get_print_state(session, batch_id: str | None = None):
             except ValueError:
                 stats = None
 
-        jobs = [j for j in session.project.get('print_jobs', []) if not chosen_id or j.get('batch_id') == chosen_id]
+        jobs = [j for j in session.project.get('print_jobs', []) if not chosen_id or j.get('batch_id') == chosen_id][-12:]
+        expired = paper_scores.outdated_jobs(session.project, jobs)
+        if expired:
+            jobs = [dict(j,stale=True,stale_reason=paper_scores.CHANGED) if j.get('id') in expired else j for j in jobs]
+        score_config = paper_scores.settings(session.project)
+        pending_stamps = 0
+        if chosen_id and score_config['enabled']:
+            scores = paper_scores.stamps(session.project)
+            pending_stamps = sum(i not in scores for i,s in enumerate(session.project['submissions'])
+                                 if s.get('batch_id') == chosen_id and not s.get('excluded') and not s.get('teacher_scored'))
         return {
             'batch_id': chosen_id,
+            'score_mode': score_config['mode'] if score_config['enabled'] else '',
+            'pending_stamps': pending_stamps,
             'batches': [{'id': b['id'], 'name': b.get('name', b['id']), 'duplex': bool(b.get('duplex')), 'classroom': b.get('classroom')} for b in batches],
             'paper': list(paper),
             'inset_mm': inset(paper[1]),
@@ -715,7 +764,7 @@ def get_print_state(session, batch_id: str | None = None):
             'position_confirmed': print_position_confirmed(printer_name, paper) if printer_name else False,
             'faces': faces,
             'stats': stats,
-            'jobs': jobs[-12:][::-1],
+            'jobs': jobs[::-1],
         }
 
 
@@ -746,6 +795,7 @@ def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = T
             paper = list(project.get('settings', {}).get('paper') or session.equipment['paper'])
             marks = mark_options(session.mark_options)
             selected = {item['index'] for item in sheets(project, batch_id, numbers)}
+            score_stamps = paper_scores.stamps(project) if annotated else {}
             # 原纸编号依赖未筛选的顺序。只复制选中页和批注，不复制全校作业、缓存及调用记录。
             subs = []
             for index, sub in enumerate(project['submissions']):
@@ -780,7 +830,7 @@ def run_export_digital(session, *, batch_id: str, path: str, annotated: bool = T
         with TemporaryDirectory(dir=target.parent, prefix='.gradedesk-') as folder:
             staged = Path(folder) / 'output.pdf'
             export_digital_pdf(snapshot, batch_id, paper, staged, marks=marks, progress=progress,
-                               annotated=annotated, numbers=numbers)
+                               annotated=annotated, numbers=numbers, paper_stamps=score_stamps)
             with session._lock:
                 check_source()
                 if cancel.is_set():
@@ -886,6 +936,7 @@ def run_face_pdf(session, *, batch_id: str, side: int, action: str, folder: str 
             'numbers': numbers.strip(),
             'compensated': invert,
             'paper_ids': [item['paper_id'] for item in plan],
+            **paper_scores.job_fields(plan),
             'path': str(path),
             'order': manifest,
             'status': '已提交打印' if action == 'print' else '已导出未确认打印',
@@ -980,6 +1031,7 @@ def run_duplex_pdf(session, *, batch_id: str, action: str, folder: str | None = 
             'mode': mode,
             'numbers': numbers.strip(),
             'paper_ids': [item['paper_id'] for item in front_plan],
+            **paper_scores.job_fields(front_plan),
             'path': str(path),
             'order': manifest,
             'status': '已提交打印' if action == 'print' else '已导出未确认打印',
@@ -1002,6 +1054,9 @@ def confirm_print_job(session, job_id: str):
         job = next((j for j in session.project.get('print_jobs', []) if j.get('id') == job_id), None)
         if job is None:
             raise FileNotFoundError('找不到对应的打印任务记录。')
+        if job_id in paper_scores.outdated_jobs(session.project, [job]):
+            job.update(stale=True, stale_reason=paper_scores.CHANGED)
+            _checkpoint(session)
         if job.get('stale'):
             raise ValueError(f"该打印记录已过期（{job.get('stale_reason') or '判分或批注已变更'}），请重新导出或打印后再确认完成。")
         if job.get('revision') != session.project.get('revision', 0):

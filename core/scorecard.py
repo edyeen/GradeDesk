@@ -4,6 +4,7 @@ import os,re
 import fitz
 from core.batching import latest_runs
 from core.marks import score
+from core.paper_scores import maximum, weighted
 from core.classrooms import ordered_students
 from core.project_stats import check_batch_class,confirmed_student_id,score_issue
 
@@ -34,7 +35,7 @@ def collect(project,batch,room):
         if sid and sid in used:raise ValueError('同一名学生有多张卷，请先核对名单。')
         if sid in roster:used.add(sid)
         else:anonymous+=1
-        rows.append((sum(pts),i,roster.get(sid,f'卷{i:03}'),pts))
+        rows.append((weighted(qs,pts),i,roster.get(sid,f'卷{i:03}'),pts))
     if not rows or not qs:raise ValueError('没有可统计的作业。')
     rows.sort(key=lambda r:-r[0])
     missing=set(batch.get('absent_student_ids',[]))
@@ -83,7 +84,7 @@ def render(project,batch,room,paper,title=None):
         if v==.5:line(x,y-z*.5,x+z*.5,y,.15,1)
     rect(L,19,3,17,.16)
     txt(L+10,27,room['name'].removesuffix('班')+' 班   '+title+' 作业成绩单',14,True,0,(R-L)*.48)
-    txt(R,28,f'{len(rows)} 份   /   满分 {len(rates)} 分   /   平均 {sum(r[0] for r in rows)/len(rows):.2f} 分',9,True,1,(R-L)*.48)
+    txt(R,28,f'{len(rows)} 份   /   满分 {maximum(project["questions"]):g} 分   /   平均 {sum(r[0] for r in rows)/len(rows):.2f} 分',9,True,1,(R-L)*.48)
     txt(L,49,'按总分从高到低排列，同分按原卷顺序排列',8,False,0,(R-L)*.53)
     for i,(v,t) in enumerate([(1,'正确'),(.5,'半对'),(0,'错误')]):
         x=R-(3-i)*min(50,(R-L)*.14)
@@ -108,7 +109,7 @@ def render(project,batch,room,paper,title=None):
     for m,(total,i,name,pts) in enumerate(rows):
         y=106+(m+.5)*h
         txt(L+23,y,name,min(h*.7,8.5),limit=45)
-        txt(L+63,y,f'{total:g}',min(h*.7,9),True)
+        txt(L+63,y,f'{total:g}',min(h*.7,9),True,limit=31)
         for j,v in enumerate(pts):cell(X+(j+.5)*W,y,v)
         if (m+1)%5==0:line(L,y+h/2,R,y+h/2,.62,.4)
     end=106+len(rows)*h

@@ -42,6 +42,15 @@ class BatchQuestions(unittest.TestCase):
             self.p['runs'].append(dict(submission=index, revision=0, coordinate_space='template', results=rows))
         self.token = get_questions_state(self.session)['layout_token']
 
+    def test_view_legacy_questions_does_not_stamp_an_id_or_break_edit_token(self):
+        self.p.pop('project_id',None)
+        token = get_questions_state(self.session)['layout_token']
+        self.assertNotIn('project_id',self.p)
+        self.p['project_id'] = 'generated-on-save'
+        self.assertEqual(get_questions_state(self.session)['layout_token'],token)
+        self.p['questions'][0]['label'] = '重新编号'
+        self.assertNotEqual(get_questions_state(self.session)['layout_token'],token)
+
     def edit(self, **extra):
         payload = dict(layout_token=self.token, action='move', ids=['a', 'b'], dx=.02, dy=-.01, page=1)
         result = edit_question_batch(self.session, {**payload, **extra})
@@ -69,6 +78,55 @@ class BatchQuestions(unittest.TestCase):
         self.assertTrue(approved(restored))
         with self.assertRaises(ValueError):
             self.edit(action='undo', undo_id=undo_id)
+
+    def test_single_write_handle_syncs_across_batches_and_preserves_manual_marks(self):
+        self.grade()
+        original = deepcopy(self.p['questions'])
+        old_rows = deepcopy(self.p['runs'])
+        with patch.object(self.session,'checkpoint',wraps=self.session.checkpoint) as save:
+            undo = self.edit(action='adjust', ids=['a'], field='write_box',
+                             box=[.2,.1,.72,.26],sync_marks_only=True)
+            save.assert_called_once()
+        saved = load_project(self.session.path)
+        self.assertEqual(saved['questions'][0]['number_bbox'],original[0]['number_bbox'])
+        self.assertEqual(saved['questions'][0]['write_box'],[.2,.1,.72,.26])
+        self.assertEqual(saved['questions'][1:],original[1:])
+        for run,before in zip(saved['runs'],old_rows):
+            row = run['results'][0]
+            self.assertEqual(row['mark_box'],before['results'][0]['mark_box'])
+            self.assertTrue(row['teacher_verdict'] and row['reviewed'] and row['manual_mark'])
+            self.assertEqual(row['verdict'],'incorrect')
+            self.assertEqual(row['region_version'],1)
+        self.edit(action='undo',undo_id=undo)
+        self.assertEqual(self.p['questions'],original)
+        self.assertEqual(self.p['runs'],old_rows)
+
+    def test_number_only_move_and_omr_resize_follow_current_layout(self):
+        self.p['blank'][0]['student_card_template'] = True
+        before = deepcopy(self.p['questions'][0])
+        self.edit(action='adjust',ids=['a'],field='number_bbox',box=[.06,.1,.11,.15])
+        updated = self.p['questions'][0]
+        for key in ('answer','confirmed','write_box','read_region'):
+            self.assertEqual(updated[key],before[key])
+        self.assertTrue(updated['card_number_pending'])
+        self.assertTrue(updated['card_layout_edited'])
+        self.edit(action='adjust',ids=['b'],field='write_box',box=[.2,.3,.8,.5])
+        saved = load_project(self.session.path)['questions'][1]
+        self.assertEqual(saved['omr_boxes'],[[.2,.3,.35,.5],[.65,.3,.8,.5]])
+        self.assertEqual(saved['bbox'],saved['write_box'])
+        self.assertNotIn('teacher_fill_levels',saved)
+
+    def test_single_box_rejects_invalid_or_stale_input_and_rolls_back_failed_save(self):
+        self.grade()
+        original = deepcopy(self.p)
+        request = dict(action='adjust',ids=['a'],field='write_box',box=[.2,.1,.8,.3],sync_marks_only=True)
+        for override in [dict(ids=['a','b']),dict(field='answer'),dict(sync_marks_only=False),
+                         dict(box=[.2,.3,1.2,.6]),dict(box=[0,0,0,.1]),dict(layout_token='old')]:
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.edit(**{**request,**override})
+        with patch.object(self.session,'checkpoint',side_effect=OSError('write failed')),self.assertRaises(OSError):
+            self.edit(**request)
+        self.assertEqual(self.p,original)
 
     def test_delete_requires_confirmation_preserves_order_and_can_undo(self):
         original = deepcopy(self.p['questions'])

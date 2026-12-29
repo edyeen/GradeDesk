@@ -7,7 +7,7 @@ once, by the existing verified print registration, directly into that frame.
 from math import isfinite
 
 
-def measurement(pixels,paper,dpi=None):
+def measurement(pixels,paper,dpi=None,*,canvas_mm=None):
     width,height=pixels
     dims=[float(x) for x in paper]
     if not all(isfinite(x) and x>0 for x in dims) or len(dims)!=2:
@@ -17,7 +17,11 @@ def measurement(pixels,paper,dpi=None):
     # only if both axes independently reproduce the specified physical size.
     if isinstance(dpi,(tuple,list)) and len(dpi)==2 and 180<=dpi[0]<=600.5 and abs(dpi[0]-dpi[1])<1:
         candidate=round(dpi[0])
-        if all(abs(px*25.4/candidate-mm)<=min(8,.035*mm) for px,mm in zip(pixels,dims)):
+        # 汉王可能把小纸放在更大的固定画布中。只接受两轴都精确对应画布的
+        # 分辨率，之后仍用实际纸型定策略，不能将整张画布标为已裁好。
+        measured_canvas=(canvas_mm is not None and len(canvas_mm)==2 and
+                         all(abs(px-mm*candidate/25.4)<4 for px,mm in zip(pixels,canvas_mm)))
+        if measured_canvas or all(abs(px*25.4/candidate-mm)<=min(8,.035*mm) for px,mm in zip(pixels,dims)):
             resolution=candidate
     mm=[round(px*25.4/resolution,2) for px in pixels]
     errors=[abs(actual-expected) for actual,expected in zip(mm,dims)]

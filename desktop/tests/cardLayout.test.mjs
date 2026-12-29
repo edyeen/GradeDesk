@@ -10,6 +10,19 @@ const changes = ['number', 'box', 'add'].map((kind, i) => ({
 }));
 const proposal = { proposal_id: 'proposal', changes, skipped_count: 1 };
 
+test('整面比对只允许选择未锁定的建议，校验原框坐标，保留项不能伪造采纳', () => {
+  const locked = { ...changes[0], locked: '已确认', old_write_box: changes[0].write_box };
+  const keep = { ...changes[1], kind: 'keep' };
+  const diff = { ...proposal, changes: [locked,keep,changes[2]] };
+  assert.equal(validProposal(diff, 2), true);
+  assert.equal(layoutSelection('t',diff,new Set([locked.id])), null);
+  assert.equal(layoutSelection('t',diff,new Set([keep.id,changes[2].id])), null);
+  assert.deepEqual(layoutSelection('t',diff,new Set([changes[2].id])).ids,[changes[2].id]);
+  for (const patch of [{ old_write_box: [] }, { old_number_bbox: [-1,0,1,1] }, { old_omr_boxes: [[0,1,1,1]] }]) {
+    assert.equal(validProposal({ ...diff, changes: [{ ...locked, ...patch }] },2), false);
+  }
+});
+
 test('补定位不依赖题数、自动重定位权限或试题，整卡已确认、已批、操作中和缺凭据禁用', () => {
   assert.equal(canStartLayout('token', false, 0, false), true);
   for (const args of [['',false,0,false], ['t',undefined,0,false], ['t',true,0,false], ['t',false,1,false], ['t',false,0,true]]) {

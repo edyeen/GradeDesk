@@ -23,12 +23,14 @@ export function validProposal(proposal: CardLayoutProposal, pages: number) {
   return !!proposal.proposal_id && Array.isArray(proposal.changes) &&
     new Set(proposal.changes.map(c => c.id)).size === proposal.changes.length &&
     proposal.changes.every(c => c.id && Number.isInteger(c.page) && c.page >= 1 && c.page <= pages &&
-      ['number', 'box', 'add'].includes(c.kind) && validBox(c.write_box) &&
+      ['number', 'box', 'add', 'keep'].includes(c.kind) && validBox(c.write_box) &&
+      (!c.old_write_box || validBox(c.old_write_box)) && (!c.old_number_bbox || validBox(c.old_number_bbox)) &&
+      (!c.old_omr_boxes || c.old_omr_boxes.every(validBox)) &&
       (!c.number_bbox || validBox(c.number_bbox)) && (!c.omr_boxes || c.omr_boxes.every(validBox)));
 }
 
 export function layoutSelection(token: string, proposal: CardLayoutProposal, selected: Set<string>) {
-  const ids = proposal.changes.filter(c => selected.has(c.id)).map(c => c.id);
+  const ids = proposal.changes.filter(c => !c.locked && c.kind !== 'keep' && selected.has(c.id)).map(c => c.id);
   if (!token || !proposal.proposal_id || !ids.length || ids.length !== selected.size) return null;
   return { layout_token: token, proposal_id: proposal.proposal_id, ids };
 }

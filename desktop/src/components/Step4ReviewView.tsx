@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api, reviewMediaUrl } from '../api';
+import { questionTitle } from '../cardNumbers';
 import { dragOrigin, dragPatch, hasMultipleMarks, hitMark, multiMarkNotice, translateMark } from '../markDrag';
 import type {
   BackendConfig,
@@ -29,8 +30,12 @@ import type {
   WorkspaceState,
 } from '../types';
 import { Modal } from './Modal';
+import { PaperScoreEditor, ScorePin } from './PaperScoreEditor';
 import { fastFocusAfterSave, issueKey, markStatus, placementBox, previewCrop } from '../reviewMarks';
 import { MarkStyleEditor } from './MarkStyleEditor';
+import { reviewClassScope } from '../reviewClasses';
+import { StudentAiReview } from './StudentAiReview';
+import type { Target } from '../studentAiReview';
 
 interface Step4ReviewViewProps {
   activeBatchId: string;
@@ -85,7 +90,16 @@ export function Step4ReviewView({
 }: Step4ReviewViewProps) {
   const [review, setReview] = useState<ReviewState | null>(null);
   const [mode, setMode] = useState<'whole' | 'fast'>('whole');
-  const [runIndex, setRunIndex] = useState<number | null>(null);
+  const [classKey, setClassKey] = useState('');
+  const [runChoice, setRunIndex] = useState<number | null>(null);
+  const scope = useMemo(() => reviewClassScope(review, classKey, activeBatchId, state.working_class_id),
+    [review, classKey, activeBatchId, state.working_class_id]);
+  const { runs, byRun } = scope;
+  const runIndex = runChoice !== null && byRun.has(runChoice) ? runChoice : scope.first?.run_index ?? null;
+  useEffect(() => {
+    if (scope.key) setClassKey(scope.key);
+    setRunIndex(runIndex);
+  }, [scope.key, runIndex]);
   const [loadedRun, setRunDetail] = useState<ReviewRunDetail | null>(null);
   const [side, setSide] = useState(1);
   const [selectedQid, setSelectedQid] = useState('');
@@ -93,6 +107,10 @@ export function Step4ReviewView({
   const [fastFocus, setFastFocus] = useState('');
   const fastToken = useRef<string | undefined>(undefined);
   const [stylesOpen, setStylesOpen] = useState(false);
+  const [scoring, setScoring] = useState(false);
+  useEffect(() => setScoring(false), [state.project.id]);
+  const [aiTarget, setAiTarget] = useState<Target | null>(null);
+  useEffect(() => setAiTarget(null), [state.project.id, state.project.revision]);
   const [imageReady, setImageReady] = useState(false);
   const editing = useRef(false);
   const requestId = useRef(0);
@@ -101,11 +119,12 @@ export function Step4ReviewView({
   const [zoom, setZoom] = useState(1);
   const [placeMode, setPlaceMode] = useState(false);
   const [imgVersion] = useState(() => Date.now());
-  const runVersion = review?.runs.find(r => r.run_index === runIndex)?.run_version;
+  const runVersion = byRun.get(runIndex ?? -1)?.run_version;
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}:${refresh}`;
 
   const [transDraft, setTransDraft] = useState('');
-  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [undoHistory, setUndoStack] = useState<UndoEntry[]>([]);
+  const undoStack = useMemo(() => undoHistory.filter(entry => byRun.has(entry.runIndex)), [undoHistory, byRun]);
   const [journalOpen, setJournalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -129,16 +148,10 @@ export function Step4ReviewView({
       const res = await api.getReviewState();
       if (request !== requestId.current) return;
       setReview(res);
-      setRunIndex((prev) => {
-        if (prev !== null && res.runs.some((r) => r.run_index === prev)) return prev;
-        const chosen=res.runs.filter(r=>r.batch_id===activeBatchId);
-        const firstWithIssues = chosen.find(r=>r.pending>0) ?? chosen[0] ?? res.runs.find((r) => r.pending > 0);
-        return firstWithIssues?.run_index ?? res.runs[0]?.run_index ?? null;
-      });
     } catch (e) {
       if (request === requestId.current) setError((e as Error).message);
     }
-  }, [activeBatchId]);
+  }, []);
 
   useEffect(() => {
     void loadState();
@@ -194,15 +207,31 @@ export function Step4ReviewView({
     if (selectedItem && runDetail?.sides.includes(selectedItem.page)) setSide(selectedItem.page);
   }, [selectedItem, runDetail]);
 
-  const runs = review?.runs ?? [];
-  const byRun = new Map(runs.map(r => [r.run_index, r]));
-  const batchNames = new Map(runs.map(r => [r.batch_id, r.batch_name]));
-  const activeBatch = (mode === 'fast' ? batch : null) ?? byRun.get(runIndex ?? -1)?.batch_id ?? '*';
-  useEffect(()=>{ if (activeBatch !== '*') setActiveBatchId(activeBatch); },[activeBatch,setActiveBatchId]);
-  const issues = (review?.issues ?? []).filter(it => activeBatch === '*' || byRun.get(it.run_index)?.batch_id === activeBatch);
+  const { batchNames } = scope;
+  const activeBatch = mode === 'fast' && batch !== null && batchNames.has(batch) ? batch : '*';
+  const issues = scope.issues.filter(it => activeBatch === '*' || byRun.get(it.run_index)?.batch_id === activeBatch);
   const checkPaper = runs.filter(r => r.paper_warning && (activeBatch === '*' || r.batch_id === activeBatch));
   const fastIdx = Math.max(0, issues.findIndex(it => issueKey(it) === fastFocus));
   const currentFastIssue = issues[fastIdx];
+  const displayedRun = byRun.get((mode === 'fast' ? currentFastIssue?.run_index : null) ?? runIndex ?? -1);
+  const aiItem = mode === 'fast' ? currentFastIssue : selectedItem;
+  useEffect(() => {
+    if (displayedRun) setActiveBatchId(displayedRun.batch_id);
+  }, [displayedRun, setActiveBatchId]);
+
+  function switchClass(key: string) {
+    const first = reviewClassScope(review, key, '', '').first;
+    setClassKey(key);
+    setRunIndex(first?.run_index ?? null);
+    setRunDetail(null);
+    setSelectedQid('');
+    setSide(1);
+    setBatch(null);
+    setFastFocus('');
+    setDragState(null);
+    setPlaceMode(false);
+    setError(null);
+  }
   useLayoutEffect(() => {
     fastToken.current = mode === 'fast' ? currentFastIssue?.review_token : undefined;
     return () => { fastToken.current = undefined; };
@@ -252,6 +281,7 @@ export function Step4ReviewView({
           }
           if (focus !== issueKey(currentFastIssue)) fastToken.current = undefined;
           setFastFocus(focus);
+          if (!nextFastIssue) setRunIndex(targetRunIdx);
         }
         setUndoStack((stack) => [...stack.slice(-39), { runIndex: targetRunIdx, questionId: qid, before: res.before }]);
         setReview(res.review);
@@ -284,7 +314,7 @@ export function Step4ReviewView({
     setError(null);
     try {
       const res = await api.restoreReviewItem(last.runIndex, last.questionId, last.before);
-      setUndoStack((stack) => stack.slice(0, -1));
+      setUndoStack((stack) => stack.filter(entry => entry !== last));
       setReview(res.review);
       setRunIndex(last.runIndex);
       setRunDetail(res.run);
@@ -421,7 +451,7 @@ export function Step4ReviewView({
     try {
       const res = await api.adjustBatchOffset(runDetail.batch_id, side, dx, dy);
       setRunDetail((prev) =>
-        prev ? { ...prev, offsets: { ...prev.offsets, [String(side)]: res.offset } } : prev,
+        prev?.batch_id === runDetail.batch_id ? { ...prev, offsets: { ...prev.offsets, [String(side)]: res.offset } } : prev,
       );
       onStateChange(res.state);
       onNotify(`本面套印偏移已调至 X ${res.offset[0]} mm, Y ${res.offset[1]} mm`);
@@ -431,6 +461,21 @@ export function Step4ReviewView({
   }
 
   const currentRunIdxInList = runs.findIndex((r) => r.run_index === runIndex);
+  const textDraft = mode === 'whole' && !!selectedItem && transDraft !== selectedItem.transcription;
+
+  async function movePaperScore(position: [number,number]) {
+    if (!review || working || saving || editing.current || textDraft) return;
+    editing.current = true; setSaving(true); setError(null);
+    try {
+      await api.movePaperScore(review.paper_score_version, position);
+      setReview(await api.getReviewState());
+      onNotify('成绩位置已同步到本作业的全部试卷。');
+    } catch(e) {
+      setError((e as Error).message);
+    } finally {
+      editing.current = false; setSaving(false);
+    }
+  }
 
 
   return (
@@ -439,6 +484,14 @@ export function Step4ReviewView({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="text-base font-bold text-slate-900">4 · 核对疑点与批注</h1>
+          {scope.options.length > 0 && <label className="flex items-center gap-1 text-xs text-slate-600">
+            班级
+            <select aria-label="复核班级" value={scope.key} disabled={saving || !!dragState}
+              className="max-w-48 rounded-lg border border-teal-300 bg-teal-50 px-2 py-1 font-medium text-teal-900"
+              onChange={e => switchClass(e.target.value)}>
+              {scope.options.map(c => <option key={c.key} value={c.key}>{c.label} · {c.count} 份 · 疑点 {c.pending}</option>)}
+            </select>
+          </label>}
 
           <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
             <button
@@ -461,7 +514,7 @@ export function Step4ReviewView({
             <button
               type="button"
               disabled={saving} onClick={() => {
-                if (mode !== 'fast') setBatch(byRun.get(runIndex ?? -1)?.batch_id ?? null);
+                if (mode !== 'fast') setBatch(null);
                 setPlaceMode(false);
                 setMode('fast');
               }}
@@ -477,8 +530,13 @@ export function Step4ReviewView({
           {mode === 'fast' && batchNames.size > 1 && (
             <select aria-label="快刷批次" value={activeBatch} disabled={saving}
               className="max-w-52 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs"
-              onChange={e => { setBatch(e.target.value); setFastFocus(''); }}>
-              <option value="*">全部批次（{review?.total_issues}）</option>
+              onChange={e => {
+                setBatch(e.target.value);
+                setFastFocus('');
+                const first = runs.find(r => r.batch_id === e.target.value);
+                if (first) setRunIndex(first.run_index);
+              }}>
+              <option value="*">本班全部批次（{scope.issues.length}）</option>
               {Array.from(batchNames, ([id, name]) => <option key={id} value={id}>{name}</option>)}
             </select>
           )}
@@ -493,13 +551,14 @@ export function Step4ReviewView({
                 <ChevronLeft className="h-4 w-4" />
               </button>
               <select
+                aria-label="本班学生卷"
                 value={runIndex ?? ''}
                 disabled={saving} onChange={(e) => setRunIndex(Number(e.target.value))}
                 className="max-w-[230px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 outline-none focus:border-teal-500"
               >
                 {runs.map((r) => (
                   <option key={r.run_index} value={r.run_index}>
-                    {r.batch_name} · {String(r.sheet_no).padStart(3, '0')} · {r.student_name || r.name}（{r.score}/{r.total}，疑点 {r.pending}）
+                    {batchNames.get(r.batch_id)} · {String(r.sheet_no).padStart(3, '0')} · {r.student_name || r.name}（{r.score_pending?'暂计':''}{r.score}/{r.max_score}，疑点 {r.pending}）
                   </option>
                 ))}
               </select>
@@ -516,6 +575,24 @@ export function Step4ReviewView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled={saving || !!dragState || !!working || textDraft || !displayedRun}
+            title={textDraft ? '请先保存转录' : '设置分值、分数或等级，拖动成绩可调整打印位置'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-xs font-medium text-teal-800 disabled:opacity-50"
+            onClick={()=>setScoring(true)}>
+            卷面打分
+            {displayedRun && <span className="font-semibold text-red-700">
+              {displayedRun.score_pending?'暂计 ':''}{displayedRun.score}/{displayedRun.max_score}
+              {review?.paper_score.mode==='grade' && (displayedRun.score_text ? ' · '+displayedRun.score_text : displayedRun.rank_pending ? ' · 待排名' : '')}
+            </span>}
+          </button>
+          <button type="button" disabled={saving || !!dragState || !!working || !aiItem || !displayedRun ||
+              (mode === 'whole' && transDraft !== aiItem.transcription)}
+            title={working ? '请等批改结束' : '可重判本题、本卷或当前批次。请先选题并保存转录修改。'}
+            className="rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-xs font-medium text-teal-800 disabled:opacity-50"
+            onClick={() => aiItem && displayedRun && setAiTarget({
+              run_index: displayedRun.run_index, question_id: aiItem.id, review_token: aiItem.review_token,
+              batch: batchNames.get(displayedRun.batch_id) || '未分批', sheet: displayedRun.sheet_no, label: questionTitle(aiItem),
+            })}>AI 重判</button>
           <button type="button" disabled={saving || !!dragState || (mode === 'whole' && !!selectedItem && transDraft !== selectedItem.transcription)}
             title="如有转录修改，请先保存"
             onClick={() => setStylesOpen(true)}
@@ -563,7 +640,7 @@ export function Step4ReviewView({
 
       {checkPaper.length > 0 && <details className="max-h-32 shrink-0 overflow-auto border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
         <summary className="cursor-pointer">套印前需核对 {checkPaper.length} 张原纸 · 查看编号</summary>
-        {checkPaper.map(r => <p className="mt-1" key={r.run_index}>{r.batch_name} · {String(r.sheet_no).padStart(3,'0')} · {r.paper_warning}</p>)}
+        {checkPaper.map(r => <p className="mt-1" key={r.run_index}>{batchNames.get(r.batch_id)} · {String(r.sheet_no).padStart(3,'0')} · {r.paper_warning}</p>)}
       </details>}
 
       {runs.length === 0 ? (
@@ -588,7 +665,7 @@ export function Step4ReviewView({
                 <Check className="h-7 w-7" />
               </div>
               <h2 className="text-lg font-bold text-slate-900">{working ? '当前结果已核对，正在等待后续试卷' : '所选批次暂无待核对疑点'}</h2>
-              <p className="text-sm text-slate-500">{working ? '新疑点会自动加入。' : review?.total_issues ? '其他批次仍有疑点，请在上方切换批次。' : '可以切回整卷抽查，或进入第 5 步导出 PDF。'}</p>
+              <p className="text-sm text-slate-500">{working ? '新疑点会自动加入。' : scope.issues.length ? '本班其他批次仍有疑点，请在上方切换批次。' : '可以切回整卷抽查，或进入第 5 步导出 PDF。'}</p>
               <div className="mt-2 flex gap-2.5">
                 <button
                   type="button"
@@ -613,7 +690,7 @@ export function Step4ReviewView({
               <div className="col-span-7 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
                 <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-xs">
                   <span className="line-clamp-2 break-all font-semibold text-slate-800">
-                    {byRun.get(currentFastIssue.run_index)?.batch_name} · 原纸 {String(currentFastIssue.sheet_no).padStart(3, '0')} · {currentFastIssue.student_name || currentFastIssue.paper_name} · {currentFastIssue.label}（第 {currentFastIssue.page} 面）
+                    {displayedRun && batchNames.get(displayedRun.batch_id)} · 原纸 {String(currentFastIssue.sheet_no).padStart(3, '0')} · {currentFastIssue.student_name || currentFastIssue.paper_name} · {questionTitle(currentFastIssue)}（第 {currentFastIssue.page} 面）
                   </span>
                   <button
                     type="button"
@@ -807,7 +884,7 @@ export function Step4ReviewView({
                     }`}
                   >
                     <div className="min-w-0 pr-2">
-                      <div className="truncate font-semibold text-slate-900">{it.label}</div>
+                      <div className="truncate font-semibold text-slate-900" title={questionTitle(it)}>{questionTitle(it)}</div>
                       <div className="mt-0.5 truncate text-[11px] text-slate-500">
                         {it.is_blank ? '未作答' : it.transcription || '—'}
                       </div>
@@ -918,6 +995,10 @@ export function Step4ReviewView({
                         return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid, state.marks.hide_correct)}</g>;
                       })}
                     </svg>
+                    {side===1 && displayedRun?.paper_stamp && imageReady &&
+                      <ScorePin key={displayedRun.run_index} stamp={displayedRun.paper_stamp}
+                        disabled={saving || !!working || !!dragState || placeMode || textDraft}
+                        onMove={position=>void movePaperScore(position)}/>}
                   </div>
                 </div>
               )}
@@ -933,8 +1014,8 @@ export function Step4ReviewView({
             ) : (
               <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-bold text-slate-900">{selectedItem.label}</span>
-                  <span className="text-xs text-slate-400">得分：{selectedItem.score}</span>
+                  <span className="break-words text-sm font-bold text-slate-900">{questionTitle(selectedItem)}</span>
+                  <span className="text-xs text-slate-500">得分 {selectedItem.score}/{selectedItem.points}</span>
                 </div>
 
                 <div className="rounded-xl bg-teal-50/70 p-3 text-xs">
@@ -1063,6 +1144,29 @@ export function Step4ReviewView({
         </div>
       )}
 
+      {aiTarget && <StudentAiReview target={aiTarget}
+        onClose={() => { setAiTarget(null); setRefresh(n => n + 1); }}
+        onApplied={res => {
+          requestId.current += 1;
+          setUndoStack(stack => [...stack.slice(-39), {
+            runIndex: res.run.run_index, questionId: String(res.before.id), before: res.before,
+          }]);
+          setReview(res.review);
+          if (res.run.run_index === runIndex) setRunDetail(res.run);
+          if (res.run.run_index === aiTarget.run_index) {
+            const anchor = res.run.items.find(item => item.id === aiTarget.question_id);
+            if (anchor) setAiTarget({ ...aiTarget, review_token: anchor.review_token });
+          }
+          onStateChange(res.state);
+        }} />}
+      {scoring && <PaperScoreEditor initial="rule" onClose={()=>setScoring(false)}
+        preview={displayedRun && reviewMediaUrl(backend, displayedRun.run_index, 1, mediaVer + ':' + displayedRun.run_version)}
+        onSaved={()=>{
+          setScoring(false);
+          setRefresh(v=>v+1);
+          void api.projectState().then(onStateChange).catch(e=>setError(e.message));
+          onNotify('卷面打分已同步，已导出的 PDF 请重新导出。');
+        }}/>}
       {stylesOpen && <ReviewStyleModal initial={state.marks} onClose={() => setStylesOpen(false)}
         onSaved={marks => {
           setStylesOpen(false);

@@ -17,6 +17,7 @@ import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
 import { ReportPreviewModal } from './ReportPreviewModal';
 import { choiceNotice, readReportPage, type ReportPage } from '../reportPreview';
+import { readChoicePreference, saveChoicePreference } from '../reportChoices';
 
 interface Step5PrintViewProps {
   activeBatchId: string;
@@ -77,7 +78,11 @@ export function Step5PrintView({
     setReportPage(null);
   }, [state.project.id, state.project.revision]);
   const [repAnswers, setRepAnswers] = useState(true);
-  const [repChoices,setRepChoices]=useState(false);
+  const [repChoices,setChoices]=useState(readChoicePreference);
+  function setRepChoices(value: boolean) {
+    setChoices(value);
+    saveChoicePreference(value);
+  }
   const [repAttendance,setRepAttendance]=useState(false);
   const [repRates, setRepRates] = useState(true);
   const [repSummary, setRepSummary] = useState(true);
@@ -462,7 +467,7 @@ export function Step5PrintView({
             <div className="mt-1 text-2xl font-bold text-teal-700">
               {stats.average !== null ? `${stats.average} 分` : '—'}
             </div>
-            <div className="mt-0.5 text-[11px] text-slate-400">满分 {stats.items.length} 分</div>
+            <div className="mt-0.5 text-[11px] text-slate-400">满分 {stats.max_score ?? stats.items.length} 分</div>
           </div>
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
             <div className="text-xs text-slate-500">平均正确率</div>
@@ -498,6 +503,10 @@ export function Step5PrintView({
             <p className="mt-1 text-xs text-slate-500">
               首次使用请校准纸型，按实际大小试印一张。
             </p>
+            {data?.score_mode && <p className={'mt-1 text-xs '+(data.pending_stamps?'text-amber-800':'text-teal-700')}>
+              首页印{data.score_mode==='grade'?'等级':'总分'}{data.pending_stamps
+                ? ' · '+data.pending_stamps+' 份待核对或排名，暂不印成绩。请在第 4 步核对。' : ' · 可在第 4 步调整'}
+            </p>}
             {data && (
               <fieldset disabled={busy} className="mt-3 space-y-2 text-xs text-slate-700">
                 <label className="block font-medium" htmlFor="print-sheets">套印原纸编号（卡纸后可填 8-37 续打，留空为整批）</label>

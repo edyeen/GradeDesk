@@ -340,9 +340,9 @@ def _call_model_network(config,prompt,pages):
    consume_error_body_usage(err_text,e.headers.get('Content-Type') or '',record)
   except Exception:
    pass
-  record['error']=model_http_error(e.code,err_text)
-  if e.code in (400,404):
-   record['error']+=f" · {record['model']} · {len(pages)} 张图 · {record['request_mb']} MB。"+('请核对接口地址和模型 ID' if e.code==404 else '请核对图片大小、视觉能力及请求参数')
+  record['error']=model_http_error(e.code,err_text,config=config)
+  if e.code==400:
+   record['error']+=f" · {record['model']} · {len(pages)} 张图 · {record['request_mb']} MB。请核对图片大小、视觉能力及请求参数"
  except (ValueError,UnicodeDecodeError) as e:
   detail='响应不是有效JSON' if isinstance(e,(json.JSONDecodeError,UnicodeDecodeError)) else str(e)
   record['error']='服务已响应，但'+detail+'。这不是网络超时。已保留收到的内容，未自动重试。'
@@ -478,7 +478,7 @@ def grade(config,questions,pages,record_callback=lambda r:None):
   init_mark(item,q);results.append(item)
  return results
 
-def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
+def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None,paper_stamp=None):
  from core.marks import mark_options,cross_lines,display_mark_box
  from core.print_calibration import command_point
  from core.print_reframe import project_point
@@ -532,10 +532,13 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
     shape.draw_oval(fitz.Rect(*pdf_point(box[0],box[1]),*pdf_point(box[2],box[3])))
     shape.finish(color=(1,0,0),width=.4*mm)
   shape.commit()
+  if pno==1 and paper_stamp:
+   from core.paper_scores import draw
+   draw(pg,paper_stamp,(width,height),(dx,dy),calibration)
 
-def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
+def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None,paper_stamp=None):
  with fitz.open() as doc:
-  draw_overlay_pages(doc,results,mapping,width,height,dx,dy,backgrounds=backgrounds,calibration=calibration,projection=projection,marks=marks)
+  draw_overlay_pages(doc,results,mapping,width,height,dx,dy,backgrounds=backgrounds,calibration=calibration,projection=projection,marks=marks,paper_stamp=paper_stamp)
   return doc.tobytes()
 
 # Shared policy for answer generation, including split reference documents.

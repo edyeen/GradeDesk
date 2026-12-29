@@ -1,6 +1,8 @@
 import { useScanProgress } from '../useScanProgress';
 import { AnalyzeModelPicker } from './AnalyzeModelPicker';
 import { CardLayoutModal } from './CardLayoutModal';
+import { DemoRereadModal } from './DemoRereadModal';
+import type { DemoPreview } from '../types';
 import { canStartLayout, validPreview } from '../cardLayout';
 import { analyzeMenu } from '../analyzeModel';
 import { useCallback, useEffect, useState } from 'react';
@@ -57,6 +59,7 @@ export function Step1SetupView({
   const [cardStack, setCardStack] = useState(false);
   const file = cardAnswerFile(setup?.context ?? []);
   const selected = choice ?? (file && file.source !== 'mixed' ? file.source : 'demo');
+  const demoOmr = selected === 'demo' && file?.source === 'demo' && setup?.card_mode ? setup.demo_omr : '';
   const studentCard = !!setup?.student_card_template;
   const questionCount = setup?.card_question_count ?? state.project.counts.questions;
   const needsBoxes = studentCard && (!questionCount || !setup?.has_questions);
@@ -66,12 +69,14 @@ export function Step1SetupView({
     setup: SetupState; summary: ReturnType<typeof cardNumberSummary> | null; token?: string; approved?: boolean;
   } | null>(null);
   const [layoutPreview, setLayoutPreview] = useState<{ preview: CardLayoutPreview; token: string; model: string } | null>(null);
+  const [layoutUndo, setLayoutUndo] = useState<{ token: string; id: string } | null>(null);
+  const [demoPreview, setDemoPreview] = useState<DemoPreview | null>(null);
   const summary = numberCheck?.setup === setup ? numberCheck.summary : undefined;
   const numberMode = studentCard && !needsBoxes ? numberAction(selected, summary) : 'match';
   const requireFullCheck = studentCard && summary?.pending !== 0;
   const waitForNumbers = numberMode === 'blocked' || numberMode === 'loading';
   useEffect(() => {
-    if (!setup || !studentCard) return;
+    if (!setup?.card_mode || !setup.blank.length) return;
     let active = true;
     void api.getQuestions().then(questions => {
       if (active) setNumberCheck({ setup, summary: cardNumberSummary(questions.items),
@@ -80,7 +85,7 @@ export function Step1SetupView({
       if (active) setNumberCheck({ setup, summary: null });
     });
     return () => { active = false; };
-  }, [setup, studentCard]);
+  }, [setup]);
   const action = cardAction(selected, file, !!setup?.has_questions);
   const paperSelected = isCardPaper(selected);
   const hasPaper = setup?.context.some(page => !!page.card_paper);
@@ -93,7 +98,7 @@ export function Step1SetupView({
   const [error, setError] = useState<string | null>(null);
   const source = paperSource(setup);
   const sourceLabel = setup?.card_mode ? '空白卡' : paperSources.find((item) => item.id === source)!.label;
-  const unavailable = !setup || busy || !!task || savingSource || !!layoutPreview;
+  const unavailable = !setup || busy || !!task || savingSource || !!layoutPreview || !!demoPreview;
   const token = numberCheck?.setup === setup ? numberCheck?.token : undefined;
   const layoutModel = state.route_summary?.analyze_label;
   const layoutAllowed = canStartLayout(token, numberCheck?.approved, state.project.counts.runs, busy || !!task || savingSource);
@@ -103,6 +108,7 @@ export function Step1SetupView({
     ? cardRetryAction(numberMode, !!setup?.can_redetect_card, setup?.retry_answers ?? 0, needsBoxes, summary?.ready ?? 0)
     : undefined;
   const templateCount = setup?.blank.length ?? 0;
+  const redoAllowed = !!token && templateCount > 0 && templateCount <= 2 && !busy && !task && !savingSource;
   const allowAppend = canAppend(setup);
 
   const load = useCallback(async () => {
@@ -448,15 +454,48 @@ export function Step1SetupView({
     }
   }
 
-  async function previewLayout() {
-    if (!studentCard || unavailable || !layoutAllowed || !token) return;
+  async function previewDemo() {
+    if (unavailable || !setup?.has_questions || file?.source !== 'demo') return;
+    if (!analyzeMenu(state).ready) { onOpenModels(); return; }
+    setBusy(true);
+    setError(null);
+    try {
+      setDemoPreview(await api.previewDemo());
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function previewLayout(redo = false) {
+    if (unavailable || !token || (redo ? !redoAllowed : !studentCard || !layoutAllowed)) return;
     if (!analyzeMenu(state).ready || !layoutModel) { onOpenModels(); return; }
     setBusy(true);
     setError(null);
     try {
-      const preview = await api.previewCardLayout({ layout_token: token });
-      if (!validPreview(preview)) throw new Error('无法核实遮挡图，未发送。请重新预览。');
+      const preview = await api.previewCardLayout({ layout_token: token, redo });
+      if (!validPreview(preview) || preview.redo !== redo) throw new Error('无法核实遮挡图，未发送。请重新预览。');
       setLayoutPreview({ preview, token, model: layoutModel });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function undoLayout() {
+    if (!layoutUndo || unavailable || !token || layoutUndo.token !== token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.editQuestionBatch({ action: 'undo', layout_token: token, undo_id: layoutUndo.id });
+      setLayoutUndo(null);
+      setNumberCheck(null);
+      setImgVersion(v => v + 1);
+      onStateChange(res.state);
+      await load();
+      onNotify('已恢复应用定位建议前的底图和题单。');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -503,7 +542,7 @@ export function Step1SetupView({
       onGoStep(1);
       return;
     }
-    if (!analyzeMenu(state).ready) {
+    if (!demoOmr && !analyzeMenu(state).ready) {
       onOpenModels();
       return;
     }
@@ -617,7 +656,7 @@ export function Step1SetupView({
               <ArrowRight className="h-4 w-4" />
             </button>
           )}
-          {!checkScanFirst && (!setup?.card_mode || selected !== 'paste') && <button
+          {!checkScanFirst && (!setup?.card_mode || (selected !== 'paste' && !(selected === 'demo' && state.project.counts.runs))) && <button
             type="button"
             disabled={unavailable || !setup?.blank.length || waitForNumbers || (!retries?.primary && (needsBoxes || (setup.card_mode && !action.enabled)))}
             onClick={() => void handleAnalyze(retries?.primary)}
@@ -629,15 +668,31 @@ export function Step1SetupView({
               : retries?.primary === 'solve' ? 'AI 重新解题'
               : numberMode === 'legacy' && redetect ? '先重新定位'
               : numberMode === 'legacy' || numberMode === 'review' ? '去核号'
+              : demoOmr === 'local' || (demoOmr === 'mixed' && !analyzeMenu(state).ready) ? '本机识别示范卡填涂'
               : setup?.card_mode ? action.label : source === 'student' ? 'AI 忽略学生笔迹并解题' : 'AI 识别题目与答案'}
           </button>}
+          {setup?.card_mode && selected === 'demo' && file?.source === 'demo' && setup.has_questions && (
+            <button type="button" disabled={unavailable || waitForNumbers}
+              title="可先切换拆题模型。预览发送范围后再确认，重读可能计费。"
+              className="rounded-lg border border-teal-700 px-3 py-2 text-sm font-medium text-teal-800 disabled:opacity-50"
+              onClick={() => void previewDemo()}>用 AI 重读示范卡{state.project.counts.runs ? '（仅对照）' : ''}</button>
+          )}
         </div>
       </div>
 
-      {layoutPreview && <CardLayoutModal {...layoutPreview}
-        current={layoutAllowed && layoutPreview.token === token && layoutPreview.model === layoutModel && analyzeMenu(state).ready}
-        onClose={() => setLayoutPreview(null)}
+      {demoPreview && <DemoRereadModal preview={demoPreview} onClose={() => setDemoPreview(null)}
         onApplied={(next, count) => {
+          setDemoPreview(null);
+          setNumberCheck(null);
+          onStateChange(next);
+          void load();
+          onNotify('已采用 ' + count + ' 道重读答案，请到第 2 步核对并确认。');
+        }} />}
+      {layoutPreview && <CardLayoutModal {...layoutPreview}
+        current={(layoutPreview.preview.redo ? redoAllowed : layoutAllowed) && layoutPreview.token === token && layoutPreview.model === layoutModel && analyzeMenu(state).ready}
+        onClose={() => setLayoutPreview(null)}
+        onApplied={(next, count, undo) => {
+          setLayoutUndo(undo);
           setLayoutPreview(null);
           setNumberCheck(null);
           setActiveTab('blank');
@@ -737,6 +792,14 @@ export function Step1SetupView({
                     {studentCard && <span className="text-xs">{newProject}</span>}
                   </div>
                 </legend>
+                {templateCount > 0 && <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button type="button" disabled={!redoAllowed || unavailable} onClick={() => void previewLayout(true)}
+                    title="按上方拆题模型独立读整面，先预览遮挡图再确认发送">
+                    AI 重新定位{state.project.counts.runs || numberCheck?.approved ? '（仅对照）' : ''}
+                  </button>
+                  {layoutUndo && layoutUndo.token === token && <button type="button" onClick={() => void undoLayout()}>撤销应用定位</button>}
+                  <span className="text-slate-500">可在上方切换拆题模型，发送前逐面预览。</span>
+                </div>}
                 {studentCard ? <>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="mr-auto">{needsBoxes ? '未找到题框' : summary === undefined ? '正在检查题号…' : !summary ? '请检查题号'
@@ -829,7 +892,11 @@ export function Step1SetupView({
                 </>}
                 {selected !== 'paste' && <p className="text-xs leading-5 text-slate-600">
                   {paperSelected ? '点击解题才会将试题图片发给所选模型，按印刷题独立解题。'
-                    : selected === 'demo' && setup.has_questions ? '点击识别才会将有空题的示范卡整页图片发给所选模型。'
+                    : demoOmr === 'local' ? '在本机对齐空白卡并读取填涂，无需密钥，不上传示范卡。'
+                    : demoOmr === 'mixed' ? (analyzeMenu(state).ready
+                      ? '涂卡题本机读取。含其他空题的示范卡将整页发给所选模型，可能计费。请先检查姓名和学号。'
+                      : '先在本机读取涂卡题。其他题可手填，或配置模型后再识别。')
+                    : selected === 'demo' && setup.has_questions ? '识别时将有空题的示范卡整页发给所选模型，可能计费。请先检查姓名和学号。'
                     : '点击识别才会将答案图片发给所选模型。'}
                   {numberMode === 'partial' && '待核号题留空。'}
                 </p>}

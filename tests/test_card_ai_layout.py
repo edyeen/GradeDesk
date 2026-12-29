@@ -37,7 +37,7 @@ def source():
     return blank,qs
 
 
-class LayoutTests(unittest.TestCase):
+class LayoutFixture:
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -80,6 +80,7 @@ class LayoutTests(unittest.TestCase):
                         ids=[item['id'] for item in result['changes']])
         return result['changes']
 
+class LayoutTests(LayoutFixture, unittest.TestCase):
     def test_mask_consent_model_and_one_use(self):
         self.prepare()
         for value in (False,1,'true',None):

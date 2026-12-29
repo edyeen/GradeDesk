@@ -263,11 +263,12 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         if local:
             import cv2 as omr_cv
             from core.omr import grade as grade_omr
+            from core.omr_pair import blank_source
             if frame is not None or a is None:raise ValueError('涂卡需要完整对齐的标准模板原图')
             gray=omr_cv.cvtColor(a,omr_cv.COLOR_RGB2GRAY)
-            baseline=omr_cv.cvtColor(ref,omr_cv.COLOR_RGB2GRAY) if ref is not None else None
-            blank_evidence = (physical and not projected and reference is template and not template.get('student_consensus')
-                              and not template.get('teacher_layout') and not template.get('answer_mode'))
+            blank_evidence = blank_source(template)
+            card_ref=decode(template) if blank_evidence and reference is not template else ref
+            baseline=omr_cv.cvtColor(card_ref,omr_cv.COLOR_RGB2GRAY) if card_ref is not None else None
             for q in local:
                 results.append(grade_omr(q,gray,reg,paper,baseline,questions=peers,physical_blank=blank_evidence))
             progress(f'第{page_no}面：本地识别 {len(local)} 道涂卡题')

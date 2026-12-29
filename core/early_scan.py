@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from io import BytesIO
 import base64
+import hashlib
 import os
 import stat
 import time
@@ -63,6 +64,139 @@ def _closed_export(path):
     return os.fdopen(fd,'rb')
 
 
+def _stamp(folder, path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or path.is_symlink() or path.resolve().parent != folder
+            or info.st_nlink != 1 or info.st_size > 48*1024*1024):
+        raise ValueError('扫描文件类型、位置或大小异常，请核对导出文件。')
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+
+
+def stream_enhanced(acquire, pool, process, notify, cancel):
+    """增强线程并行，单独按进纸顺序交付，不等下一次驱动回调。"""
+    jobs, ready = [], []
+    failed = cancel.scan_grade_abort
+
+    def deliver(future):
+        if failed.is_set():
+            return
+        try:
+            page = future.result()
+            check(cancel)
+            if not failed.is_set():
+                ready.append(page)
+                notify(ready[:])
+        except Exception:
+            failed.set()
+            raise
+
+    with ThreadPoolExecutor(1, thread_name_prefix='scan-ready') as output:
+        def enqueue(pages):
+            check(cancel)
+            for page in pages[len(jobs):]:
+                if failed.is_set():
+                    break
+                cancel.scan_grade_progress(len(jobs)+1, 'enhance')
+                jobs.append(output.submit(deliver,pool.submit(process,page)))
+
+        try:
+            pages = acquire(enqueue)
+            enqueue(pages)
+            for job in jobs:
+                job.result()
+            check(cancel)
+            if len(ready)!=len(pages):
+                raise ValueError('增强前后面数不一致，请核对进纸。')
+            return ready
+        except Exception:
+            failed.set()
+            raise
+
+
+class WebScanPrefix:
+    """单面边扫边批专用。落盘只提供提前量，最终顺序仍由 WebScan 确认。"""
+    def __init__(self, activity, paper, notify):
+        self.activity, self.paper, self.notify = activity, paper, notify
+        self.folder = activity.folder
+        self.pages = []
+        self.early = {}
+        self.candidate = None
+        activity.event.scan_grade_record = activity.record
+
+    def path(self, index):
+        return self.folder / f'GradeDesk{index:06d}.png'
+
+    def poll(self):
+        # 与 WebSocket 在同一接收线程，按驱动的 000000 起始序号取连续前缀。
+        # 只观察本次独立目录，绝不使用其他任务的恢复文件或驱动报数补页。
+        index = len(self.pages)
+        if index >= 200:
+            return
+        path = self.path(index)
+        try:
+            stamp = _stamp(self.folder, path)
+            if not self.candidate or self.candidate[:2] != (index, stamp):
+                self.candidate = index, stamp, time.monotonic()
+                return
+            if time.monotonic()-self.candidate[2] < .25:
+                return
+            with _closed_export(path) as stream:
+                raw = stream.read(stamp[0]+1)
+            if len(raw)!=stamp[0] or not raw.endswith(b'\x00\x00\x00\x00IEND\xaeB\x60\x82'):
+                return
+            from core.hanvon_webscan import _page
+            page = _page(raw, self.paper, index+1)
+            if _stamp(self.folder, path)!=stamp:
+                return
+        except (OSError, SyntaxError):
+            self.candidate = None  # 正在写、尚未关闭或暂不可读，继续等正式回传。
+            return
+        check(self.activity.event)
+        self.activity.preserve(index+1,raw)
+        self.early[index] = hashlib.sha256(raw).digest()
+        self.pages.append(page)
+        self.activity.record('stable', index+1)
+        self.notify(self.pages[:])
+
+    def match(self, index, digest):
+        if index not in self.early:
+            return None
+        if digest != self.early[index]:
+            raise ValueError('回传与提前读取的扫描页顺序或内容不一致，未提交本批成绩。')
+        return self.pages[index]
+
+    def confirm(self, pages):
+        # 已收的落盘页在 match 中逐一核对，不能再次增强、批改或计费。
+        if len(pages)>len(self.pages):
+            self.pages.extend(pages[len(self.pages):])
+            self.notify(self.pages[:])
+
+    def verify_file(self, index, path):
+        if path!=self.path(index):
+            raise ValueError('落盘文件与回传路径顺序不一致，请核对文件。')
+        try:
+            stamp = _stamp(self.folder, path)
+            with _closed_export(path) as stream:
+                self.match(index, hashlib.file_digest(stream,'sha256').digest())
+            if _stamp(self.folder, path)!=stamp:
+                raise ValueError('核对期间扫描文件发生变化，未提交本批成绩。')
+        except OSError as exc:
+            raise ValueError('已批扫描文件缺失或仍在写入，请核对文件。') from exc
+
+    def finish(self, pages, paths):
+        if len(pages)!=len(self.pages):
+            raise ValueError('回传页数与提前读取的页数不一致，请核对文件。')
+        if self.early:
+            expected = {self.path(i) for i in range(len(pages))}
+            if any(p not in expected for p in self.folder.glob('GradeDesk*.png')):
+                raise ValueError('扫描目录存在未确认的页面，请核对进纸。')
+        # 没有对应路径事件时也要复查已提前处理的文件。
+        for index in self.early:
+            if index>=len(paths):
+                check(self.activity.event)
+                self.verify_file(index,self.path(index))
+
+
 class NapsPages:
     """只服务于显式确认的单面 NAPS2 任务。已通知的页必须与最终导出逐字节相同。"""
     def __init__(self, folder, paper, notify, cancel):
@@ -72,17 +206,14 @@ class NapsPages:
         self.paper, self.notify, self.cancel = paper, notify, cancel
         self.pages = []
         self.observed = {}
+        self.digests = []
         self.abort = Event()
 
     def is_set(self):
         return self.abort.is_set() or self.cancel.is_set()
 
     def _stamp(self, path):
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or path.is_symlink() or path.resolve().parent != self.folder
-                or info.st_nlink != 1 or info.st_size > 48*1024*1024):
-            raise ValueError('扫描文件类型、位置或大小异常，请核对导出文件。')
-        return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+        return _stamp(self.folder, path)
 
     def _read(self, path, stamp):
         with _closed_export(path) as stream:
@@ -106,6 +237,7 @@ class NapsPages:
         with tmp.open('xb') as stream:
             stream.write(raw)
         tmp.rename(out)
+        self.digests.append(hashlib.sha256(raw).digest())
         self.pages.append(dict(meta, image=base64.b64encode(raw).decode(), name=f'扫描第 {len(self.pages)+1} 面'))
 
     def poll(self, done):
@@ -146,20 +278,27 @@ class NapsPages:
         if not len(self.pages)<=len(files)<=200:
             raise ValueError('最终扫描面数变化或超过 200 面，请核对文件。')
         notified = len(self.pages)
+        if progress := getattr(self.cancel,'scan_grade_progress',None):
+            progress(len(files), 'verify' if notified else 'bulk')
         stamps = []
         for i,path in enumerate(files):
             check(self.cancel)
             try:
                 stamp = self._stamp(path)
-                raw,meta = self._read(path,stamp)
+                if i<notified:
+                    # 内容核验不能只看时间和大小。已解码页按原始字节比对，无需二次解码。
+                    with _closed_export(path) as stream:
+                        if hashlib.file_digest(stream,'sha256').digest()!=self.digests[i]:
+                            raise ValueError('最终扫描页与已批页顺序或内容不一致，未写入批次。')
+                else:
+                    raw,meta = self._read(path,stamp)
                 stamps.append(stamp)
             except (OSError,SyntaxError) as exc:
                 raise ValueError(f'扫描第 {i+1} 面不完整或仍在写入，请核对文件。') from exc
-            if i<notified:
-                if base64.b64encode(raw).decode()!=self.pages[i]['image']:
-                    raise ValueError('最终扫描页与已批页顺序或内容不一致，未写入批次。')
-            else:
+            if i>=notified:
                 self._accept(path,raw,meta)
+                # 仅在控制台退出后才导出的驱动，也让首份与后续页校验并行。
+                self.notify(self.pages[:])
         check(self.cancel)
         if sorted(self.folder.iterdir())!=files or any(self._stamp(p)!=s for p,s in zip(files,stamps)):
             raise ValueError('核对期间扫描文件发生变化，未写入批次。')
@@ -175,6 +314,8 @@ def run_naps_feeder(run, live):
                 live.poll(task.done)
                 wait([task],timeout=.15)
         except Exception:
+            if abort := getattr(live.cancel,'scan_grade_abort',None):
+                abort.set()
             live.abort.set()
             raise
         return task.result()

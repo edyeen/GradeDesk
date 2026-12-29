@@ -32,6 +32,11 @@ bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不�
             scoped+='只提供部分页面，严格按图片上的原始页标签识别，不能按图片次序重新编号。缺少材料时标记 needs_context。'
         raw, rec = engine.call_model(config, scoped, visible)
         rec['stage'] = f'生成答案 第{page_no}/{blank_count}页'
+        if rec.get('http_status') == 404:
+            step = {'override':'第 1 步单独选择的拆题模型', 'stage':'模型设置中的自定义拆题阶段'}.get(
+                config.get('_analyze_source'), '第 1 步显示的拆题模型')
+            rec['error'] = (f"拆题第{page_no}/{blank_count}页 · {rec.get('error') or 'HTTP 404。'}"
+                            f'请对照{step}与测试时的选择。未自动重试。')
         record(rec)
         obj = engine.parse_json(raw, rec)
         items = obj.get('questions')
