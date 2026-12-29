@@ -13,21 +13,21 @@ class ScanFrame(dict):
     rgb = None
 
 
-def _edge(strip, min_width=10):
+def _edge(strip, min_width=10, *, gray_backing=False, start_limit=40):
     # Driver inserts white padding outside the black backing. Ignore the white
     # border, then trace the first long dark band from the outside in.
-    dark = strip < 46
+    dark = strip < (85 if gray_backing else 46)
     start = dark.argmax(axis=1)
     columns = np.arange(strip.shape[1])
     inside = columns[None, :] >= start[:, None]
-    end = ((strip > 94) & inside).argmax(axis=1)
+    end = ((strip > (145 if gray_backing else 94)) & inside).argmax(axis=1)
     width = end - start
     counts = (dark & inside & (columns[None, :] < end[:, None])).sum(axis=1)
-    valid = (width >= min_width) & (counts >= width * .85) & (start <= 40)
+    valid = (width >= min_width) & (counts >= width * .85) & (start <= start_limit)
     return np.where(valid, end, 0)
 
 
-def _sheet_window(gray, target, dpi):
+def _sheet_window(gray, target, dpi, *, gray_backing=False):
     """Find a rigid window only when independent backing and feed edges agree."""
     height, width = gray.shape
     tw, th = target
@@ -35,17 +35,22 @@ def _sheet_window(gray, target, dpi):
     if width-tw < 40 or height-th < 40:
         return None
     search = min(width//3, width-tw+48)
-    left = _edge(gray[:, :search])
-    right = _edge(gray[:, -search:][:, ::-1])
+    strips = (gray[:, :search], gray[:, -search:][:, ::-1])
+    # 只重试两侧边带。浅黑衬底和孤立噪点会让第一处亮点提前截断纸边。
+    if gray_backing:
+        strips = tuple(cv2.medianBlur(strip, 5) for strip in strips)
+    def edge(strip, minimum):
+        return _edge(strip, round(minimum*dpi/300), gray_backing=gray_backing, start_limit=round(40*dpi/300))
+    left, right = (edge(strip,10) for strip in strips)
     both = (left > 0) & (right > 0)
     # 进纸略斜时，一侧黑衬底会在纸端收窄到 5–9 像素。只在两侧绝大部分
     # 已验证、另一侧连续且实测宽度吻合时补跟踪，不能用两条细印刷线认纸。
     if both.sum() >= .85*th:
-        for weak, strong, strip in ((left,right,gray[:,:search]),(right,left,gray[:,-search:][:,::-1])):
+        for weak, strong, strip in ((left,right,strips[0]),(right,left,strips[1])):
             missing = (weak == 0) & (strong > 0)
             if missing.sum() < 2 or (strong > 0).sum() < .96*th:
                 continue
-            narrow = _edge(strip[missing], min_width=5)
+            narrow = edge(strip[missing],5)
             weak[missing] = np.where((narrow>0) & (np.abs(width-strong[missing]-narrow-tw) <= dpi*.06),
                                      narrow,0)
         both = (left > 0) & (right > 0)
@@ -66,7 +71,10 @@ def _sheet_window(gray, target, dpi):
     origins = (left[rows] + width - right[rows] - tw) / 2
     x = round(float(np.median(origins)))
     slope, intercept = np.polyfit(rows, origins, 1)
-    if abs(slope) > .025 or np.percentile(np.abs(origins-slope*rows-intercept), 95) > dpi*.04:
+    residual = np.percentile(np.abs(origins-slope*rows-intercept), 95)
+    if abs(slope) > .025 or residual > dpi*.04:
+        return None
+    if gray_backing and (residual > dpi*.012 or np.percentile(np.abs(widths-tw),90) > dpi*.035):
         return None
     y = max(0, round((last+first-th)/2))
     if abs(first-pad) <= 3 and abs(last-(th-pad)) <= dpi*.07:
@@ -78,7 +86,9 @@ def _sheet_window(gray, target, dpi):
     for border in (gray[:y], gray[y+th:]):
         if border.size and np.any(border < 244):
             return None
-    angle = -math.degrees(math.atan(slope)) if abs(slope)*th > dpi*.045 else 0.
+    # 两边都能确认的轻斜也应校正。纸边本身不稳时，不能把抖动当成倾斜。
+    threshold = min(dpi*.045, max(dpi*.01, 3*residual))
+    angle = -math.degrees(math.atan(slope)) if abs(slope)*th > threshold else 0.
     return (x, y, x+tw, y+th), angle
 
 
@@ -86,7 +96,7 @@ def fit_hanvon_page(page, paper):
     """Fit a Hanvon work image. The caller keeps the original page as raw_scan."""
     dpi = page.get('scan_dpi')
     size = page.get('scan_px')
-    if (dpi != 300 or not size or len(size) != 2 or not paper or len(paper) != 2
+    if (dpi not in (200,300,400,600) or not size or len(size) != 2 or not paper or len(paper) != 2
             or not all(isinstance(v, (int,float)) and math.isfinite(v) and v > 0 for v in paper)
             or page.get('hanvon_crop_px') or page.get('suspect_feed')):
         return page
@@ -99,6 +109,9 @@ def fit_hanvon_page(page, paper):
     if all(abs(px-mm*dpi/25.4) < 4 for px,mm in zip(size,(210,297))):
         from core.equipment import PAPERS
         candidates.extend(tuple(round(mm*dpi/25.4) for mm in dims) for dims in PAPERS.values())
+    elif dpi != 300:
+        # 非请求的 DPI 必须有实际画布尺寸佐证，不能套用其他设备的旧元数据。
+        return page
     options = [t for t in dict.fromkeys(candidates) if all(p <= n-40 for p,n in zip(t,size))]
     if not options:
         return page
@@ -110,7 +123,7 @@ def fit_hanvon_page(page, paper):
         page.rgb = rgb
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     for detected in options:
-        window = _sheet_window(gray, detected, dpi)
+        window = _sheet_window(gray, detected, dpi) or _sheet_window(gray, detected, dpi, gray_backing=True)
         if window:
             break
     else:

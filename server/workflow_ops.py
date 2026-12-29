@@ -33,6 +33,8 @@ from core.layout import apply_manual_box, enforce_run_review_holds, review_issue
 from core.layout_approval import approve as approve_layout_signature, approved as layout_is_approved
 from core.marks import DECIDED, valid_box
 from core.model_registry import build_hub_answer_config, build_hub_grade_connections
+from core.demo_answers import demo_route
+from core.omr_pair import card_templates
 from core.project_store import project_id
 from core.regrade import (
     grading_signatures,
@@ -50,7 +52,7 @@ from core.roster_matcher import PAIR_FIELDS, apply_roster_results, pairing_locke
 from core.spending import SpendingStop, init_request_runtime, request_stopped
 from core.teacher_layout import aligned_samples, detects_coloured_answers, is_teacher_page, validate_template_layout_before_batch
 from server.grade_trial import trial_summary
-from server.question_batch import apply_batch, layout_token, synced_row
+from server.question_batch import apply_batch, layout_token, move_card_cells, synced_row
 
 
 def _page_meta(page: dict, index: int) -> dict:
@@ -265,6 +267,7 @@ def get_setup_state(session):
         context = session.project.get('context', [])
         return {
             'card_mode': bool(session.project.get('card_mode')),
+            'demo_omr': demo_route(session.project),
             'student_card_template': _student_card(session.project),
             'card_scan_warning': scan_warning(session.project) if _student_card(session.project) else '',
             **retry_options(session.project),
@@ -545,13 +548,23 @@ def _start_card_source_task(session, tasks, instructions, retry=None, token=None
     if not locate:
         staged, targets = cards.prepare_retry(questions, auto_ids if retry else set(), mode)
 
-    config = _answer_config(session)
+    route = demo_route(project) if mode == 'demo' else ''
+    original_blank = copy.deepcopy(project['blank']) if mode == 'demo' else None
+    demo_templates = card_templates(dict(project, blank=original_blank)) if route else None
+    config = dict(model='本地 OMR', _omr_only=True)
+    if route != 'local':
+        try:
+            candidate = _answer_config(session)
+            validate_connection(candidate, '试题识别模型')
+            config = candidate
+        except ValueError:
+            if route != 'mixed':
+                raise
     if retry:
         # Explicit retry must not replay the previous incomplete model response.
         import uuid
         config['_cache_namespace'] = 'card-retry-' + uuid.uuid4().hex
         config.pop('_legacy_cache_namespace', None)
-    validate_connection(config, '试题识别模型')
     generation, pid = session.project_generation, project_id(project)
     pages = copy.deepcopy(sources)
     note = str(project.get('teacher_instructions', '') if instructions is None else instructions)
@@ -583,7 +596,8 @@ def _start_card_source_task(session, tasks, instructions, retry=None, token=None
                 baseline, requested, selected = questions, staged, targets
             if mode == 'demo':
                 from core.demo_answers import read_demo
-                obj = read_demo(config, questions, pages, records.append, report, cancel, note)
+                obj = read_demo(config, questions, pages, records.append, report, cancel, note,
+                                templates=demo_templates, header_templates=original_blank)
             else:
                 options = {'electronic_key': True} if mode == 'key' else {'student': mode == 'student'}
                 obj = solve_paper(config, copy.deepcopy(selected), pages, records.append,
@@ -610,6 +624,7 @@ def _start_card_source_task(session, tasks, instructions, retry=None, token=None
                 cancel.set()
                 return {'discarded': True, 'reason': '项目已切换，未写入原试题答案。'}
             if (not project.get('card_mode') or project.get('runs') or project['questions'] != questions
+                    or (original_blank is not None and project['blank'] != original_blank)
                     or (retry and token != layout_token(session))
                     or (locate and cards.original_pages(project) != original)
                     or [p for p in project['context'] if p.get('answer_key') or p.get('card_paper')] != pages):
@@ -649,7 +664,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         grouped_key = (session.project.get('card_mode') and any(p.get('answer_key') for p in sources)
                        and any(q.get('card_number_source') and q.get('group')
                                for q in session.project.get('questions', [])))
-        if card_retry or grouped_key or _student_card(session.project) or any(p.get('card_paper') for p in sources):
+        local_demo = any(p.get('teacher_demo') and p.get('answer_key') for p in sources) and demo_route(session.project)
+        if card_retry or local_demo or grouped_key or _student_card(session.project) or any(p.get('card_paper') for p in sources):
             return _start_card_source_task(session, tasks, instructions, card_retry, layout_token)
         if instructions is not None:
             session.project['teacher_instructions'] = str(instructions)
@@ -726,14 +742,16 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         try:
             if direct:
                 from core.demo_answers import read_demo
-                obj = read_demo(config, project_snapshot['questions'], demos, records.append, report, cancel, note_text)
+                obj = read_demo(config, project_snapshot['questions'], demos, records.append, report, cancel, note_text,
+                                header_templates=pages)
                 if cancel.is_set():
                     return None
                 use_teacher = False
             else:
                 report('正在发送试卷给模型识别题目与参考答案…', 0.15)
-                from core.privacy import masked_source_page
-                outbound = [masked_source_page(page, config) for page in source]
+                from core.privacy import masked_card_sources, masked_source_page
+                outbound = (masked_card_sources(source, pages, config) if card else
+                            [masked_source_page(page, config) for page in source])
                 obj = generate(config, layout_key, prompt, outbound, n, records.append, lambda msg: report(msg, 0.45))
                 if cancel.is_set():
                     return None
@@ -903,26 +921,6 @@ def add_question(session, payload: dict):
         return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
 
-def _move_card_cells(question, box):
-    from core.layout import relative_box
-    from core.omr import rect
-    cells = question['omr_boxes']
-    if not (isinstance(cells, list) and 2 <= len(cells) <= 8 and all(valid_box(cell) for cell in cells)):
-        raise ValueError('涂卡选项框不完整，请重新识别空白卡。')
-    # 旧版项目可能只改过外框，直接以实际选项的边界为原点，按原选项顺序缩放。
-    source = rect(cells)
-    moved = []
-    for cell in cells:
-        mapped = relative_box(cell, source, box)
-        rounded = [round(v, 6) for v in mapped] if mapped else None
-        if not valid_box(rounded):
-            raise ValueError('选项框过小或超出纸面，请重新框选整组选项。')
-        moved.append(rounded)
-    question['omr_boxes'] = moved
-    question['bbox'] = box[:]
-    question.pop('teacher_fill_levels', None)
-
-
 def update_question(session, question_id: str, payload: dict):
     with session._lock:
         qs = session.project.get('questions', [])
@@ -976,7 +974,7 @@ def update_question(session, question_id: str, payload: dict):
                     rounded = [round(float(x), 5) for x in val]
                     card_group = box_field == 'write_box' and bool(updated.get('omr_boxes'))
                     if card_group:
-                        _move_card_cells(updated, rounded)
+                        move_card_cells(updated, rounded)
                     if (updated.get(box_field) != rounded
                             or (card_group and target['omr_boxes'] != updated['omr_boxes'])):
                         if box_field == 'read_region':
@@ -1053,7 +1051,8 @@ def update_question(session, question_id: str, payload: dict):
                         next_row['reviewed'] = False
                         next_row.pop('auto_approved', None)
                     changes.append((run.get('submission'), row, next_row))
-        if _student_card(session.project) and not session.project.get('runs'):
+        # 空白卡单独改题号或题干时没有几何变化，重新定位也应识别出教师编辑。
+        if (session.project.get('card_mode') or _student_card(session.project)) and not session.project.get('runs'):
             updated['card_layout_edited'] = True
         target.clear()
         target.update(updated)
@@ -1412,6 +1411,7 @@ def get_batches_state(session):
                     'student_name': sub.get('student_name') or '',
                     'student_match_status': sub.get('student_match_status') or '',
                     'student_binding_locked': bool(pairing_locked(sub)),
+                    'teacher_scored': bool(sub.get('teacher_scored')),
                     'graded': bool(run and results),
                     'run_index': run_index_map.get(id(run)) if run else None,
                     'issue_count': issues,
@@ -1429,6 +1429,7 @@ def get_batches_state(session):
             })
         return {
             'blank_count': len(session.project.get('blank', [])),
+            'local_omr': bool(session.project.get('questions')) and all(q.get('omr_boxes') for q in session.project['questions']),
             'questions_ready': bool(session.project.get('questions')) and all(q.get('confirmed') for q in session.project.get('questions', [])),
             'layout_approved': layout_is_approved(session.project, session.project.get('questions', [])) if session.project.get('questions') and session.project.get('blank') else False,
             'pending': _pending_snapshot(session),
@@ -1894,6 +1895,8 @@ def save_batch_pairing(session, batch_id: str, *, assignments: dict[str, str],
 
 
 def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False, refresh_unlocked: bool = False):
+    if online:
+        raise ValueError('联网识卷头已改为 AI 重读，请先预览实际卷头并同意本次发送。')
     with session._lock:
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if batch is None:
@@ -1908,11 +1911,6 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
                    if not pairing_locked(s) and (refresh_unlocked or not s.get('student_id'))]
         if not entries:
             raise ValueError('本批次没有待自动配对的试卷。')
-        remote = None
-        if online:
-            cfg = _answer_config(session)
-            validate_connection(cfg, '卷头识别')
-            remote = cfg
         template = copy.deepcopy(session.project['blank'][0]) if session.project.get('blank') else None
         questions = copy.deepcopy(session.project.get('questions', []))
         latest = latest_runs(session.project, batch_id)
@@ -1933,16 +1931,8 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
         target_pid = project_id(session.project)
 
     def work(report, cancel):
-        report(f'正在{"联网" if remote else "本机离线"}识别 {len(frozen)} 份卷头…', 0.2)
-        logs = []
-        def log_header(entry):
-            logs.append(entry)
-            n=len(logs)
-            total=len(frozen)
-            msg=f'卷头识别已响应 {n}/{total}' if n<=total else f'正在复读未匹配卷头 · 第 {n-total} 份'
-            report(msg, .2+.7*min(n,total)/total)
-        data = read_headers(frozen, template, questions, aligned, remote=remote, record=log_header,
-                            students=students, reserved=reserved)
+        report(f'正在本机离线识别 {len(frozen)} 份卷头…', 0.2)
+        data = read_headers(frozen, template, questions, aligned, students=students, reserved=reserved)
         if cancel.is_set():
             return None
         with session._lock:
@@ -1957,7 +1947,6 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
                 {i: item[0] for i, item in data.items()},
                 refresh_unlocked=refresh_unlocked,
             )
-            session.project.setdefault('records', []).extend(logs)
             _checkpoint(session)
             matched = sum(1 for row in results.values() if row.get('status') == 'matched')
             return {'matched': matched, 'total': len(results)}
@@ -2004,7 +1993,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         require_card_numbers(qs)
         if any(not q.get('confirmed') for q in qs):
             raise ValueError('还有未确认的参考答案，请先到第 2 步审核确认。')
-        templates = copy.deepcopy(session.project.get('blank', []))
+        templates = copy.deepcopy(card_templates(session.project))
         if not templates:
             raise ValueError('请先在第 1 步导入空白试卷。')
         seed_layout(qs)
@@ -2021,7 +2010,13 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             raise ValueError('旧版布局需要迁移，请先备份作业并使用普通批改核对原批次，再边扫边批。')
         from core.subjects import apply_rules
         qs = apply_rules(session.project, qs)
-        grader, reviewer, scope = _build_grade_connections(session, mode)
+        if all(q.get('omr_boxes') for q in qs):
+            grader = dict(model='本地 OMR', provider='本地色块识别', _grading_mode=mode,
+                          _disable_auto_review=True, _pool_key_count=1, grading_max_workers=4,
+                          _meter={'calls': 0, 'tokens': 0})
+            reviewer, scope = None, 'issues'
+        else:
+            grader, reviewer, scope = _build_grade_connections(session, mode)
         if scan_batch is None and needs_version:
             if migrate:
                 _invalidate(session)

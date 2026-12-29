@@ -40,7 +40,7 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
         risk_check=scope=='risk' and (r.get('verdict') in ('incorrect','partial')
                     or (q and has_choice_rubric(q)) or rev_risk(r))
         proposed_deduction=guarded and r.get('verdict')=='incorrect' and not r.get('is_blank') and not clear_deduction(r)
-        if (not q or not q.get('confirmed') or q.get('needs_context') or q.get('native_multi_review')
+        if (not q or q.get('omr_boxes') or not q.get('confirmed') or q.get('needs_context') or q.get('native_multi_review')
                 or r.get('comparison_hold') or (r.get('revision_expert')=='missing' and r.get('model_request_failed'))
                 or r.get('tf_status') or r.get('revision_expert') in ('resolved','ambiguous') or r.get('glyph_expert') or r.get('teacher_verdict') or r.get('manual_mark') or r.get('reviewed')
                 or (r.get('auto_review') and not independent)

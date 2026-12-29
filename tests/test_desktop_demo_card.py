@@ -79,6 +79,58 @@ class DemoCardTests(unittest.TestCase):
         self.assertFalse(image[14:].any())
         self.assertFalse(decode(page).any())
 
+    def test_handwriting_only_cards_keep_their_own_header_mask_and_no_original_layer(self):
+        from core.geometry import decode
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped), tempfile.TemporaryDirectory() as tmp:
+                s = WorkspaceSession(tmp)
+                s.model_profile['fields'].update(mode_connection=wf.OFFICIAL, mode_flash_key='test-only')
+                page = encode(np.zeros((240,180,3),np.uint8))
+                row = dict(id='q', label='1', page=1, type='填空题', write_box=[.3,.6,.7,.7],answer='')
+                if grouped:
+                    row.update(group='一',card_number_source='printed')
+                demo = dict(page, teacher_demo=True,answer_key=True,header_box=[.5,.16,.8,.3],native_fields=['模拟卷头'])
+                s.project.update(card_mode=True,blank=[dict(page,header_box=[.1,.2,.3,.4])],context=[demo],questions=[row])
+                result = ('{"items":[{"group":"一","label":"1","page":1,"kind":"其他","option_count":0,'
+                          '"answer":"word","needs_context":false,"context_note":""}]}'
+                          if grouped else '{"answers":{"q":"word"}}')
+                with patch('core.engine.call_model',return_value=(result,{})) as call:
+                    wf.start_analyze_task(s,InlineTasks())
+                self.assertEqual(call.call_count,1)
+                sent = call.call_args.args[2][0]
+                self.assertNotIn('native_fields',sent)
+                self.assertEqual(decode(sent)[60,[32,75,120],0].tolist(),[255,0,255])
+                self.assertFalse(decode(demo).any())
+
+    def test_unlocated_duplex_demo_matches_each_side_even_with_extra_material(self):
+        from core.geometry import decode
+        from core.privacy import masked_card_sources
+        page = encode(np.zeros((100,100,3),np.uint8))
+        templates = [dict(page,header_box=[.1,.2,.3,.35]),dict(page,header_box=[.7,.4,.9,.5])]
+        demo = dict(page,teacher_demo=True,header_box=[.4,.6,.6,.7],native_fields=['模拟文字层'])
+        source = [*templates, page, demo, page, demo]
+        outbound = masked_card_sources(source,templates,{'_privacy_bands':(5,0,0,0)})
+        for i,item in enumerate(outbound):
+            img = decode(item)
+            self.assertTrue((img[:5]==255).all())
+            self.assertEqual(int(img[26,20,0]),255 if i in (0,3) else 0)
+            self.assertEqual(int(img[45,80,0]),255 if i in (1,5) else 0)
+            self.assertEqual(int(img[65,50,0]),255 if i in (3,5) else 0)
+            self.assertNotIn('native_fields',item)
+        with self.assertRaisesRegex(ValueError,'页数'):
+            masked_card_sources(source[:-1],templates,{})
+        self.assertFalse(decode(page).any())
+
+    def test_invalid_header_blocks_upload_instead_of_ignoring_mask(self):
+        page = encode(np.zeros((100,100,3),np.uint8))
+        rows = [dict(id='q',label='1',page=1)]
+        for box in (False, {}, [0,0,1], [False,0,1,.2], [0,0,1,1.1]):
+            with self.subTest(box=box), patch('core.engine.call_model') as call:
+                with self.assertRaisesRegex(ValueError,'卷头'):
+                    read_demo(dict(model='test'),rows,[page],lambda r:None,lambda *a:None,Event(),
+                              header_templates=[{'header_box':box}])
+                call.assert_not_called()
+
     def test_only_empty_targets_and_pages_preserve_edits_even_with_extra_response(self):
         rows = [
             dict(id='saved', page=1, label='1', answer='A', rubric='教师规则', confirmed=False),

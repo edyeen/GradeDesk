@@ -32,6 +32,25 @@ _RECOVER = ('请等滚轮停止，确认没有其他扫描任务后，从系统�
             '若无法退出，请保存工作并重启电脑。也可改用整叠 PDF 导入。')
 
 
+def webscanner_executable():
+    """只从本机安装位置或系统程序目录启动，不从作业、用户配置或 PATH 找程序。"""
+    if os.name!='nt':return None
+    import winreg
+    for view in (winreg.KEY_WOW64_32KEY,winreg.KEY_WOW64_64KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\Hanvon\WebScanner',
+                                0,winreg.KEY_READ|view) as key:
+                folder=Path(winreg.QueryValueEx(key,'Path')[0])
+            if folder.is_absolute() and len(folder.drive)==2 and folder.name.lower()=='webscanner':
+                exe=folder/'WebScanner.exe'
+                if exe.is_file():return exe
+        except (OSError,ValueError,TypeError):
+            continue
+    root=Path(os.environ.get('ProgramFiles',''))
+    if root.is_absolute() and len(root.drive)==2:
+        return root/'Hanvon'/'WebScanner'/'WebScanner.exe'
+
+
 @contextmanager
 def _connection():
     try:
@@ -46,10 +65,10 @@ def _connection():
         try:client=open_service()
         except ConnectionRefusedError:
             import subprocess
-            exe=Path(r'C:\Program Files\Hanvon\WebScanner\WebScanner.exe')
-            if not exe.is_file():raise
             if _already_running():
                 raise ValueError('汉王 WebScanner 已运行但连接端口未响应。'+_RECOVER)
+            exe=webscanner_executable()
+            if not exe or not exe.is_file():raise
             subprocess.Popen([str(exe)],cwd=exe.parent,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             for attempt in range(20):
                 time.sleep(.35)
@@ -81,6 +100,7 @@ class FeedActivity:
         self.paths=0
         self.late_data=False
         self.copies=None
+        self.live=None
 
     def preserve(self,index,data):
         # 驱动可能只回传图像。把核验过的原始 PNG 分开保存，绝不加入驱动路径流。
@@ -113,6 +133,7 @@ class FeedActivity:
         except OSError:pass
 
     def tick(self):
+        if self.live:self.live.poll()
         now=time.monotonic()
         if now-self.poll<1:return
         self.poll=now
@@ -207,17 +228,22 @@ def _device(ws,cancel=None,trace=None):
     while True:
         key,value=_message(ws,deadline,cancel,trace=trace)
         if key=='devices':
-            if TWAIN_DEVICE not in [s.strip() for s in value.split('&&')]:
+            drivers=[s.strip() for s in value.split('&&') if s.strip().casefold()==TWAIN_DEVICE.casefold()]
+            if not drivers:
                 raise ValueError('WebScan 未列出 HW-3100 系列驱动，请确认设备、驱动及 USB 连接。')
-            return TWAIN_DEVICE
+            if len(drivers)!=1:
+                raise ValueError('WebScan 列出了多个同名驱动，请确认扫描设备后再试。')
+            return drivers[0]
 
 
 def repair_listener():
     """Restart only the installed local instance with no active TCP clients."""
     import subprocess
+    exe=webscanner_executable()
+    if not exe or not exe.is_file():raise ValueError('找不到本机汉王 WebScanner，请核对安装位置。')
     code=r"""
     $ErrorActionPreference='Stop'
-    $exe='C:\Program Files\Hanvon\WebScanner\WebScanner.exe'
+    $exe=$env:GRADEDESK_WEBSCANNER_EXE
     $me=(Get-Process -Id $PID).SessionId
     $targets=@(Get-Process WebScanner -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -eq $exe -and $_.SessionId -eq $me
@@ -232,6 +258,7 @@ def repair_listener():
     }
     """
     result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',code],
+                          env={**os.environ,'GRADEDESK_WEBSCANNER_EXE':str(exe)},
                           timeout=15,capture_output=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if result.returncode not in (0,3):
         raise ValueError('没有重启服务。请确认汉王程序已退出，再点检测。')
@@ -250,7 +277,7 @@ def _page(data, paper, index, encoded=None):
             raise ValueError('WebScan 未返回单页彩色 PNG，请检查驱动设置。')
         from core.scan_size import measurement
         if im.width*im.height>40_000_000:raise ValueError('单面扫描像素过高，请使用 300 DPI。')
-        info=measurement(im.size,paper,im.info.get('dpi'))
+        info=measurement(im.size,paper,im.info.get('dpi'),canvas_mm=(210,297))
         im.verify()
     return {'name':f'汉王扫描第 {index} 面','image':encoded or base64.b64encode(data).decode(),**info}
 
@@ -323,6 +350,8 @@ def _read_scan(ws,directory,paper,duplex,progress,notify=None,driver_ui=False,ca
     folder=Path(directory).resolve()
     activity=trace or FeedActivity(folder,progress,duplex=duplex,cancel=cancel)
     device=_device(ws,cancel,activity)
+    # 厂商 WebScan §6.1.2 仅在这两个开关均为 0 时保证采纳单双面、色彩和方向。
+    # 整套沿用上次设置可能跳过空白背面。未公开的曝光、纠偏、纸型参数不下发。
     command=dict(command='scan',device=device,showui=0,scannerdefaultsettings=0,
                  resolution=300,pixeltype=2,rotation=0,duplex=int(duplex),typefile=1,
                  multidoc=0,storepath=str(folder),headfile='GradeDesk')
@@ -330,22 +359,33 @@ def _read_scan(ws,directory,paper,duplex,progress,notify=None,driver_ui=False,ca
     ws.send(json.dumps(command,ensure_ascii=False))
     activity.last=activity.poll=time.monotonic()
     activity.record('start_feed',int(duplex))
+    activity.record('request_dpi',command['resolution'])
     try:
         pages=_collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity)
         activity.record('complete',len(pages))
         return pages
     except Exception:
         # Stop only this job on its original connection. Never reconnect and re-feed.
+        if abort:=getattr(cancel,'scan_grade_abort',None):
+            abort.set()
         activity.record('user_stop' if cancel is not None and cancel.is_set() else 'failed',activity.received)
         if cancel is not None and activity.stoppable:
             cancel.webscan_stop_ack=_stop_scan(ws,activity)
         raise
+    finally:
+        # 计时回调可能保留 activity 到批改结束，先释放暂存页列表和增强队列。
+        activity.live=None
 
 
 def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
     start=activity.last
     pages=[];paths=[];last_count=None;seen=set()
     digests=[]
+    live=None
+    if notify and not duplex and getattr(cancel,'scan_grade_progress',None):
+        from core.early_scan import WebScanPrefix
+        live=activity.live=WebScanPrefix(activity,paper,notify)
+        notify=live.confirm
     while True:
         try:
             key,value=_message(ws,start+3600,cancel,activity)
@@ -370,6 +410,7 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
         if key=='state' and value=='-1':
             activity.stoppable=False
             break
+        if live:live.poll()
         if key=='count':
             if len(value)>6 or not value.isdecimal():raise ValueError('汉王驱动报数异常。')
             count=last_count=int(value)
@@ -401,11 +442,14 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
             encoded=value if key=='encoded' else None
             data=base64.b64decode(encoded,validate=True) if encoded is not None else value
             if len(pages)>=200:raise ValueError('请分批扫描，每批最多 200 面。')
-            page=_page(data,paper,len(pages)+1,encoded)
-            try:activity.preserve(len(pages)+1,data)
-            except OSError as exc:raise ValueError('无法暂存回传图像，请检查恢复目录权限和磁盘空间。') from exc
+            digest=hashlib.sha256(data).digest()
+            page=live.match(len(pages),digest) if live else None
+            if page is None:
+                page=_page(data,paper,len(pages)+1,encoded)
+                try:activity.preserve(len(pages)+1,data)
+                except OSError as exc:raise ValueError('无法暂存回传图像，请检查恢复目录权限和磁盘空间。') from exc
             pages.append(page)
-            digests.append(hashlib.sha256(data).digest())
+            digests.append(digest)
             del data
             activity.record("received",len(pages))
             activity.received=len(pages)
@@ -425,6 +469,13 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
         raise ValueError('路径与图像面数不一致，请核对正反面。')
     for i,path in enumerate(paths,1):
         check(cancel)
+        if live and i-1 in live.early:
+            live.verify_file(i-1,path)
+            if i>len(digests):
+                pages.append(live.pages[i-1])
+                activity.received=len(pages)
+                activity.record('received',len(pages))
+            continue
         if not path.is_file() and i<=len(digests):continue
         if path.resolve().parent!=folder or path.is_symlink() or path.stat().st_size>_MAX:
             raise ValueError('扫描文件不在本次临时目录中或文件过大。')
@@ -437,11 +488,16 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel,activity):
             if notify:notify(pages)
         elif hashlib.sha256(data).digest()!=digests[i-1]:
             raise ValueError('回传图像与落盘文件顺序或内容不一致，已停止导入。')
+    if pages:
+        activity.record('first_width_px',pages[0]['scan_px'][0])
+        activity.record('first_height_px',pages[0]['scan_px'][1])
+        activity.record('effective_dpi',pages[0]['scan_dpi'])
     if not pages or (duplex and len(pages)%2):
         raise ValueError('未收到完整扫描页，请核对面数，双面扫描需要保留空白背面。')
     if last_count is not None and last_count not in (len(pages),len(pages)//(2 if duplex else 1)):
         raise ValueError('扫描仪报告数量与图像数量不符，请核对是否缺页。')
     check(cancel)
+    if live:live.finish(pages,paths)
     progress(f'汉王扫描完成 · {len(pages)} 面 · 扫描用时 {time.monotonic()-activity.first:.1f} 秒')
     return pages
 

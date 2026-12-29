@@ -1,6 +1,6 @@
 [package]
 name = "gradedesk-desktop"
-version = "3.0.0-alpha.11.1"
+version = "3.0.0-alpha.12"
 description = "GradeDesk Tauri v2 desktop shell backed by Python core/"
 authors = ["GradeDesk"]
 edition = "2021"

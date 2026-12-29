@@ -819,6 +819,7 @@ def check_key(rgb, questions, external=False, *, matched_ids=()):
         return []
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb
     groups = rails(rgb)[0] if external else []
+    recovered = None
     conflicts = []
     for q in questions:
         boxes = q.get('omr_boxes')
@@ -829,6 +830,17 @@ def check_key(rgb, questions, external=False, *, matched_ids=()):
                 g for g in groups
                 if len(g) == len(boxes) and max(abs(a - b) for a, b in zip(rect(g), rect(boxes))) < .035
             ]
+            if stack and not matches and len(boxes)>=3:
+                # 已按印刷题号匹配的示范卡，重涂可能吞掉首格或尾格。
+                # 原图要有其余格，且复测必须唯一检出与空白卡逐格重合的整排。
+                partial = [g for g in groups if len(g)==len(boxes)-1 and any(
+                    all(_overlap_box(a,b)>.65 for a,b in zip(g,part)) for part in (boxes[1:],boxes[:-1]))]
+                if len(partial)==1:
+                    if recovered is None:
+                        from core.student_card_layout import _layout
+                        recovered = [item['omr_boxes'] for item in _layout(gray)]
+                    matches = [g for g in recovered if len(g)==len(boxes) and
+                               all(_overlap_box(a,b)>.65 for a,b in zip(g,boxes))]
             if len(matches) != 1:
                 continue
             boxes = matches[0]

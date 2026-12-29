@@ -812,6 +812,21 @@ def create_app(
     def questions_add(payload: dict[str, Any]):
         return _run(lambda: wf.add_question(session, payload))
 
+    @app.get('/api/paper-score')
+    def paper_score_settings():
+        from server.paper_scoring import state
+        return _run(lambda: state(session))
+
+    @app.put('/api/paper-score')
+    def update_paper_score(payload: dict[str, Any]):
+        from server.paper_scoring import save
+        return _run(lambda: save(session, payload))
+
+    @app.put('/api/paper-score/position')
+    def move_paper_score(payload: dict[str, Any]):
+        from server.paper_scoring import move
+        return _run(lambda: move(session, payload))
+
     @app.put('/api/questions/{question_id}')
     def questions_update(question_id: str, payload: dict[str, Any]):
         return _run(lambda: wf.update_question(session, question_id, payload))
@@ -836,10 +851,25 @@ def create_app(
     def questions_redetect_card(payload: dict[str, Any]):
         return _run(lambda: wf.redetect_card(session, payload.get('layout_token')))
 
+    @app.post('/api/setup/demo-reread/preview')
+    def preview_demo_reread():
+        from server import demo_reread
+        return _run(lambda: demo_reread.preview(session))
+
+    @app.post('/api/setup/demo-reread')
+    def start_demo_reread(payload: dict[str, Any]):
+        from server import demo_reread
+        return _run(lambda: demo_reread.start(session, tasks, payload))
+
+    @app.post('/api/setup/demo-reread/apply')
+    def apply_demo_reread(payload: dict[str, Any]):
+        from server import demo_reread
+        return _run(lambda: demo_reread.apply_selected(session, payload))
+
     @app.post('/api/questions/ai-layout/preview')
     def preview_card_layout(payload: dict[str, Any]):
         from server import card_ai
-        return _run(lambda: card_ai.preview(session, payload.get('layout_token')))
+        return _run(lambda: card_ai.preview(session, payload.get('layout_token'), redo=payload.get('redo', False)))
 
     @app.post('/api/questions/ai-layout')
     def propose_card_layout(payload: dict[str, Any]):
@@ -924,6 +954,31 @@ def create_app(
             absent_student_ids=body.absent_student_ids,
         ))
 
+    @app.post('/api/batches/{batch_id}/ai-headers/preview')
+    def ai_header_preview(batch_id: str, payload: dict[str, Any]):
+        from server import roster_ai
+        return _run(lambda: roster_ai.preview(session, batch_id, payload))
+
+    @app.post('/api/batches/{batch_id}/ai-headers/start')
+    def ai_header_start(batch_id: str, payload: dict[str, Any]):
+        from server import roster_ai
+        return _run(lambda: roster_ai.start(session, tasks, batch_id, payload))
+
+    @app.post('/api/batches/{batch_id}/ai-headers/compare')
+    def ai_header_compare(batch_id: str, payload: dict[str, Any]):
+        from server import roster_ai
+        return _run(lambda: roster_ai.compare(session, batch_id, payload))
+
+    @app.post('/api/batches/{batch_id}/ai-headers/apply')
+    def ai_header_apply(batch_id: str, payload: dict[str, Any]):
+        from server import roster_ai
+        return _run(lambda: roster_ai.apply(session, batch_id, payload))
+
+    @app.post('/api/batches/{batch_id}/ai-headers/discard')
+    def ai_header_discard(batch_id: str, payload: dict[str, Any]):
+        from server import roster_ai
+        return _run(lambda: roster_ai.discard(session, batch_id, payload))
+
     @app.post('/api/batches/{batch_id}/auto-pair')
     def batches_auto_pair(batch_id: str, body: AutoPairBody):
         return _run(lambda: wf.start_auto_pair_task(
@@ -950,6 +1005,26 @@ def create_app(
         ))
 
     # ── Step 4: Review & Fast Issue Queue ──
+
+    @app.get('/api/review/ai/models')
+    def review_models():
+        from server import student_ai_review
+        return _run(lambda: student_ai_review.models(session))
+
+    @app.post('/api/review/ai/preview')
+    def review_preview(payload: dict[str, Any]):
+        from server import student_ai_review
+        return _run(lambda: student_ai_review.preview(session, payload))
+
+    @app.post('/api/review/ai')
+    def review_start(payload: dict[str, Any]):
+        from server import student_ai_review
+        return _run(lambda: student_ai_review.start(session, tasks, payload))
+
+    @app.post('/api/review/ai/apply')
+    def review_apply(payload: dict[str, Any]):
+        from server import student_ai_review
+        return _run(lambda: student_ai_review.apply(session, payload))
 
     @app.get('/api/review/state')
     def review_state():

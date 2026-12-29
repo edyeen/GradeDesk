@@ -404,52 +404,9 @@ def read(gray, boxes, *, baseline=None, multi=False):
     return letters[best_idx], levels, mode_note
 
 
-def _empty_on_print(gray, baseline, boxes, levels, number):
-    """只有带印刷字母的实扫空白卡才可证明未涂。低对比、浅涂和格外旁写仍待核。"""
-    if (baseline is None or baseline.shape != gray.shape or gray.ndim != 2
-            or len(levels) != len(boxes) or max(levels) >= .25):
-        return False
-    printed, _, _ = _cell_metrics(baseline, boxes)
-    if not printed or min(printed)<.035 or max(printed)>.23:
-        return False
-    if any(abs(a-b)>.025 for a,b in zip(printed,levels)):
-        return False
-    dx,dy = _micro_offset(gray,baseline,boxes)
-    h,w = gray.shape
-    nx,ny,nr,nb = [round(k*v) for k,v in zip((w,h,w,h),number)]
-    if min(nx,ny,w-nr,h-nb)<5:
-        return False
-    count = (baseline[ny:nb,nx:nr]<160).sum()
-    if count<8 or not .65*count <= (gray[ny+dy:nb+dy,nx+dx:nr+dx]<160).sum() <= 1.45*count:
-        return False
-    l,t,u,b = [round(k*v) for k,v in zip((w,h,w,h),rect(boxes))]
-    cell = min((u-l)//len(boxes), b-t)
-    if cell < 20:
-        return False
-    # 印刷框线可有约两个像素的配准差。框外也要检查，排除只在旁边写字母的情况。
-    margin = round(cell*1.4)
-    l,t,u,b = l-margin,t-margin,u+margin,b+margin
-    if min(l,t,w-u,h-b)<5:
-        return False
-    a = baseline[t:b,l:u]
-    s = gray[t+dy:b+dy,l+dx:u+dx]
-    kernel = np.ones((5,5),np.uint8)
-    delta = cv2.subtract(cv2.erode(a,kernel),s)
-    added = (delta>32) & (s<227)
-    lost = (cv2.subtract(cv2.erode(s,kernel),a)>55) & (a<180)
-    inner = added[margin:-margin,margin:-margin]
-    if inner.sum()>.025*cell**2 or added.mean()>.006 or lost.mean()>.002:
-        return False
-    faint = cv2.connectedComponentsWithStats(((delta>18)&(s<236)).astype(np.uint8))[2][1:,2:4]
-    if faint.max(initial=0) >= cell*.26:
-        return False
-    near = margin//2
-    areas = cv2.connectedComponentsWithStats(added[near:-near,near:-near].astype(np.uint8))[2][1:,4]
-    return int(areas.max(initial=0)) < max(5,.009*cell**2)
-
-
 def grade(q, gray, reg, paper, baseline=None, *, questions=(), physical_blank=False):
-    from core.omr_marks import place, _number
+    from core.omr_marks import place
+    from core.omr_pair import compare, registered
     from core.marks import variant
     boxes = q['omr_boxes']
     multi = '多选' in str(q.get('type', '')) or len(str(q.get('answer', '')).strip()) > 1
@@ -464,8 +421,14 @@ def grade(q, gray, reg, paper, baseline=None, *, questions=(), physical_blank=Fa
         raise ValueError(f"{q['id']} 涂卡题框、答案或对齐已变化，请重新核对。")
 
     ref = ''.join(sorted(set(raw_ref))) if multi else raw_ref
-    res = read(gray, boxes, baseline=baseline, multi=multi)
-    text, levels, reason = res[0], res[1], res[2]
+    empty = False
+    if physical_blank and registered(reg):
+        text, levels, reason, empty = compare(q, gray, baseline, questions, multi=multi)
+    elif (reg.get('accepted') is False or reg.get('alignment_failed')
+          or (physical_blank and 'accepted' in reg)):
+        text, levels, reason = '', [], '本面配准未通过，请核对页序和纸型'
+    else:
+        text, levels, reason = read(gray, boxes, baseline=baseline, multi=multi)
 
     if text:
         if multi:
@@ -493,19 +456,14 @@ def grade(q, gray, reg, paper, baseline=None, *, questions=(), physical_blank=Fa
         verdict=verdict, is_blank=False, uncertain=not text, reason=reason,
         read_box=q['write_box'], ink_bbox=box, answer_bbox=box,
         read_model='本地 OMR', omr_levels=levels, reviewed=bool(text),
+        omr_source='blank_diff' if physical_blank and registered(reg) else 'local',
         ink_state='ink' if text else 'uncertain', note=reason,
     )
     if ratio is not None:
         r['score_ratio'] = ratio
-    if (physical_blank and not text and not multi and reason.startswith('未见清晰填涂')
-            and reg.get('accepted') is True and reg.get('mode')!='ai_local' and not reg.get('paper_frame_warning')
-            and all(isinstance(reg.get(k,0),(int,float)) and 0<=reg.get(k,0)<=5
-                    for k in ('residual_px','heldout_p95_px'))
-            and not reg.get('alignment_failed') and _number({'reviewed':True},q,boxes)
-            and _empty_on_print(gray,baseline,boxes,levels,q['number_bbox'])):
-        note = '与空白卡印刷一致，选项内及周围均未见作答'
+    if empty:
         r.update(is_blank=True,verdict='incorrect',score_ratio=0.,uncertain=False,reviewed=True,
-                 ink_state='no_ink',reason=note,note=note,omr_blank_verified=True)
+                 ink_state='no_ink',omr_blank_verified=True)
     r.update(coordinate_space='template', check_style=variant(r['id']))
     place(r, q, paper, questions=questions)
     if r['position_pending']:

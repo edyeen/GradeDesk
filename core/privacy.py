@@ -1,4 +1,6 @@
 """Local redaction for model inputs and shareable diagnostics."""
+from hashlib import sha256
+import json
 import math
 import re
 
@@ -53,6 +55,25 @@ def mask_bands(image, bands):
     return image
 
 
+def suggestion_route(config):
+    """一次预览只允许指定接收方、协议、凭据与遮罩，避免保存密钥原文。"""
+    fields = ('url', 'model', 'protocol', 'provider', 'key', '_privacy_bands')
+    return sha256(json.dumps([config.get(k) for k in fields],sort_keys=True,default=str).encode()).hexdigest()
+
+
+def suggestion_record(record, stage, model):
+    """可选重读只保存用量、状态和所选路由，不把候选答案或理由存进作业。"""
+    clean, = diagnostics([record])['records']
+    clean.update(stage=stage, model=model, output='')
+    if record.get('finish_reason') in ('stop','length','max_tokens','content_filter','tool_calls'):
+        clean['finish_reason'] = record['finish_reason']
+    if (clean.get('has_error') or record.get('transport_failure')
+            or record.get('finish_reason') not in (None,'stop')
+            or not 200 <= clean.get('http_status',200) < 300):
+        clean.update(has_error=True, error='模型请求未正常完成，未采用结果。')
+    return clean
+
+
 def optional_edge_mask(settings):
     # A saved v117 preview may still have percentages. Only a new explicit
     # opt-in enables them in a grading request.
@@ -65,16 +86,63 @@ def optional_edge_mask(settings):
     raise ValueError('已启用四边遮罩，但尺寸设置不完整。请检查遮罩的四个百分比（0 到 40）后再试。')
 
 
-def masked_source_page(page, config):
+def card_header(page):
+    """兼容旧作业的空框。损坏的卷头不能当成没有设置。"""
+    from core.marks import valid_box
+    header = page.get('header_box')
+    if header is None or (isinstance(header, list) and not header):
+        return None
+    if not valid_box(header) or any(type(v) is bool for v in header):
+        raise ValueError('请先核对卷头范围，当前图片未发送。')
+    return header
+
+
+def mask_card_headers(image, *pages):
+    """覆盖当前页与同版底图的卷头框，给纸边差异略留余量。只在解码副本上执行。"""
+    h,w = image.shape[:2]
+    for page in pages:
+        header = card_header(page)
+        if header is None:
+            continue
+        x,y,u,v = header
+        image[max(0,int((y-.01)*h)):math.ceil((v+.01)*h),
+              max(0,int((x-.01)*w)):math.ceil((u+.01)*w)] = 255
+    return image
+
+
+def masked_source_page(page, config, *, card_template=None):
     """Only mask uncropped full-page inputs. Never change the local image or its reference."""
     bands = config.get('_privacy_bands')
-    if not bands or not any(bands):
+    cover = card_template is not None and (card_header(page) or card_header(card_template))
+    if not cover and not (bands and any(bands)):
         return page
     from core.geometry import decode, encode
     # A PDF text layer or an original image reference would defeat a visible mask.
-    result = encode(mask_bands(decode(page), bands), '已遮罩页面')
+    image = decode(page)
+    if cover:
+        mask_card_headers(image,page,card_template)
+    result = encode(mask_bands(image, bands) if bands else image, '已遮罩页面')
     if page.get('tag'):
         result['tag'] = page['tag']
+    return result
+
+
+def masked_card_sources(source, templates, config):
+    """尚无题框时一并发送底图和示范卡。其他资料不参与卡面配对。"""
+    demos = [page for page in source[len(templates):] if page.get('teacher_demo')]
+    if demos and len(demos) != len(templates):
+        raise ValueError('请核对示范卡与答题卡的页数，当前图片未发送。')
+    result = []
+    demo_side = 0
+    for i, page in enumerate(source):
+        if i < len(templates):
+            template = templates[i]
+        elif page.get('teacher_demo'):
+            template = templates[demo_side]
+            demo_side += 1
+        else:
+            template = {}
+        result.append(masked_source_page(page, config, card_template=template))
     return result
 
 

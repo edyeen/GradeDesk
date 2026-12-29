@@ -792,12 +792,10 @@ def endpoint_supports_vision(cfg: dict | None) -> bool:
 
 def _tier_models_for_vendor(vendor_id: str, chosen_model: str) -> tuple[str, str, str]:
     """Return (fast_primary, balanced_review, strong_analyze_or_judge) for smart_tier on one vendor."""
-    spec = CATALOG_BY_ID.get(vendor_id, {})
-    vision_models = [m['id'] for m in (spec.get('models') or ()) if m.get('vision')]
-    primary = chosen_model or (vision_models[0] if vision_models else '')
+    primary = chosen_model
     if vendor_id == 'dashscope' and primary in ('qwen3.8-flash', 'qwen3.7-flash'):
         return primary, 'qwen3.7-plus', 'qwen3.8-max'
-    if vendor_id == 'volcengine' and 'mini' in primary:
+    if vendor_id == 'volcengine' and primary == 'doubao-seed-2-0-mini-260428':
         return primary, 'doubao-seed-2-0-lite-260428', 'doubao-seed-2-0-lite-260428'
     if vendor_id == 'gemini' and 'flash' in primary:
         return primary, 'gemini-3.5-flash', 'gemini-3.8-flash'
@@ -858,14 +856,12 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
         active_vid = 'dashscope'
     active_vcfg = hub['vendors'][active_vid]
     active_model = str(active_vcfg.get('model') or '').strip()
-    active_vis_pref = _normalize_vision_pref(active_vcfg.get('vision'))
-    if not model_supports_vision(active_vid, active_model, vision_override=active_vis_pref):
-        spec_models = [m['id'] for m in CATALOG_BY_ID[active_vid].get('models', ()) if m.get('vision')]
-        if spec_models:
-            active_model = spec_models[0]
-
+    # 视觉型号是否可用取决于本机安装和账号权限。保留用户选择，缺项或纯文本由各阶段校验提示。
     fast_m, rev_m, strong_m = _tier_models_for_vendor(active_vid, active_model)
     preset = hub.get('preset') or 'smart_tier'
+    # 方舟的模型和 ep 接入点可能分别授权。默认拆题沿用供应商所选 ID，
+    # 不能因名称含 mini 就换成 Lite。保留复核、终审分层及显式拆题选择。
+    analyze_m = active_model if active_vid == 'volcengine' else strong_m
     disable_review = False
     effective_secondary = ''
     cross_family_missing = False
@@ -882,8 +878,8 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
         if sec_vid and sec_vid != active_vid and sec_vid in CATALOG_BY_ID and vendor_is_ready(hub, sec_vid):
             # Explicit user-selected secondary vendor (must still be enabled & ready)
             effective_secondary = sec_vid
-        else:
-            # Auto-pick ONLY an explicitly ready vendor from a DIFFERENT underlying model family (P1-3).
+        elif not sec_vid:
+            # 只有老师选择自动时，才从已启用且不同模型家族的视觉厂商中选择。
             effective_secondary = next(
                 (
                     v['id']
@@ -899,18 +895,10 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
                 ),
                 '',
             )
-        analyze_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
+        analyze_p = _make_endpoint_profile(base, hub, active_vid, analyze_m, thinking='low', timeout_cap=120)
         primary_p = _make_endpoint_profile(base, hub, active_vid, fast_m, thinking='off', timeout_cap=60)
         if effective_secondary:
             sec_m = str(hub['vendors'][effective_secondary].get('model') or '').strip()
-            if not model_supports_vision(
-                effective_secondary,
-                sec_m,
-                vision_override=hub['vendors'][effective_secondary].get('vision'),
-            ):
-                sec_vis = [m['id'] for m in CATALOG_BY_ID[effective_secondary].get('models', ()) if m.get('vision')]
-                if sec_vis:
-                    sec_m = sec_vis[0]
             review_p = _make_endpoint_profile(base, hub, effective_secondary, sec_m, thinking='off', timeout_cap=90)
             judge_p = _make_endpoint_profile(base, hub, effective_secondary, sec_m, thinking='low', timeout_cap=120)
         else:
@@ -935,12 +923,12 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
             svis = _normalize_vision_pref(scfg.get('vision'))
             return _make_endpoint_profile(base, hub, vid, m, thinking=th, timeout_cap=cap, stage_vision=svis)
 
-        analyze_p = pick_stage('analyze', active_vid, strong_m, 'low', 120)
+        analyze_p = pick_stage('analyze', active_vid, analyze_m, 'low', 120)
         primary_p = pick_stage('primary', active_vid, fast_m, 'off', 65)
         review_p = pick_stage('review', active_vid, rev_m, 'off', 90)
         judge_p = pick_stage('judge', active_vid, strong_m, 'low', 120)
     else:  # smart_tier
-        analyze_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
+        analyze_p = _make_endpoint_profile(base, hub, active_vid, analyze_m, thinking='low', timeout_cap=120)
         primary_p = _make_endpoint_profile(base, hub, active_vid, fast_m, thinking='off', timeout_cap=60)
         review_p = _make_endpoint_profile(base, hub, active_vid, rev_m, thinking='off', timeout_cap=90)
         judge_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
@@ -963,7 +951,7 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
         'effective_secondary': effective_secondary,
         'cross_family_missing': cross_family_missing,
         'inherited_defaults': {
-            'analyze': strong_m,
+            'analyze': analyze_m,
             'primary': fast_m,
             'review': rev_m,
             'judge': strong_m,
@@ -980,7 +968,8 @@ def _is_dashscope_official_default_smart_tier(hub: dict) -> bool:
         hub.get('preset') == 'smart_tier'
         and active_vid == 'dashscope'
         and str(active_vcfg.get('url') or '').strip().rstrip('/') == FLASH_URL.rstrip('/')
-        and str(active_vcfg.get('model') or '').strip() in ('qwen3.8-flash', '')
+        and str(active_vcfg.get('model') or '').strip() == 'qwen3.8-flash'
+        and active_vcfg.get('vision') != 'no' and active_vcfg.get('enabled') is not False
     )
 
 
@@ -1070,6 +1059,12 @@ def build_hub_answer_config(hub: dict, base: dict) -> dict:
 
     resolved = resolve_hub_stages(hub, base)
     analyze = copy.deepcopy(resolved['analyze'])
+    if hub.get('preset') == 'single_direct':
+        analyze['_disable_aux_locator'] = True
+    if hub.get('analyze_override'):
+        analyze['_analyze_source'] = 'override'
+    elif hub.get('preset') == 'custom_stages':
+        analyze['_analyze_source'] = 'stage'
     from core.vision_layout import uses_dashscope_official
     if uses_dashscope_official(analyze.get('url')) and analyze.get('protocol') == 'openai':
         # Full-page answers may take longer than a grading call. Keep user limits.
@@ -1263,14 +1258,40 @@ def model_api_base(url: str, protocol: str) -> str:
     return parts._replace(path=path).geturl()
 
 
-def model_http_error(status: int, body: str = '') -> str:
+def _not_found_hint(config, body):
+    """只展示内置公开标识，不回显私有路径、接入点、密钥或响应原文。"""
+    protocol = config.get('protocol', 'openai')
+    api = {'openai': 'OpenAI 兼容', 'anthropic': 'Anthropic', 'gemini': 'Gemini'}.get(protocol, '自定义')
+    model = config.get('model') or ''
+    public = next((m['id'] for v in PROVIDER_CATALOG for m in v.get('models', ()) if m['id'] == model), None)
+    label = public or ('ep-… 接入点' if model.startswith('ep-') else '自定义模型（ID 已隐藏）')
+    url = safe_urlsplit(config.get('url'))
+    ark = CATALOG_BY_ID['volcengine']['default_url']
+    if url and url.hostname == urlsplit(ark).hostname and url.port in (None, 443):
+        route = f'火山方舟 · {api} · {label}'
+        if protocol != 'openai' or urlsplit(model_api_base(config['url'], protocol)).path != urlsplit(ark).path:
+            return f'{route}。请核对地址和协议。方舟内置配置使用 OpenAI 兼容协议，Base URL 为 {ark}。'
+        try:
+            obj = json.loads(body)
+        except (ValueError, RecursionError):
+            obj = None
+        error = obj.get('error') if isinstance(obj, dict) else None
+        if isinstance(error, dict) and error.get('code') == 'InvalidEndpointOrModel.NotFound':
+            return f'{route}。方舟提示找不到模型或接入点，或当前账号无权访问。请核对模型 ID、接入点所在地域及访问权限。'
+        return f'{route}。请在方舟控制台核对模型 ID 或接入点、地域与权限，并检查接口地址。'
+    return f'{api} · {label}。请核对接口地址、协议、模型 ID 和访问权限。'
+
+
+def model_http_error(status: int, body: str = '', *, config=None) -> str:
     """Explain common gateway failures without echoing potentially sensitive server responses."""
     if status == 403 and 'error code: 1010' in body.lower():
         return 'HTTP 403（Cloudflare 1010），站点拒绝了当前客户端。请核对中转站的 API 地址或联系站点管理员。'
+    if status == 404 and config:
+        return 'HTTP 404 · ' + _not_found_hint(config, body)
     hint = {
         401: '接口未通过身份验证，请核对 API Key。',
         403: '网关拒绝访问，请检查接口地址、密钥权限或站点访问限制。',
-        404: '未找到接口，请核对 Base URL、协议和模型 ID。',
+        404: '未找到请求的资源，请核对接口地址、协议、模型 ID 和访问权限。',
         405: '请求方式不受支持，请核对 Base URL 和接口协议。',
         429: '已触发限流或配额不足，请稍后重试。',
     }.get(status, '请检查模型参数、权限、地址或余额。')
@@ -1567,7 +1588,7 @@ def _execute_json_request(req: urllib.request.Request, config: dict, raw: bytes,
                     record['usage'] = usage
         except Exception:
             pass
-        record['error'] = model_http_error(e.code, err_text)
+        record['error'] = model_http_error(e.code, err_text, config=config)
     except (ValueError, UnicodeDecodeError) as e:
         detail = '响应不是有效JSON' if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)) else str(e)
         record['error'] = '服务已响应，但' + detail + '。这不是网络超时。已保留收到的内容，未自动重试。'
@@ -1717,6 +1738,8 @@ def probe_vendor_connection(
         status_msg = probe_key(cfg)
         elapsed_ms = round((time.monotonic() - t0) * 1000)
         ok = status_msg == '连接和读图正常'
+        if ok and vendor_id == 'volcengine':
+            status_msg += '。仅验证当前模型，识题前请核对第 1 步的拆题模型'
         return {
             'ok': ok,
             'vision_tested': True,

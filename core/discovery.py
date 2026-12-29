@@ -88,8 +88,8 @@ def detect(exe):
             entry='wia:'+name.strip()
             if name.strip() and not any(k==entry for k,_ in scanners):
                 scanners.append((entry,'进纸能力未知'))
-    if Path(r'C:\Program Files\Hanvon\WebScanner\WebScanner.exe').is_file():
-        from core.hanvon_webscan import PROFILE
+    from core.hanvon_webscan import PROFILE, webscanner_executable
+    if (webscan:=webscanner_executable()) and webscan.is_file():
         scanners.append((PROFILE,'输稿器 · 免调图'))
     return scanners,printers
 

@@ -20,6 +20,10 @@ import { api, mediaUrl, subscribeTask } from '../api';
 import { numberConfirmation, numberReason, pendingNumbers, questionTitle, quickNumber } from '../cardNumbers';
 import { boundedOffset, enclosedIds, marquee, origin, pagePoint, toggleId, translated, type Point } from '../questionSelection';
 import { Modal } from './Modal';
+import { PaperScoreEditor } from './PaperScoreEditor';
+import { totalPoints } from '../paperScore';
+import { BoxHandles, QuestionBoxes } from './QuestionBoxes';
+import { adjustedBox, previewSingle, togetherOnDrag, withDraftChanges, type BoxDrag, type Focus } from '../questionBoxEdit';
 import type { BackendConfig, NormBox, QuestionItem, QuestionsState, WorkspaceState } from '../types';
 
 interface Step2AnswersViewProps {
@@ -43,6 +47,10 @@ export function Step2AnswersView({
 }: Step2AnswersViewProps) {
   const [data, setData] = useState<QuestionsState | null>(null);
   const [selectedId, setSelectedId] = useState<string>('');
+  const [boxFocus, setBoxFocus] = useState<Focus>('both');
+  const boxDrag = useRef<BoxDrag | null>(null);
+  const [boxPreview, setBoxPreview] = useState<QuestionItem | null>(null);
+  const carriedDraft = useRef<QuestionItem | null>(null);
   const [page, setPage] = useState(1);
   const [filter, setFilter] = useState<QuestionFilter>('all');
   const [reviewedNumbers, setReviewedNumbers] = useState(false);
@@ -62,6 +70,8 @@ export function Step2AnswersView({
   useEffect(() => setSyncOnly(graded), [state.project.id, graded]);
   const [zoom, setZoom] = useState(1);
   const [imgVersion, setImgVersion] = useState(() => Date.now());
+  const [scoring, setScoring] = useState(false);
+  useEffect(() => setScoring(false), [state.project.id]);
   const mediaVer = `${state.project.id}:${state.project.revision}:${imgVersion}`;
 
   const [draft, setDraft] = useState<QuestionItem | null>(null);
@@ -76,6 +86,7 @@ export function Step2AnswersView({
   const [drawCur, setDrawCur] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
+    boxDrag.current = null; setBoxPreview(null); setBoxFocus('both'); carriedDraft.current = null;
     setPicked([]); setOffset(origin); setArea(null); setUndo(null);
     setReviewedNumbers(false);
     setFilter(prev => prev === 'numbers' ? 'all' : prev);
@@ -109,7 +120,7 @@ export function Step2AnswersView({
   const numberCount = useMemo(() => pendingNumbers(data?.items ?? []).length, [data]);
   const needsNumbers = numberCount > 0;
   const canReturnForAnswers = reviewedNumbers || data?.items.some(q => !!q.card_number_source);
-  const editing = saving || dirtyDraft || moved || !!drawStart || !!area || !!confirmAction;
+  const editing = saving || dirtyDraft || moved || !!boxPreview || !!drawStart || !!area || !!confirmAction;
   const numberRequest = numberConfirmation(data, editing);
 
   useEffect(() => {
@@ -118,7 +129,8 @@ export function Step2AnswersView({
 
   useEffect(() => {
     if (selected) {
-      setDraft({ ...selected });
+      setDraft(carriedDraft.current?.id === selected.id ? carriedDraft.current : { ...selected });
+      carriedDraft.current = null;
       if (!batchMode) setPage(selected.page || 1);
     } else {
       setDraft(null);
@@ -154,7 +166,9 @@ export function Step2AnswersView({
     [data, page],
   );
   const chosen = pageQuestions.filter(q => picked.includes(q.id));
-  const shown = batchMode && moved ? pageQuestions.map(q => picked.includes(q.id) ? translated(q, offset) : q) : pageQuestions;
+  const shown = pageQuestions.map(q => batchMode && moved && picked.includes(q.id) ? translated(q, offset)
+    : boxPreview?.id === q.id ? boxPreview : q);
+  const focused = shown.find(q => q.id === selectedId);
   const targets = batchMode ? chosen : selected ? [selected] : [];
   const canUndo = undo && undo.token === data?.layout_token && !moved && !dirtyDraft && !saving;
 
@@ -162,7 +176,9 @@ export function Step2AnswersView({
     if (saving || moved) return;
     if (batchMode) {
       if (q.page === page) setPicked(ids => toggleId(ids, q.id));
-    } else if (!dirtyDraft) {
+    } else if (!dirtyDraft || selectedId === q.id) {
+      setBoxFocus('both');
+      setTool('select');
       setSelectedId(q.id);
       setPage(q.page);
     }
@@ -174,10 +190,77 @@ export function Step2AnswersView({
       setSelectedId(chosen[0]?.id ?? pageQuestions[0]?.id ?? '');
     }
     setPicked([]); setArea(null); gesture.current = null;
+    setBoxFocus('both');
     setTool(next); setError(null);
   }
 
+  function beginBox(e: PointerEvent<HTMLDivElement>) {
+    if (!data || saving || !e.isPrimary || e.button !== 0) return;
+    const node = e.target as Element;
+    const id = node.closest('[data-question]')?.getAttribute('data-question');
+    const field = node.getAttribute('data-field');
+    if (!id) { setBoxFocus(null); return; }
+    if (field !== 'write_box' && field !== 'number_bbox') return;
+    if (dirtyDraft && (id !== selectedId || draft?.page !== page)) {
+      setError('请先保存当前题目的草稿再切换。'); return;
+    }
+    const source = pageQuestions.find(q => q.id === id);
+    const start = normPoint(e);
+    if (!source?.[field] || !start) return;
+    const resize = node.hasAttribute('data-resize');
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    boxDrag.current = { source, field, pointer:e.pointerId, start, resize, token:data.layout_token,
+      together:togetherOnDrag(source, selectedId, boxFocus, resize) };
+    setError(null);
+    setSelectedId(id);
+    setBoxFocus(field);
+  }
+
+  function trackBox(e: PointerEvent<HTMLDivElement>, finish: boolean) {
+    const drag = boxDrag.current;
+    if (!drag || drag.pointer !== e.pointerId) return;
+    if (finish) boxDrag.current = null;
+    const pt = normPoint(e);
+    if (!pt || drag.token !== data?.layout_token || drag.source.page !== page || saving) {
+      boxDrag.current = null; setBoxPreview(null); return;
+    }
+    const delta = { x:pt.x-drag.start.x, y:pt.y-drag.start.y };
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (Math.hypot(delta.x*rect.width,delta.y*rect.height) < 3) {
+      setBoxPreview(null); setBoxFocus(drag.field); return;
+    }
+    const {source,field,together} = drag;
+    const bounded = together ? boundedOffset([source],delta) : delta;
+    const box = adjustedBox(source,field,bounded,drag.resize);
+    if (box.every((v,i) => Math.abs(v-source[field]![i]) < 1e-8)) { setBoxPreview(null); return; }
+    setBoxFocus(together ? 'both' : field);
+    setBoxPreview(together ? translated(source,bounded) : previewSingle(source,field,box));
+    if (finish) void saveBox(drag, box, bounded);
+  }
+
+  async function saveBox(drag: BoxDrag, box: NormBox, delta: Point) {
+    setSaving(true);
+    const body = {layout_token:drag.token, page, ids:[drag.source.id], sync_marks_only:graded};
+    try {
+      const res = await api.editQuestionBatch(drag.together
+        ? {...body,action:'move',dx:delta.x,dy:delta.y}
+        : {...body,action:'adjust',field:drag.field,box});
+      const saved = res.questions.items.find(q => q.id === drag.source.id);
+      if (dirtyDraft && draft && saved) carriedDraft.current = withDraftChanges(saved,drag.source,draft);
+      setData(res.questions);
+      setUndo(res.undo_id ? {id:res.undo_id,token:res.questions.layout_token,label:'调整题框'} : null);
+      onStateChange(res.state);
+      onNotify('题框已保存' + (graded ? '，判分和手动批注已保留，请重新导出' : '') + (dirtyDraft ? '，文字草稿未保存' : ''));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBoxPreview(null); setSaving(false);
+    }
+  }
+
   function beginSelection(e: PointerEvent<HTMLDivElement>) {
+    if (tool === 'select') { beginBox(e); return; }
     if (!batchMode || saving || e.button !== 0 || !e.isPrimary) return;
     const start = normPoint(e);
     if (!start) return;
@@ -189,6 +272,7 @@ export function Step2AnswersView({
   }
 
   function trackSelection(e: PointerEvent<HTMLDivElement>, finish = false) {
+    if (tool === 'select') { trackBox(e,finish); return; }
     const drag = gesture.current;
     const pt = normPoint(e);
     if (!drag || drag.pointer !== e.pointerId || !pt) return;
@@ -211,6 +295,7 @@ export function Step2AnswersView({
   }
 
   function cancelSelection() {
+    if (boxDrag.current) { boxDrag.current = null; setBoxPreview(null); }
     if (gesture.current) setOffset(gesture.current.offset);
     gesture.current = null;
     setArea(null);
@@ -292,6 +377,7 @@ export function Step2AnswersView({
     if (next) {
       focusNumber.current = next.id;
       setSelectedId(next.id);
+      setBoxFocus('both');
       setPage(next.page);
     }
   }
@@ -319,7 +405,7 @@ export function Step2AnswersView({
       setData(res.questions);
       onStateChange(res.state);
       const newest = res.questions.items[res.questions.items.length - 1];
-      if (newest) setSelectedId(newest.id);
+      if (newest) { setSelectedId(newest.id); setBoxFocus('both'); }
       onNotify('已新增题目，可在右侧编辑并在画布框选答题区');
     } catch (e) {
       setError((e as Error).message);
@@ -448,6 +534,7 @@ export function Step2AnswersView({
       : null;
 
   const totalCount = data?.items.length ?? 0;
+  const totalScore = totalPoints((data?.items ?? []).map(q => ({ points: q.paper_points ?? 1 })));
   const confirmedCount = data?.confirmed_count ?? 0;
 
   return (
@@ -473,6 +560,11 @@ export function Step2AnswersView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled={saving || dirtyDraft || moved || !totalCount} onClick={()=>setScoring(true)}
+            className="rounded-lg border border-teal-300 bg-teal-50 px-3 py-1.5 text-xs font-medium text-teal-800 disabled:opacity-50"
+            title={dirtyDraft ? '请先保存题目修改' : '按大题或小题赋分，设置卷面成绩'}>
+            题目分值 · {totalScore} 分
+          </button>
           <button
             type="button"
             disabled={saving || dirtyDraft || batchMode || !data?.blank_count}
@@ -534,6 +626,13 @@ export function Step2AnswersView({
         请先保存草稿。
         <button type="button" className="ml-3 underline" disabled={saving} onClick={() => setDraft(selected)}>放弃本次修改</button>
       </div>}
+      {scoring && <PaperScoreEditor onClose={()=>setScoring(false)} preview={mediaUrl(backend, 'blank', 0, mediaVer)}
+        onSaved={()=>{
+          setScoring(false);
+          void load();
+          void api.projectState().then(onStateChange).catch(e=>setError(e.message));
+          onNotify('分值已同步到本作业，原判分保留。');
+        }}/>}
       <Modal open={!!confirmAction} onClose={() => setConfirmAction(null)}
         title={confirmAction === 'delete' ? `确认删除这 ${targets.length} 道题？` : `同步第 ${page} 面的 ${targets.length} 道题？`}
         footer={<>
@@ -597,7 +696,7 @@ export function Step2AnswersView({
                     key={q.id}
                     type="button"
                     onClick={() => choose(q)}
-                    disabled={saving || moved || dirtyDraft || (batchMode && q.page !== page)}
+                    disabled={saving || moved || (dirtyDraft && selectedId !== q.id) || (batchMode && q.page !== page)}
                     aria-pressed={active}
                     className={`flex w-full flex-col rounded-lg border px-2 py-1.5 text-left transition disabled:opacity-60 ${
                       active
@@ -622,6 +721,7 @@ export function Step2AnswersView({
                     </div>
                     <div className="w-full truncate text-[11px] leading-4 text-slate-500">
                       {q.card_number_pending && <span className="mr-1 font-medium text-amber-800" title={numberReason(q)}>待核号</span>}
+                      {q.paper_points !== undefined && q.paper_points !== 1 && <span className="mr-1 text-teal-800">{q.paper_points} 分 ·</span>}
                       {q.answer || (!q.card_number_pending && '未填答案')}
                     </div>
                   </button>
@@ -643,7 +743,7 @@ export function Step2AnswersView({
                   disabled={saving || moved || dirtyDraft}
                   onClick={() => {
                     if (i + 1 === page) return;
-                    setPicked([]); setPage(i + 1);
+                    setPicked([]); setPage(i + 1); setBoxFocus('both');
                     if (!batchMode) setSelectedId(data?.items.find(q => q.page === i + 1)?.id ?? '');
                   }}
                   className={`rounded-md px-2.5 py-1 font-medium transition ${
@@ -688,10 +788,13 @@ export function Step2AnswersView({
                 <Undo2 className="h-3.5 w-3.5" />撤销{undo.label}
               </button>
             )}
-            {!batchMode && !!selected?.omr_boxes?.length && (
+            {tool === 'select' && <span className="text-xs text-teal-800">
+              列表选双框，单击选一框。拖框移动，拖右下角缩放。{graded && '拖动保留判分和手调批注。'}
+            </span>}
+            {!batchMode && tool !== 'select' && !!selected?.omr_boxes?.length && (
               <span className="text-xs text-teal-800">重画绿框时请框住整组选项，蓝色小框将同步调整。</span>
             )}
-            {!batchMode && graded && (
+            {tool === 'draw_write' && graded && (
               <label className="flex cursor-pointer items-center gap-1 text-xs text-teal-800" title="已逐卷手动调整的批注保持原位。改动答案或需要重新识别时请取消勾选。">
                 <input type="checkbox" checked={syncOnly} onChange={(e) => setSyncOnly(e.target.checked)} />
                 重画书写框时只同步各批批注，保留判分
@@ -756,7 +859,7 @@ export function Step2AnswersView({
                   onMouseLeave={() => {
                     if (drawStart) void onStageMouseUp();
                   }}
-                  style={{ width: `${Math.round(680 * zoom)}px`, touchAction: batchMode ? 'none' : 'auto' }}
+                  style={{ width: `${Math.round(680 * zoom)}px`, touchAction: batchMode || tool === 'select' ? 'none' : 'auto' }}
                   className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
                     tool !== 'select' ? 'cursor-crosshair' : 'cursor-default'
                   }`}
@@ -775,47 +878,9 @@ export function Step2AnswersView({
                     preserveAspectRatio="none"
                     className="pointer-events-none absolute inset-0 h-full w-full"
                   >
-                    {shown.map((q) => {
-                      const isSel = batchMode ? picked.includes(q.id) : q.id === selectedId;
-                      return (
-                        <g key={q.id} data-question={q.id}
-                           onClick={() => { if (tool === 'select') choose(q); }}
-                           className={batchMode ? (isSel ? 'pointer-events-auto cursor-move' : 'pointer-events-auto cursor-pointer') : ''}>
-                          {q.write_box && (
-                            <rect
-                              x={q.write_box[0] * 1000}
-                              y={q.write_box[1] * 1000}
-                              width={(q.write_box[2] - q.write_box[0]) * 1000}
-                              height={(q.write_box[3] - q.write_box[1]) * 1000}
-                              fill={isSel ? 'rgba(13, 148, 136, 0.18)' : 'rgba(13, 148, 136, 0.06)'}
-                              stroke={isSel ? '#0D9488' : 'rgba(13, 148, 136, 0.6)'}
-                              strokeWidth={isSel ? 3.5 : 1.8}
-                              vectorEffect="non-scaling-stroke"
-                              className={tool === 'select' ? 'pointer-events-auto cursor-pointer' : ''}
-                            />
-                          )}
-                          {Array.isArray(q.omr_boxes) && q.omr_boxes.map((cell, i) => Array.isArray(cell) && cell.length === 4 && (
-                            <rect key={i} x={cell[0] * 1000} y={cell[1] * 1000}
-                              width={(cell[2] - cell[0]) * 1000} height={(cell[3] - cell[1]) * 1000}
-                              fill="none" stroke={isSel ? '#2563EB' : '#2563EB99'}
-                              strokeWidth={isSel ? 1.8 : 1} vectorEffect="non-scaling-stroke" pointerEvents="none" />
-                          ))}
-                          {q.number_bbox && (
-                            <rect
-                              x={q.number_bbox[0] * 1000}
-                              y={q.number_bbox[1] * 1000}
-                              width={(q.number_bbox[2] - q.number_bbox[0]) * 1000}
-                              height={(q.number_bbox[3] - q.number_bbox[1]) * 1000}
-                              fill={isSel ? 'rgba(217, 119, 6, 0.2)' : 'rgba(217, 119, 6, 0.06)'}
-                              stroke={isSel ? '#D97706' : 'rgba(217, 119, 6, 0.65)'}
-                              strokeWidth={isSel ? 3 : 1.5}
-                              vectorEffect="non-scaling-stroke"
-                              className={tool === 'select' ? 'pointer-events-auto cursor-pointer' : ''}
-                            />
-                          )}
-                        </g>
-                      );
-                    })}
+                    {shown.map(q => <QuestionBoxes key={q.id} item={q}
+                      focus={batchMode ? (picked.includes(q.id) ? 'both' : null) : q.id === selectedId ? boxFocus : null}
+                      interactive={tool === 'select'} batch={batchMode} />)}
 
                     {area && <rect x={area[0] * 1000} y={area[1] * 1000} width={(area[2] - area[0]) * 1000}
                       height={(area[3] - area[1]) * 1000} fill="#0D948820" stroke="#0F766E" strokeWidth={2}
@@ -835,6 +900,7 @@ export function Step2AnswersView({
                     )}
                   </svg>
 
+                  {tool === 'select' && focused && <BoxHandles item={focused} focus={boxFocus}/>}
                   {/* Floating Labels for Selected Box */}
                   {shown.map((q) => {
                     const box = q.write_box || q.number_bbox;
@@ -850,7 +916,7 @@ export function Step2AnswersView({
                         onClick={e => { if (!batchMode || e.detail === 0) choose(q); }}
                         style={{
                           left: `${box[0] * 100}%`,
-                          top: `${Math.max(0, box[1] * 100 - 2.4)}%`,
+                          top: `${box[1] * 100}%`, transform: 'translateY(-100%)',
                         }}
                         className={`absolute rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none shadow-2xs transition ${
                           isSel

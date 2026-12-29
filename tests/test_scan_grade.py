@@ -1,15 +1,18 @@
 """Offline simulated feeder notifications; no device or model access."""
 import io
+import json
+import time
+from contextlib import nullcontext
 import os
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from core.geometry import encode,decode
 from core.batching import latest_runs, offset_for, print_plan
@@ -199,6 +202,202 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(load_project(self.s.path)['layout_engine_version'],87)
         self.assert_first_preserved(first,rev)
 
+    def web_driver(self, frames):
+        """只替换 WebSocket，保留真实输稿器、增强、卡面检查与事务路径。"""
+        from core import hanvon_webscan as web
+        root=Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict('os.environ',LOCALAPPDATA=str(root)))
+        self.recovery=root/'GradeDesk'/'ScanRecovery'
+        self.capture.side_effect=capture_scan
+        self.ws=Mock()
+        self.enterContext(patch.object(web,'_connection',return_value=nullcontext(self.ws)))
+        def events():
+            yield '@HWDevice@'+web.TWAIN_DEVICE
+            command=json.loads(self.ws.send.call_args.args[0])
+            self.assertEqual((command['command'],command['duplex'],command['showui']),('scan',0,0))
+            yield from frames(Path(command['storepath']))
+            yield '@HWStateInfo@-1'
+        incoming=events()
+        def receive(timeout):
+            if json.loads(self.ws.send.call_args.args[0])['command']=='stopscan':
+                return '@HWStateInfo@5'
+            frame=next(incoming)
+            if frame is None:
+                time.sleep(min(.08,timeout))
+                raise TimeoutError
+            return frame
+        self.ws.recv.side_effect=receive
+
+    @staticmethod
+    def printed_card(offset=0):
+        stream=io.BytesIO()
+        image=Image.new('RGB',(2480,3508),'white')
+        draw=ImageDraw.Draw(image)
+        for y in range(400,3000,260):
+            draw.rectangle((200+offset,y,2230,y+12),fill='black')
+        image.save(stream,'PNG',dpi=(300,300))
+        return stream.getvalue()
+
+    def wait_for_grade(self):
+        deadline=time.monotonic()+8
+        while not any('已批 1 份' in msg for msg in self.tasks.progress):
+            self.assertLess(time.monotonic(),deadline,'后续页被阻塞，首份仍未批完')
+            yield None
+        self.assertTrue(self.started.is_set())
+        self.assertFalse(self.s.project['runs'] or self.s.project['submissions'])
+
+    def test_webscan_stable_student_card_before_any_driver_reply_once_in_order(self):
+        self.s.project['card_mode']=True
+        one,two=self.printed_card(),self.printed_card(100)
+        def frames(folder):
+            path=folder/'GradeDesk000000.png'
+            path.write_bytes(one[:-20])
+            for _ in range(6):yield None
+            self.grade.assert_not_called()
+            with path.open('wb') as writing:
+                writing.write(one)
+                writing.flush()
+                if os.name=='nt':
+                    for _ in range(6):yield None
+                    self.grade.assert_not_called()
+            yield from self.wait_for_grade()
+            self.assertTrue(any('已扫 1 面' in m and '已批 1 份' in m for m in self.tasks.progress))
+            second=folder/'GradeDesk000001.png'
+            second.write_bytes(two)
+            yield '@HWNum@2'
+            for file,raw in [(path,one),(second,two)]:
+                yield '@HWPathInfo@'+str(file)
+                yield raw
+        self.web_driver(frames)
+        result=self.start()
+        self.assertEqual(result['fully_completed'],2)
+        self.assertEqual(self.grade.call_count,2)
+        project=load_project(self.s.path)
+        self.assertEqual([r['submission'] for r in project['runs']],[0,1])
+        self.assertEqual([image_bytes(s['pages'][0]['raw_scan']) for s in project['submissions']],[one,two])
+        self.assertEqual(len(project['records']),2)
+        log=(self.recovery/'scan_timing.log').read_text(encoding='utf8')
+        self.assertLess(log.index(' stable 1'),log.index(' grade_start 1'))
+        self.assertLess(log.index(' graded 1'),log.index(' received 1'))
+        self.assertFalse(hasattr(self.tasks.cancel,'scan_grade_record'))
+        self.assertFalse(list(self.recovery.glob('*/GradeDesk*.png')))
+
+    def test_webscan_image_only_delivers_without_next_callback(self):
+        one=self.printed_card()
+        def frames(folder):
+            yield one
+            yield from self.wait_for_grade()
+            yield one  # 不同进纸序号即使像素相同也不能误删。
+        self.web_driver(frames)
+        self.assertEqual(self.start()['fully_completed'],2)
+        self.assertEqual(self.grade.call_count,2)
+
+    def test_webscan_path_only_out_of_order_grades_and_staged_review(self):
+        first,second=self.printed_card(),self.printed_card(100)
+        release=Event()
+        finished=[]
+        aligned=[self.pages[1],self.pages[2]]
+        def grading(cfg,qs,templates,sub,*args,**kw):
+            n=int(sub['name'].split('/')[-1])-1
+            if n==0:
+                self.started.set()
+                self.assertTrue(release.wait(8),'第二张未能在首份批改时进入批改')
+            result=self.fake_grade(cfg,qs,templates,sub,*args,**kw)
+            result['review_pages']={'1':aligned[n]}
+            finished.append(n)
+            if n==1:release.set()
+            return result
+        self.grade.side_effect=grading
+        def frames(folder):
+            a,b=folder/'GradeDesk000000.png',folder/'GradeDesk000001.png'
+            a.write_bytes(first)
+            deadline=time.monotonic()+8
+            while not self.started.is_set():
+                self.assertLess(time.monotonic(),deadline)
+                yield None
+            b.write_bytes(second)
+            while not release.is_set():
+                self.assertLess(time.monotonic(),deadline)
+                yield None
+            self.assertFalse(self.s.project.get('batches'))
+            yield '@HWPathInfo@'+str(a)
+            yield '@HWPathInfo@'+str(b)
+        self.web_driver(frames)
+        from core.scan_staging import stage_scan_image
+        with patch('core.scan_staging.stage_scan_image',wraps=stage_scan_image) as stage:
+            result=self.start()
+        self.assertEqual(result['fully_completed'],2)
+        self.assertEqual(finished,[1,0])
+        self.assertEqual(self.grade.call_count,2)
+        saved=load_project(self.s.path)
+        self.assertEqual([r['submission'] for r in saved['runs']],[0,1])
+        self.assertEqual([image_bytes(r['review_pages']['1']) for r in saved['runs']],
+                         [image_bytes(p) for p in aligned])
+        for page in aligned:
+            self.assertTrue(any(c.args[1] is page['image'] for c in stage.call_args_list))
+
+    def test_webscan_unconfirmed_extra_page_prevents_save(self):
+        one=self.printed_card()
+        def frames(folder):
+            (folder/'GradeDesk000000.png').write_bytes(one)
+            yield from self.wait_for_grade()
+            (folder/'GradeDesk000002.png').write_bytes(one)
+            yield one
+        self.web_driver(frames)
+        with self.assertRaisesRegex(ValueError,'未确认的页面'):
+            self.start()
+        self.assertFalse(self.s.project['runs'] or self.s.project['submissions'])
+        self.assertEqual(self.grade.call_count,1)
+
+    def test_webscan_early_page_conflict_no_retry_and_keeps_recovery(self):
+        one,two=self.printed_card(),self.printed_card(100)
+        def frames(folder):
+            (folder/'GradeDesk000000.png').write_bytes(one)
+            yield from self.wait_for_grade()
+            yield two
+        self.web_driver(frames)
+        with self.assertRaisesRegex(ValueError,'顺序或内容不一致'):
+            self.start()
+        self.assertEqual(self.grade.call_count,1)
+        self.assertFalse(self.s.project['runs'] or self.s.project['submissions'])
+        self.assertEqual(len(self.s.project['records']),1)
+        self.assertEqual([p.read_bytes() for p in self.recovery.rglob('Page*.png')],[one])
+
+    def test_webscan_same_stamp_change_after_image_reply_aborts(self):
+        one=self.printed_card()
+        def frames(folder):
+            path=folder/'GradeDesk000000.png'
+            path.write_bytes(one)
+            yield from self.wait_for_grade()
+            yield '@HWPathInfo@'+str(path)
+            yield one
+            stamp=path.stat()
+            path.write_bytes(one[:-1]+b'x')
+            os.utime(path,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+        self.web_driver(frames)
+        with self.assertRaisesRegex(ValueError,'顺序或内容不一致'):
+            self.start()
+        self.assertEqual(self.grade.call_count,1)
+        self.assertFalse(self.s.project['runs'] or self.s.project['submissions'])
+        self.assertEqual([p.read_bytes() for p in self.recovery.rglob('Page*.png')],[one])
+
+    def test_webscan_stop_after_first_result_preserves_uncommitted_scan(self):
+        one=self.printed_card()
+        def frames(folder):
+            (folder/'GradeDesk000000.png').write_bytes(one)
+            yield from self.wait_for_grade()
+            self.tasks.cancel.set()
+            yield None
+        self.web_driver(frames)
+        with self.assertRaisesRegex(ValueError,'取消'):
+            self.start()
+        self.assertEqual(self.grade.call_count,1)
+        self.assertFalse(self.s.project['runs'] or self.s.project['submissions'])
+        self.assertEqual(len(self.s.project['records']),1)
+        self.assertEqual([p.read_bytes() for p in self.recovery.rglob('Page*.png')],[one])
+        self.assertEqual([json.loads(c.args[0])['command'] for c in self.ws.send.call_args_list],
+                         ['GetDeviceList','scan','stopscan'])
+
     def naps(self,driver='wia'):
         root=Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.dict('os.environ',LOCALAPPDATA=str(root)))
@@ -292,6 +491,32 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.grade.call_args.args[4],[184,260])
         pages=load_project(self.s.path)['submissions'][1]['pages']
         self.assertTrue(scan_problem(pages))
+
+    def test_naps_bulk_export_first_grade_does_not_wait_for_last_decode(self):
+        from core.early_scan import NapsPages
+        self.naps('twain')
+        first,second=self.jpeg(),self.jpeg('gray')
+        def driver(args,cancel,timeout,on_line,**kw):
+            on_line('Scanned page 2.')
+            on_line('Exporting image 1 of 2')
+            self.assertTrue(any('驱动报数 2 面' in x and '已批 0 份' in x for x in self.tasks.progress))
+            folder=self.folder(args)
+            (folder/'page-0001.jpg').write_bytes(first)
+            (folder/'page-0002.jpg').write_bytes(second)
+            self.grade.assert_not_called()
+            return self.console.return_value
+        self.console.side_effect=driver
+        original=NapsPages._read
+        def read(stream,path,stamp):
+            if path.name=='page-0002.jpg':
+                self.assertTrue(self.started.wait(4),'整叠导出后仍等待所有页解码')
+                self.assertFalse(self.s.project['runs'])
+            return original(stream,path,stamp)
+        with patch.object(NapsPages,'_read',read):
+            self.assertEqual(self.start()['fully_completed'],2)
+        self.assertTrue(any('整叠导出' in x for x in self.tasks.progress))
+        self.assertEqual(self.grade.call_count,2)
+        self.assertEqual([image_bytes(s['pages'][0]) for s in load_project(self.s.path)['submissions']],[first,second])
 
     def test_naps_callback_failure_stops_driver_without_retry(self):
         self.naps()

@@ -36,6 +36,19 @@ class ReviewPositionTests(unittest.TestCase):
         self.session.project.update(revision=1, questions=[self.q], runs=[self.run],
                                     submissions=[dict(batch_id='B', mapping=[1])], batches=[dict(id='B')])
 
+    def test_class_identity_in_run_summary_does_not_change_indices_or_pairing(self):
+        project = self.session.project
+        project['batches'] = [dict(id=key,name='同名练习',classroom=dict(id=key,name='同名班'))
+                              for key in ('a','b')] + [dict(id='c')]
+        project['submissions'] = [dict(batch_id=k,mapping=[1],student_name='示例同名') for k in 'abc']
+        project['runs'] = [dict(deepcopy(self.run),submission=i) for i in range(3)]
+        before = deepcopy(project['submissions'])
+        result = get_review_state(self.session)
+        self.assertEqual([(r['run_index'],r['class_id'],r['class_name']) for r in result['runs']],
+                         [(0,'a','同名班'),(1,'b','同名班'),(2,'','')])
+        self.assertEqual([it['run_index'] for it in result['issues']],[0,1,2])
+        self.assertEqual(project['submissions'],before)
+
     def edit(self, **changes):
         return update_review_item(self.session, 0, 'Q1', changes)
 

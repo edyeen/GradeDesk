@@ -2,6 +2,7 @@
 import base64, copy, csv, hashlib, io, json, os, shutil, sqlite3, sys, tempfile, threading, time, uuid
 from pathlib import Path
 from core import dialog_ui
+from core import paper_scores
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox,simpledialog
 from PIL import Image
@@ -1129,11 +1130,11 @@ class Workflow:
             self.template_editor()
             return
         pure_omr=bool(qs) and all(q.get('omr_boxes') for q in qs)
-        try:c,reviewer,scope=self.grade_connections()
-        except ValueError as e:
-            if pure_omr:
-                c,reviewer,scope={'model':'本地 OMR','provider':'本地色块识别','_grading_mode':'fast','grading_max_workers':4,'_pool_key_count':1},None,'issues'
-            else:
+        if pure_omr:
+            c,reviewer,scope={'model':'本地 OMR','provider':'本地色块识别','_grading_mode':'fast','grading_max_workers':4,'_pool_key_count':1},None,'issues'
+        else:
+            try:c,reviewer,scope=self.grade_connections()
+            except ValueError as e:
                 messagebox.showerror('检查批改连接',str(e));self.grading_connection_settings();return
         if self.project.get('layout_engine_version',0)<86:
             self.invalidate();self.project['calibrations']={};self.project['layout_engine_version']=86
@@ -1187,7 +1188,8 @@ class Workflow:
                 messagebox.showerror('无法保存批改草稿',str(exc));return
         mode_name=MODE_LABELS.get(c.get('_grading_mode'),'手动模型组合')
         mode_name+=' · '+' → '.join(route)
-        rev=self.project['revision'];paper=self.paper_size();templates=copy.deepcopy(self.project['blank']);subs=copy.deepcopy(self.project['submissions']);self.cancel_batch=False
+        from core.omr_pair import card_templates
+        rev=self.project['revision'];paper=self.paper_size();templates=copy.deepcopy(card_templates(self.project));subs=copy.deepcopy(self.project['submissions']);self.cancel_batch=False
         work=[(i,copy.deepcopy(old),targets) for i,old,targets in requested]
         self.batch_progress_bar.configure(maximum=len(work),value=0)
         self.batch_progress_text.set(f'{mode_name} · 0/{len(work)} 份')
@@ -1582,7 +1584,7 @@ class Workflow:
                     remember_print_pdf(side,sig,output)
                     path,manifest,sha=output
                     jobs.append({'id':uuid.uuid4().hex,'batch_id':bid,'side':side,'path':str(path),'order':manifest,
-                                 'status':'已导出未确认打印','revision':rev,'sha256':sha,'snapshot':snap})
+                                 'status':'已导出未确认打印','revision':rev,'sha256':sha,'snapshot':snap,**paper_scores.job_fields(plan)})
                     exported.append(Path(path).name)
                 rows=[]
                 for q in qs:
@@ -1616,7 +1618,7 @@ class Workflow:
         remember_print_pdf(side,signature,output)
         path,manifest,sha=output
         job={'id':uuid.uuid4().hex,'batch_id':bid,'side':side,'path':str(path),'order':manifest,
-             'status':'已导出未确认打印','revision':self.project['revision'],'sha256':sha,'snapshot':self.print_snapshot(bid)}
+             'status':'已导出未确认打印','revision':self.project['revision'],'sha256':sha,'snapshot':self.print_snapshot(bid),**paper_scores.job_fields(plan)}
         self.project.setdefault('print_jobs',[]).append(job);self.last_pdf=str(path);self.checkpoint()
         return job
 
@@ -1723,7 +1725,7 @@ class Workflow:
                 remember_print_pdf(side,signature,output)
                 path,manifest,sha=output
                 return {'id':uuid.uuid4().hex,'batch_id':bid,'side':side,'path':str(path),'order':manifest,
-                        'status':'已导出未确认打印','revision':rev,'sha256':sha,'snapshot':snap}
+                        'status':'已导出未确认打印','revision':rev,'sha256':sha,'snapshot':snap,**paper_scores.job_fields(plan)}
             def done(job_rec):
                 self.project.setdefault('print_jobs',[]).append(job_rec);self.last_pdf=job_rec['path']
                 self.checkpoint();self.update_print_status()
@@ -1890,7 +1892,7 @@ class Workflow:
                 if snapshot!=self.print_snapshot(bid):raise ValueError('审核结果已变化，请重新点击打印')
                 job={'id':uuid.uuid4().hex,'batch_id':bid,'side':0 if both else side,'mode':mode,'path':str(path),'order':_face_manifest(plan,side) if compensate else manifest,
                      'pdf_order':manifest,'driver_reverses':compensate,
-                     'status':'正在发送，勿重复','revision':self.project['revision'],'sha256':sha,'snapshot':snapshot}
+                     'status':'正在发送，勿重复','revision':self.project['revision'],'sha256':sha,'snapshot':snapshot,**paper_scores.job_fields(plan)}
                 self.project.setdefault('print_jobs',[]).append(job);self.last_pdf=str(path);self.checkpoint()
                 def done(_):
                     job['status']='已发送，待教师确认出纸';self.checkpoint()
@@ -2113,6 +2115,9 @@ class Workflow:
         job=next((j for j in reversed(jobs) if j['batch_id']==bid and j['status'] in
                   ('已发送，待教师确认出纸','发送状态未知，先检查队列')),None)
         if not job:return
+        if job.get('stale') or job.get('id') in paper_scores.outdated_jobs(self.project, [job]):
+            messagebox.showwarning('记录已过期',job.get('stale_reason') or paper_scores.CHANGED)
+            return
         if messagebox.askyesno('确认实际完成','确认最近导出的这一面的全部纸张已实际打印完成？卡纸或漏页请选择否。'):
             job['status']='教师确认完成';self.checkpoint();self.status.set('已记录该面打印完成')
     def export_stats(self):
@@ -2357,6 +2362,8 @@ class Workflow:
         runs={index:{key:run.get(key) for key in ('results','registrations','coordinate_space','revision')}
               for index,run in latest_runs(self.project,bid).items()}
         data={'runs':runs,'marks':mark_options(getattr(self,'mark_options',None)),'settings':self.device_settings(),'revision':self.project['revision'],'submissions':[(i,s.get('excluded',False)) for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid],'calibration':self.project.get('calibrations',{}).get(bid),'paper_frames':self.project.get('batch_print_frames',{}).get(bid)}
+        if paper_scores.settings(self.project)['enabled']:
+            data['paper_stamps'] = {i:stamp for i,stamp in paper_scores.stamps(self.project).items() if i in runs}
         return hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     def printer_setup(self):
         if self.locked():return

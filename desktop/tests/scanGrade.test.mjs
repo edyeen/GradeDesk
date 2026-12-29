@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { api, mediaUrl, singleScanSources } from '../src/api.ts';
 import { webScanProfile } from '../src/hanvon.ts';
-import { scanGradeBlocker, scanGradeDevice, scanGradeOutcome } from '../src/scanGrade.ts';
+import { scanGradeBlocker, scanGradeDevice, scanGradeHint, scanGradeOutcome } from '../src/scanGrade.ts';
+
+test('提示逐页和整叠导出的区别，部分完成不计入批完', () => {
+  assert.match(scanGradeHint('NAPS2 · wia:模拟'), /逐页导出.*整叠导出.*扫描结束后/);
+  assert.match(scanGradeHint('汉王 WebScan · 免调图'), /完整可读.*扫完后/);
+  const result = { batch_id: 'new', count: 3, completed: 3, fully_completed: 2, failed: 0 };
+  assert.match(scanGradeOutcome({ status: 'done', result }).warning, /已批完 2 份.*1 份未完成/);
+  assert.match(scanGradeOutcome({ status: 'cancelled' }).warning, /计费.*勿重复进纸/);
+});
 
 const info = { platform: 'windows', scan_capabilities: { feeder: true, scan_grade: true } };
 const state = { devices: { scanner_profile: webScanProfile }, model_configured: true };
@@ -22,6 +30,11 @@ test('边扫边批需要明确的 Windows 输稿器和单面已确认模板', ()
   for (const flag of ['layout_approved', 'questions_ready'])
     assert.match(scanGradeBlocker(info, state, { ...data, [flag]: false }), /第 2 步/);
   assert.match(scanGradeBlocker(info, { ...state, model_configured: false }, data), /配置批改模型/);
+  const offline = { ...state, model_configured: false };
+  const omr = { ...data, local_omr: true };
+  assert.equal(scanGradeBlocker(info, offline, omr), '');
+  assert.match(scanGradeBlocker(info, offline, { ...omr, layout_approved: false }), /第 2 步/);
+  assert.match(scanGradeBlocker(info, offline, { ...omr, blank_count: 2 }), /单面模板/);
 });
 
 test('WIA/TWAIN 仅配套 NAPS2 单面启用，未选择、命名配置和其他平台保留普通扫描', () => {

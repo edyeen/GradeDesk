@@ -1,7 +1,7 @@
 import type { QuestionItem, QuestionsState } from './types';
 import type { CardChoice } from './cardAnswerSource';
 
-export function questionTitle(q: QuestionItem) {
+export function questionTitle(q: Pick<QuestionItem, 'group' | 'label'>) {
   const group = q.group?.trim();
   const label = q.label?.trim() || '未编号';
   if (!group || label.startsWith(group + '·')) return label;

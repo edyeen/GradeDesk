@@ -7,11 +7,13 @@ import unittest
 import fitz
 import numpy as np
 
+from core.card_layout import grid_bubbles_from_rect
 from core.digital import export
 from core.geometry import encode
 from core.layout import output_issue
 from core.marks import output_rows, review_symbol
 from core.omr import grade, rect
+from core.omr_marks import mark_boxes
 from core.print_output import write_face_pdf
 from server.review_print_ops import _face_plan_for_batch, get_review_run, update_review_item
 from server.session import WorkspaceSession
@@ -31,8 +33,9 @@ class OmrMarks(unittest.TestCase):
     def read(self, text):
         gray = np.full((1000,1000), 255, np.uint8)
         for letter in text:
-            x = 200 + 'ABCD'.index(letter)*70
-            gray[300:320, x:x+40] = 0
+            cell = self.cells['ABCD'.index(letter)]
+            x,y,u,v = [round(t*1000) for t in cell]
+            gray[y:v, x:u] = 0
         row = grade(self.q, gray, dict(alignment_checked=True), PAPER)
         page = dict(encode(np.repeat(gray[:,:,None], 3, axis=2)), pdf_mm=PAPER)
         self.run_data = dict(submission=0, revision=1, coordinate_space='template',
@@ -51,6 +54,96 @@ class OmrMarks(unittest.TestCase):
         a,b,c,d = cell
         np.testing.assert_allclose([x+u,y+v], [a+c,b+d])
         self.assertAlmostEqual(((c-a)/(u-x))**2+((d-b)/(v-y))**2, 1)
+
+    def vertical(self, left=.3):
+        self.cells = grid_bubbles_from_rect([left,.4,left+.03,.48],1,1,4,orientation='vertical')[0]
+        self.q.update(omr_boxes=self.cells,write_box=rect(self.cells),number_bbox=[.25,.4,.27,.42],answer='A')
+
+    def assert_same_row(self, box, cell):
+        x,y,u,v = box
+        self.assertAlmostEqual(y+v, cell[1]+cell[3])
+        self.assertGreater(y,cell[1])
+        self.assertLess(v,cell[3])
+        self.assertTrue(.003 <= x < u <= .997)
+
+    def test_vertical_tick_tracks_a_not_b_then_manual_wrong_and_blank(self):
+        self.vertical()
+        row = self.read('A')
+        self.assertEqual(row['verdict'],'correct')
+        self.assert_same_row(row['mark_box'],self.cells[0])
+        self.assertGreater(row['mark_box'][0],self.cells[0][2])
+        self.assertEqual(get_review_run(self.s,0)['items'][0]['symbol']['box'],row['mark_box'])
+        moved = [.55,.46,.58,.48]
+        self.edit(mark_box=moved, confirm_position=True)
+        self.assertEqual(output_rows([row],self.s.project,{},PAPER)[0]['_display_box'],moved)
+        row = self.read('D')
+        self.assert_ellipse(row['mark_box'],self.cells[3])
+        self.read('')
+        item = self.edit(verdict='incorrect',is_blank=True,reviewed=True)
+        self.assert_ellipse(item['symbol']['box'],self.q['number_bbox'])
+
+    def test_vertical_mapped_obstacles_paper_edge_and_tight_columns(self):
+        self.vertical(.965)
+        row = dict(id='q',page=1,verdict='partial',transcription='B')
+        box, = mark_boxes(row,self.q,PAPER)
+        self.assert_same_row(box,self.cells[1])
+        self.assertLess(box[2],.965)
+        self.vertical()
+        run = dict(registrations={'1':dict(print_frame=dict(source_size=[1,1],target_size=[1,1],
+                   matrix=[[.8,0,.05],[0,.8,.05]]))})
+        neighbor = dict(id='next',page=1,number_bbox=[.332,.42,.36,.44],write_box=[.4,.4,.46,.48])
+        questions = [self.q,neighbor]
+        symbol = review_symbol(row,self.q,{},PAPER,run=run,questions=questions)
+        self.assertEqual(len(symbol['paths']),2)
+        self.assert_same_row(symbol['box'],[.29,.386,.314,.402])
+        self.assertLess(symbol['box'][2],.29)
+        self.assertEqual(output_rows([row],dict(questions=questions),{},PAPER,run=run)[0]['_display_box'],
+                         symbol['box'])
+        # 左侧是本题题号，右侧是邻题选项，不能借用相邻选项或挤进邻题。
+        self.q['number_bbox'] = [.27,.42,.30,.44]
+        neighbor.update(number_bbox=None,omr_boxes=[[.33,.42,.36,.44]])
+        box, = mark_boxes(row,self.q,PAPER,questions=questions)
+        self.assert_same_row(box,self.cells[1])
+        self.assertTrue(.30 < box[0] < box[2] < .33)
+        neighbor['page'] = 2
+        box, = mark_boxes(row,self.q,PAPER,questions=questions)
+        self.assertGreater(box[0],.33)
+
+    def test_vertical_multi_matches_preview_and_both_pdf_strokes(self):
+        self.vertical()
+        self.q.update(type='涂卡多选',answer='AC')
+        row = self.read('AC')
+        self.assertEqual(row['verdict'],'correct')
+        row['mark_box'] = self.cells[1][:]  # 旧项目保留了落到 B 的自动勾。
+        before = deepcopy(row)
+        symbol = get_review_run(self.s,0)['items'][0]['symbol']
+        self.assertEqual(len(symbol['boxes']),2)
+        for box,cell in zip(symbol['boxes'],self.cells[::2]):
+            self.assert_same_row(box,cell)
+        plan = _face_plan_for_batch(self.s,'b',1)
+        self.assertEqual([r['_display_box'] for r in plan[0]['rows']],symbol['boxes'])
+        path,_,_ = write_face_pdf(plan,1,PAPER,[0,0],self.folder)
+        digital = self.folder/'vertical.pdf'
+        export(self.s.project,'b',PAPER,digital)
+        expected = [(a,b) for stroke in symbol['paths'] for a,b in zip(stroke,stroke[1:])]
+        for file in (path,digital):
+            with fitz.open(file) as doc:
+                lines = [[list(a),list(b)] for d in doc[0].get_drawings() for _,a,b in d['items']]
+                np.testing.assert_allclose(np.array(lines)*25.4/72,expected,atol=.001)
+        self.assertEqual(row,before)
+
+    def test_tight_vertical_pairs_share_gap_without_overlapping(self):
+        # 两列只能向中间落笔，第二格起点有轻微识别误差。
+        left = dict(id='q',page=1,number_bbox=[.28,.4,.3,.42],
+                    omr_boxes=[[.3,.4,.33,.42],[.3,.419,.33,.44]])
+        right = dict(id='r',page=1,omr_boxes=[[.37,.4,.40,.42],[.37,.42,.40,.44]])
+        questions = [left,right,dict(id='s',page=1,write_box=[.4,.4,.42,.44])]
+        row = dict(verdict='correct',transcription='A')
+        a, = mark_boxes(row,left,PAPER,questions=questions)
+        b, = mark_boxes(row,right,PAPER,questions=questions)
+        self.assert_same_row(a,left['omr_boxes'][0])
+        self.assert_same_row(b,right['omr_boxes'][0])
+        self.assertTrue(.33 < a[0] < a[2] < b[0] < b[2] < .37)
 
     def test_stale_position_requires_same_filled_cell_and_same_symbol(self):
         from core.review_position import restore_reliable_positions

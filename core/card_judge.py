@@ -244,7 +244,7 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
             or row.get('teacher_transcription') or row.get('model_request_failed')):continue
         if targets is not None and row['id'] not in targets:continue
         q=byid.get(row['id'])
-        if (not q or is_comparison(q) or not review_issue(row) or row.get('teacher_verdict') or row.get('reviewed')
+        if (not q or q.get('omr_boxes') or is_comparison(q) or not review_issue(row) or row.get('teacher_verdict') or row.get('reviewed')
             or row.get('manual_mark') or not q.get('confirmed') or q.get('needs_context')
             or row.get('tf_status') or row.get('other_choice_box') or row.get('revision_state') in ('ambiguous','cancelled')
             or row.get('revision_expert')=='ambiguous' or row.get('is_blank') or row.get('crop_suspect')

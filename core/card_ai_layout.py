@@ -9,11 +9,11 @@ import cv2
 
 from core import engine
 from core.card_layout import _overlap_box
-from core.card_paper import _group, _key, _unique_fields
+from core.card_paper import _group, _key
 from core.geometry import decode, encode
 from core.marks import valid_box
-from core.model_response import check_response
-from core.privacy import mask_bands, optional_edge_mask
+from core.model_response import check_response, read_model_json
+from core.privacy import mask_bands, mask_card_headers, optional_edge_mask, suggestion_record
 from core.vision_layout import uses_dashscope_official
 
 
@@ -31,7 +31,7 @@ def previews(templates, settings):
     bands[0] = max(14, bands[0])
     images = []
     for page in templates:
-        rgb = mask_bands(decode(page), bands)
+        rgb = mask_card_headers(mask_bands(decode(page), bands),page)
         scale = min(1., 2000/max(rgb.shape))
         if scale < 1:
             rgb = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -48,10 +48,8 @@ def previews(templates, settings):
 
 
 def _parse(text):
-    raw = text.strip()
-    fenced = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', raw, re.S | re.I)
     try:
-        data = json.loads(fenced[1] if fenced else raw, object_pairs_hook=_unique_fields)
+        data = read_model_json(text)
     except (ValueError, TypeError) as exc:
         raise ValueError('AI 定位返回不完整，原题框已保留。') from exc
     items = data.get('items') if isinstance(data, dict) and len(data) == 1 else data
@@ -60,20 +58,36 @@ def _parse(text):
     return items
 
 
-def locate(config, questions, images, report, cancel, record):
-    client = dict(config, _system_prompt=SYSTEM, _cancel_event=cancel,
+REDO_TASK = """独立读取整面所有印刷题号与作答区，逐题返回。排除示例、姓名栏、说明、定位块、页码。禁止根据顺序补号、推测答案或读取作答状态。
+只返回 {"items":[["二·任务一","1",[作答左,上,右,下],[题号左,上,右,下],[["A",[左,上,右,下]],["B",[左,上,右,下]]]]]}。
+保留印刷大题及任务层级，确无分组才写空字符串。小题号写印刷数字，允许不同任务重复编号。看不清就跳过。
+所有框按整张图宽高分别归一到0至1000，原点左上。题号框紧贴数字，作答框只含所有选项或横线上方整块可写空间。
+填涂题逐格按印刷字母 A 至最后一格写出每格边界，不要均分估计。非填涂题最后一列写空数组。"""
+
+
+def locate(config, questions, images, report, cancel, record, *, redo=False, before_send=None):
+    client = dict(config, _system_prompt=SYSTEM, _cancel_event=cancel, _cache={}, _cache_write=None,
                   _cache_namespace='card-layout-'+uuid4().hex)
+    client.pop('_legacy_cache_namespace', None)
+    client.pop('_review_fallback', None)  # 只发给预览时核对过的模型。
     if uses_dashscope_official(config.get('url')):
         client.update(stream=True, thinking_mode='off')
     found = []
     for side, image in enumerate(images,1):
         if cancel.is_set():
             return []
-        hints = [[i, *(round(v*1000) for v in q['write_box'])]
-                 for i,q in enumerate(questions,1) if q.get('page') == side and valid_box(q.get('write_box'))]
+        prompt = REDO_TASK
+        if not redo:
+            hints = [[i, *(round(v*1000) for v in q['write_box'])]
+                     for i,q in enumerate(questions,1) if q.get('page') == side and valid_box(q.get('write_box'))]
+            prompt = TASK + json.dumps(hints,separators=(',',':'))
         report(f'AI 正在核对第 {side}/{len(images)} 面的印刷题号和题框', (side-.8)/len(images))
-        raw, rec = engine.call_model(client, TASK + json.dumps(hints,separators=(',',':')), [image])
-        record(dict(rec,stage='答题卡 AI 补定位',output=''))
+        if before_send:
+            before_send()
+        if cancel.is_set():
+            return []
+        raw, rec = engine.call_model(client, prompt, [image])
+        record(suggestion_record(rec, '答题卡 AI 重新定位' if redo else '答题卡 AI 补定位', client['model']))
         if cancel.is_set():
             return []
         check_response(rec)
@@ -88,12 +102,13 @@ def _box(values):
     return box if valid_box(box) else None
 
 
-def _row(side, item):
+def _row(side, item, *, ungrouped=False):
     if not isinstance(item,list) or len(item)!=6:
         return None
     index, group, label, count, area, num = item
     if (type(index) is not int or index < 0 or type(count) is not int or count not in (0,2,3,4,5,6,7,8)
-            or not isinstance(group,str) or not re.fullmatch(r'[一二三四五六七八九十百0-9]{1,4}(?:[·.、-]?任务[一二三四五六七八九十0-9]{1,3})?',group.strip())
+            or not isinstance(group,str) or not (ungrouped and group == '' or
+                re.fullmatch(r'[一二三四五六七八九十百0-9]{1,4}(?:[·.、-]?任务[一二三四五六七八九十0-9]{1,3})?',group.strip()))
             or not re.fullmatch(r'[1-9][0-9]{0,2}',str(label))):
         return None
     a, n = _box(area), _box(num)

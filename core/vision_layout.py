@@ -24,7 +24,7 @@ def uses_dashscope_official(url):
 
 
 def route(config,key):
-    if not key:return None
+    if not key or config.get('_disable_aux_locator'):return None
     if config.get('url') and not uses_dashscope_official(config.get('url')):
         return None
     init_request_runtime(config)

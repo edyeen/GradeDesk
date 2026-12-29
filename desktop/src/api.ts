@@ -9,6 +9,7 @@ import type {
   BatchesState,
   CardPaper,
   CardLayoutPreview,
+  DemoPreview,
   ClassLearningSummary,
   Classroom,
   DeviceDetection,
@@ -115,7 +116,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const { url, token } = await getBackendConfig();
   const headers: Record<string, string> = {
     ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -410,6 +411,13 @@ export const api = {
   startAnalyze: (body: { instructions?: string; teacher_answers?: boolean; student_answer_source?: boolean;
     card_retry?: 'solve' | 'locate_solve'; layout_token?: string }) =>
     request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
+  previewDemo: () => request<DemoPreview>('/api/setup/demo-reread/preview', { method: 'POST' }),
+  rereadDemo: (body: { preview_id: string; consent: true }) =>
+    request<TaskSnapshot>('/api/setup/demo-reread', { method: 'POST', body: JSON.stringify(body) }),
+  adoptDemo: (body: { proposal_id: string; ids: string[]; replace: boolean }) =>
+    request<{ state: WorkspaceState; count: number }>('/api/setup/demo-reread/apply', {
+      method: 'POST', body: JSON.stringify(body),
+    }),
 
   // Step 2
   getQuestions: () => request<QuestionsState>('/api/questions'),
@@ -421,15 +429,16 @@ export const api = {
     request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/redetect-card', {
       method: 'POST', body: JSON.stringify(body),
     }),
-  previewCardLayout: (body: { layout_token: string }) =>
+  previewCardLayout: (body: { layout_token: string; redo: boolean }) =>
     request<CardLayoutPreview>('/api/questions/ai-layout/preview', { method: 'POST', body: JSON.stringify(body) }),
   startCardLayout: (body: { layout_token: string; preview_id: string; consent: true }) =>
     request<TaskSnapshot>('/api/questions/ai-layout', { method: 'POST', body: JSON.stringify(body) }),
   applyCardLayout: (body: { layout_token: string; proposal_id: string; ids: string[]; types?: Record<string,string> }) =>
-    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/ai-layout/apply', {
+    request<{ questions: QuestionsState; state: WorkspaceState; undo_id: string }>('/api/questions/ai-layout/apply', {
       method: 'POST', body: JSON.stringify(body),
     }),
   editQuestionBatch: (body: { layout_token: string } & (
+    | { action: 'adjust'; page: number; ids: string[]; field: 'write_box' | 'number_bbox'; box: NormBox; sync_marks_only: boolean }
     | { action: 'move'; page: number; ids: string[]; dx: number; dy: number; sync_marks_only: boolean }
     | { action: 'delete'; page: number; ids: string[]; confirm_delete: true }
     | { action: 'undo'; undo_id: string }
@@ -528,6 +537,11 @@ export const api = {
   ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 4
+  paperScore: () => request<import('./paperScore').ScoreSheet>('/api/paper-score'),
+  savePaperScore: (body: import('./paperScore').ScoreSheet) =>
+    request<import('./paperScore').ScoreSheet>('/api/paper-score', { method: 'PUT', body: JSON.stringify(body) }),
+  movePaperScore: (version: string, position: [number, number]) =>
+    request<import('./paperScore').ScoreSheet>('/api/paper-score/position', { method: 'PUT', body: JSON.stringify({version, position}) }),
   getReviewState: () => request<ReviewState>('/api/review/state'),
   getReviewRun: (runIndex: number) => request<ReviewRunDetail>(`/api/review/runs/${runIndex}`),
   updateReviewItem: (

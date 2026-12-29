@@ -1,7 +1,61 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { singleModelRoute, stageModelIds } from '../src/modelRouting.ts';
+import { connectionKey, singleModelRoute, stageModelIds, singleCandidates, initialVendor, isSingleRoute, legacyManualDraft } from '../src/modelRouting.ts';
 import { analyzeMenu } from '../src/analyzeModel.ts';
+
+test('编辑网关草稿时，原密钥不能随域名、协议或端口迁移', () => {
+  const vendor = { url:'https://first.invalid/v1', key:'synthetic-1\nsynthetic-2' };
+  assert.equal(connectionKey(vendor, { model:'vision' }), vendor.key);
+  assert.equal(connectionKey(vendor, { url:'https://FIRST.invalid:443/v1/chat/completions' }), vendor.key);
+  for (const url of ['https://second.invalid/v1','http://first.invalid','https://first.invalid:8443','https://','']) {
+    assert.equal(connectionKey(vendor, { url }), '');
+  }
+  assert.equal(connectionKey(vendor, { url:'https://second.invalid', key:'new' }), 'new');
+  assert.equal(connectionKey(vendor, { key:'' }), '');
+  assert.equal(vendor.key,'synthetic-1\nsynthetic-2');
+});
+
+test('旧版手动连接只可载入空白网关，原地址与原密钥不拆分，不覆盖模型中心或已用连接', () => {
+  const fields = {key:'test',url:'https://example.invalid/path/v1',model:'private-vl',
+    legacy_grade:false,mode_flash_key:'',mode_relay_key:''};
+  const hub = {enabled:false,vendors:{custom:{key:'',url:'https://',model:''}}};
+  assert.deepEqual(legacyManualDraft(hub,fields),{key:'test',url:fields.url,model:'private-vl',protocol:'openai',enabled:true});
+  assert.equal(hub.vendors.custom.key,'');
+  assert.equal(legacyManualDraft({...hub,enabled:true},fields),null);
+  assert.equal(legacyManualDraft(hub,{...fields,legacy_grade:true}),null);
+  assert.equal(legacyManualDraft(hub,{...fields,mode_flash_key:'test'}),null);
+  hub.vendors.custom.url='https://other.invalid';
+  assert.equal(legacyManualDraft(hub,fields),null);
+});
+
+test('只有自定义视觉网关可用时定位到该页，主动选择后才改变原分工', () => {
+  const hub = {enabled:true, active_vendor:'dashscope', preset:'custom_stages',
+    analyze_override:{vendor:'dashscope', model:'old'},
+    vendors:{custom:{enabled:true,model:'sample-vl'},ollama:{enabled:false,model:'vl'},
+      another:{enabled:true,model:'text'}, missing:{enabled:true,model:' '}}};
+  const summary = {configured:false, ready_vendors:Object.keys(hub.vendors),
+    vendor_vision:{custom:true,ollama:true,another:false,missing:true}};
+  assert.deepEqual(singleCandidates(hub,summary),['custom']);
+  assert.equal(initialVendor(hub,summary),'custom');
+  assert.equal(hub.active_vendor,'dashscope');
+  const direct = singleModelRoute(hub,'custom');
+  assert.ok(isSingleRoute(direct,'custom'));
+  assert.ok(!isSingleRoute({...direct, analyze_override:hub.analyze_override},'custom'));
+  assert.equal(initialVendor(hub,{...summary,configured:true}),'dashscope');
+  hub.vendors.ollama.enabled=true;
+  assert.equal(initialVendor(hub,summary),'dashscope');
+  assert.deepEqual(singleCandidates(hub,summary),['custom','ollama']);
+});
+
+test('仅用启用的本机模型，保留原有各厂商和密钥，不自动启用其他服务', () => {
+  const hub={enabled:true, active_vendor:'dashscope', preset:'cross_family',
+    vendors:{ollama:{enabled:true,model:'installed-vl:3b',key:''}, custom:{enabled:false,key:'test'}}};
+  const next=singleModelRoute(hub,'ollama');
+  assert.ok(isSingleRoute(next,'ollama'));
+  assert.equal(next.vendors,hub.vendors);
+  assert.equal(next.vendors.ollama.key,'');
+  assert.equal(next.vendors.custom.enabled,false);
+});
 
 test('using only a relay switches off pinned stages without erasing them', () => {
   const hub = {
