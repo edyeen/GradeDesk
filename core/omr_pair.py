@@ -66,11 +66,10 @@ def _matching_number(ref, scan, number, shift):
     return cv2.matchTemplate(window, digit, cv2.TM_CCOEFF_NORMED).max() >= .80
 
 
-def _align_row(scan, ref, cells, size):
-    # 整页面形变可能令一行末尾残移。以整排印刷结构作局部平移，搜索不超过半格。
+def _align_row(scan, ref, bounds, size):
+    # 横排、竖排均用整组选项的外接框作一次局部平移，题号沿用同一纸面偏移。
     h, w = scan.shape
-    x, y = cells[0][:2]
-    u, v = cells[-1][2:]
+    x, y, u, v = bounds
     space = min(x, y, w-u, h-v)
     radius = min(14, round(.33*size), space-2)
     pad = min(round(.24*size), space-radius)
@@ -79,6 +78,12 @@ def _align_row(scan, ref, cells, size):
     window = 255-scan[y-s:v+s, x-s:u+s]
     _, _, _, (a,b) = cv2.minMaxLoc(cv2.matchTemplate(window, target, cv2.TM_CCORR_NORMED))
     return a-radius, b-radius
+
+
+def _shaded(scan, bounds, dx, dy, size):
+    x, y, u, v = bounds
+    pad = min(round(.25*size), y+dy, scan.shape[0]-v-dy)
+    return pad < 2 or any(np.median(scan[j:j+pad, x+dx:u+dx]) < 170 for j in (y+dy-pad, v+dy))
 
 
 def _has_trace(ref, scan, size, *, secondary=False):
@@ -101,6 +106,18 @@ def _has_trace(ref, scan, size, *, secondary=False):
     return (stats[:, 2:4].max(initial=0) >= max(4, .24*size)
             or stats[:, 4].max(initial=0) >= max(5, .012*size**2)
             or (delta > 40).sum() > .045*size**2)
+
+
+def _column_trace(ref, scan, cells, picked, dx, dy, size):
+    """单格取样会内缩。补查竖排格间的连续笔迹，避开已选格本身。"""
+    margin = max(2, round(.14*size))
+    for i, (a, b) in enumerate(zip(cells, cells[1:])):
+        x, u = max(a[0], b[0]), min(a[2], b[2])
+        y = a[3] if 'ABCDEFGH'[i] in picked else a[3]-margin
+        v = b[1] if 'ABCDEFGH'[i+1] in picked else b[1]+margin
+        if y < v and _has_trace(ref[y:v, x:u], scan[y+dy:v+dy, x+dx:u+dx], size):
+            return True
+    return False
 
 
 def _pencil(base, seen, gain):
@@ -201,14 +218,31 @@ def compare(q, scan, ref, peers=(), *, multi=False):
     h, w = ref.shape
     cells = [_pixels(b, w, h) for b in boxes]
     size = min(min(u-x, v-y) for x, y, u, v in cells)
-    if (size < 10 or any(min(x, y, w-u, h-v) < 5 for x, y, u, v in cells)
-            or any(b[0] < a[2]-1 or abs(b[1]-a[1]) > .35*size for a, b in zip(cells, cells[1:]))):
+    if size < 10 or any(min(x, y, w-u, h-v) < 5 for x, y, u, v in cells):
+        return bad
+    # 手工分格未另存方向。只认按原顺序从上到下的同一列，不排序修复错序框。
+    vertical = all(b[1] >= a[3] for a, b in zip(boxes, boxes[1:]))
+    if vertical:
+        # 检查整列两侧，防止逐格偏斜累计到相邻列。
+        left, _, right, _ = zip(*cells)
+        letters = 'ABCDEFGH'[:len(cells)]
+        if (any(max(edge)-min(edge) > .2*size for edge in (left, right))
+                or q.get('option_letters') not in (None, letters, list(letters))):
+            return bad
+    elif any(b[0] < a[2]-1 or abs(b[1]-a[1]) > .35*size for a, b in zip(cells, cells[1:])):
         return bad
     area = _surround(q, peers, w, h, size)
     if not area:
         return bad
-    dx, dy = _align_row(scan, ref, cells, size)
+    bounds = rect(cells)
+    dx, dy = _align_row(scan, ref, bounds, size)
     numbers = _number({'reviewed': True}, q, boxes)
+    if vertical and q.get('number_bbox'):
+        # 沿用横排的单格高度上限，防止按整列放大后圈入邻题。旧版新建时可没有题号框。
+        height = max(b[3]-b[1] for b in boxes)
+        if (not numbers or numbers[0][3]-numbers[0][1] > max(.04, 2*height)
+                or not boxes[0][1] <= (numbers[0][1]+numbers[0][3])/2 <= boxes[-1][3]):
+            return bad
     if numbers and not _matching_number(ref, scan, numbers[0], (dx, dy)):
         return Reading('', [], '本题印刷题号与空白卡不符，请核对页序和位置')
     levels, marked, _ = _cell_metrics(scan, boxes, offset=(dx, dy))
@@ -227,6 +261,9 @@ def compare(q, scan, ref, peers=(), *, multi=False):
         if (ink.sum() < max(6, .025*original.size)
                 or (cv2.erode(actual, None)[ink] > 185).mean() > .12):
             return bad
+        if vertical:
+            # 将格间方向归一到左右，沿用横排的边缘残墨与第二处笔迹判据。
+            base, seen = base.T, seen.T
         white = base >= 205
         if white.mean() < .40:
             return bad
@@ -251,10 +288,12 @@ def compare(q, scan, ref, peers=(), *, multi=False):
                 continue
             return Reading('', levels, '选项内有浅涂、擦痕或阴影，请核对')
     if picked:
-        # 跨整排的深色阴影不能作为多选证据。
-        x, y, u, v = _pixels(q['write_box'], w, h)
-        pad = min(round(.25*size), y+dy, h-v-dy)
-        if pad < 2 or any(np.median(scan[j:j+pad, x+dx:u+dx]) < 170 for j in (y+dy-pad, v+dy)):
+        if vertical and _column_trace(ref, scan, cells, picked, dx, dy, size):
+            return Reading('', levels, '选项之间有笔迹，请核对')
+        # 上下查贯穿题框的暗带。竖排另查每个实涂格左右，防止横向阴影只盖住一格。
+        if (_shaded(scan, bounds, dx, dy, size)
+                or (vertical and any(_shaded(scan.T, (y, x, v, u), dy, dx, size)
+                                     for c, (x, y, u, v) in zip('ABCDEFGH', cells) if c in picked))):
             return Reading('', levels, '选项周围有阴影或缺损，请核对')
         reason = '本机比对空白卡，主选项填涂明确，另一格仅见残迹' if residual else '本机逐格比对空白卡，确认填涂'
         return Reading(''.join(picked), levels, reason)
