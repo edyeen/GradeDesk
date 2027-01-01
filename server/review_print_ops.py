@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 
 from core.batching import latest_runs, offset_for, print_plan
+from core.correction_sheet import correction_key, correction_pdf, recent_exercises, select_exercises
 from core.devices import print_pdf
 from core.digital import export as export_digital_pdf
 from core.image_store import image_bytes
@@ -479,9 +480,14 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 init_mark(row)
                 position_confirmed = True
 
-        if (teacher_decided and 'mark_box' not in payload and not q.get('omr_boxes') and not keep_visible_box
-                and not row.get('geometry_review') and not row.get('position_pending')):
-            reshape_mark_for_verdict(row, old_verdict, q, paper, run=run)
+        if teacher_decided and 'mark_box' not in payload and not q.get('omr_boxes') and not keep_visible_box:
+            if not row.get('geometry_review') and not row.get('position_pending'):
+                reshape_mark_for_verdict(row, old_verdict, q, paper, run=run, questions=session.project['questions'])
+            elif (old_verdict in ('correct', 'partial') and row['verdict'] == 'incorrect'
+                  and row.get('position_pending') and not valid_box(row.get('mark_box'))):
+                # 圈外无处落勾不妨碍改错。仍须核实本题印刷圈，不能借机放行其他位置疑点。
+                from core.fraction_symbols import place_review_mark
+                place_review_mark(row, old_verdict, q, paper, run, session.project['questions'])
 
         if transcription_only_edit:
             reconcile_teacher_transcription(row, q, paper, run=run)
@@ -724,6 +730,12 @@ def get_print_state(session, batch_id: str | None = None):
                             'id': it['question']['id'],
                             'label': it['question'].get('label') or it['question']['id'],
                             'type': it['question'].get('type') or '',
+                            'group': it['question'].get('group') or '',
+                            'page': it['question'].get('page'),
+                            'choice_counts': it['choice_counts'],
+                            'reference_choices': it['reference_choices'],
+                            'wrong_choices': it['wrong_choices'],
+                            'blank': it['blank'],
                             'correct': it['correct'],
                             'partial': it['partial'],
                             'wrong': it['wrong'],
@@ -1257,8 +1269,11 @@ def export_stats_csv(session, *, batch_id: str | None, path: str, batch_ids=None
 # ───────────────────────── Learning & Archive ─────────────────────────
 
 
-def archive_batch_to_learning(session, *, batch_id: str, name: str | None = None, day: str | None = None):
+def archive_batch_to_learning(session, *, batch_id: str, name: str | None = None, day: str | None = None,
+                              source_token: str | None = None):
+    from server.learning_ops import ensure_archive_stage
     with session._lock:
+        ensure_archive_stage(session, source_token, batch_id)
         batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
         if not batch or not batch.get('classroom'):
             raise ValueError('请先为本批次选择关联班级，并核对学生名单。')
@@ -1283,8 +1298,23 @@ def archive_batch_to_learning(session, *, batch_id: str, name: str | None = None
 
 
 def get_class_learning(session, class_id: str, student_id: str | None = None):
+    from server.learning_ops import outdated_batches
     with session._lock:
         records = session.class_register.learning_records(class_id, student_id or None)
+        stale = outdated_batches(session, class_id, records, student_id)
+        profile = None
+        if student_id:
+            from core.fraction_practice import supports
+            from core.learning_profile import personal_profile
+            profile = personal_profile(records, session.class_register.atom_records(class_id, student_id))
+            by_id = {(r['assignment_id'],r['batch_id'],r['question_id']):r for r in records}
+            for target in profile['targets']:
+                target['local'] = supports(target['subject'], target['domain'], target['skill'])
+                for ex in target['examples']:
+                    row = by_id[ex['assignment_id'], ex['batch_id'], ex['question_id']]
+                    ex['prompt'] = row['prompt'][:220]
+                    if row['verdict'] in ('incorrect', 'partial'):
+                        ex['correction_key'] = correction_key(class_id, row)
         trend_rows = [
             {
                 'date': day,
@@ -1298,10 +1328,14 @@ def get_class_learning(session, class_id: str, student_id: str | None = None):
             for day, name, tag, wrong, n, rate, change in trends(records)
         ]
         tag_counts = Counter(r['error_tag'] for r in records if r['reviewed'] and r['verdict'] == 'incorrect' and r.get('error_tag'))
+        recent = recent_exercises(records)
         wrong_items = [
             {
                 'date': r['date'],
                 'assignment_name': r['assignment_name'],
+                'ordinal': r.get('ordinal'),
+                'is_blank': bool(r.get('is_blank')),
+                **({'correction_key': correction_key(class_id, r)} if student_id and r.get('student_id')==student_id else {}),
                 'student_name': r['student_name'],
                 'question_type': r['question_type'],
                 'prompt': r['prompt'],
@@ -1310,10 +1344,11 @@ def get_class_learning(session, class_id: str, student_id: str | None = None):
                 'verdict': r['verdict'],
                 'error_tag': r['error_tag'],
             }
-            for r in records
-            if r['reviewed'] and r['verdict'] in ('incorrect', 'partial')
-        ][:120]
+            for r in recent
+        ]
         return {
+            'profile': profile,
+            'outdated_batches': len(stale),
             'total_records': len(records),
             'wrong_count': sum(1 for r in records if r['reviewed'] and r['verdict'] == 'incorrect'),
             'partial_count': sum(1 for r in records if r['reviewed'] and r['verdict'] == 'partial'),
@@ -1321,6 +1356,27 @@ def get_class_learning(session, class_id: str, student_id: str | None = None):
             'trends': trend_rows,
             'wrong_items': wrong_items,
         }
+
+
+def export_corrections(session, *, class_id: str, student_id: str, keys: list[str], paper: str, path: str):
+    from core.project_store import _write_atomic
+
+    target = Path(path).expanduser()
+    if not target.is_absolute() or target.suffix.lower() != '.pdf' or target.is_symlink():
+        raise ValueError('请选择本机的 PDF 保存路径。')
+    with session._lock:
+        room = next((c for c in session.class_register.list() if c['id'] == class_id), None)
+        if not room or not student_id or not any(s['id'] == student_id for s in room['students']):
+            raise ValueError('请在当前班级中选择一位学生。')
+        records = session.class_register.learning_records(class_id, student_id)
+        from server.learning_ops import outdated_batches
+        stale = outdated_batches(session, class_id, records, student_id)
+        if stale and any(r['batch_id'] in stale and correction_key(class_id, r) in keys for r in records):
+            raise ValueError('当前作业与订正记录不一致，请在第 5 步重新归档。')
+        entries = select_exercises(records, class_id, student_id, keys)
+    document, pages = correction_pdf(entries, paper)
+    _write_atomic(target, document)
+    return {'path':str(target), 'count':len(entries), 'pages':pages}
 
 
 def export_learning_csv(session, *, class_id: str, student_id: str | None, path: str, scope: str = '当前选择'):

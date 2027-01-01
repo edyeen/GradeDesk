@@ -33,6 +33,8 @@ def card(run,row,q):
     def reading(r):
         return {k:str(r[k])[:180] for k in ('transcription','verdict','reason','note','revision_state') if r and r.get(k)}
     payload={k:q.get(k) for k in ('type','prompt','answer','rubric','option_letters')}
+    from core.subjects import question_hint
+    if rule:=question_hint(q):payload['subject_rule']=rule
     spec=spelling_spec(q)
     if spec and only_single_words(spec[0]):
         # 大题里也可能有必写要求，终审只需知道本题适用的规则。
@@ -90,6 +92,7 @@ def adjudicate(row,q,reply,paper):
         or not answer.strip() or reply.get('blank') is not False or not isinstance(reason,str)
         or not reason.strip() or row.get('teacher_verdict') or row.get('manual_mark')
         or row.get('reviewed') or row.get('teacher_transcription') or row.get('model_request_failed')
+        or row.get('partial_score_hold')
         or row.get('tf_status') or row.get('other_choice_box')
         or row.get('revision_state') in ('ambiguous','cancelled') or row.get('source_location_conflict')
         or row.get('final_source_conflict') or row.get('is_blank') or row.get('rejected_read')
@@ -240,7 +243,7 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
     summary=dict(attempted=0,resolved=0) if reset else run.setdefault('auto_review_summary',dict(attempted=0,resolved=0))
     run['auto_review_summary']=summary
     for row in run['results']:
-        if ('omr_levels' in row or row['id'] in locked or row.get('region_stale')
+        if ('omr_levels' in row or row['id'] in locked or row.get('region_stale') or row.get('partial_score_hold')
             or row.get('teacher_transcription') or row.get('model_request_failed')):continue
         if targets is not None and row['id'] not in targets:continue
         q=byid.get(row['id'])

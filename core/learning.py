@@ -17,14 +17,51 @@ SPELLING = '拼写与形近疏漏'
 GRAMMAR = '词形变化与语法迁移错误'
 CONTEXT = '语境语义误读'
 FORMAT = '审题遗漏与书写规范'
+UNVERIFIED = '错因待核'
+UNANSWERED = '未作答'
 PARTIAL_FORMAT='书写规范（分词/空格）'
-ERROR_TAGS = (SPELLING, GRAMMAR, CONTEXT, FORMAT)
-REVIEW_TAGS=(*ERROR_TAGS,PARTIAL_FORMAT)
+PARTIAL_CHOICE='多选漏选'
+PARTIAL_GRAMMAR='语法扣分'
+PARTIAL_GENERIC='部分得分'
+ERROR_TAGS = (SPELLING, GRAMMAR, CONTEXT, FORMAT, UNVERIFIED)
+PARTIAL_TAGS=(PARTIAL_FORMAT,PARTIAL_CHOICE,PARTIAL_GRAMMAR,PARTIAL_GENERIC)
+REVIEW_TAGS=(*ERROR_TAGS,*PARTIAL_TAGS)
 PAPER_SIZES = {'16K': (195,270), 'A4': (210,297)}
 
 
+def partial_tag(q,r):
+    """依据实际答题证据细分半对，不从题型推测扣分原因。"""
+    from core.choice_stats import selected
+    from core.engine import grammar_half_rule, has_grammar_evidence
+    from core.spelling import spelling_spec, split_word_verdict
+    raw=' '.join(str(r.get('transcription') or '').split())
+    if not raw or r.get('is_blank') or r.get('uncertain'):
+        return PARTIAL_GENERIC
+    if re.search('多选|多项选择',q.get('type') or ''):
+        key=set(selected(q,{'transcription':q.get('answer')}))
+        actual=set(selected(q,r))
+        if actual and actual<key:
+            return PARTIAL_CHOICE
+    spec=spelling_spec(q)
+    if spec and split_word_verdict(q,raw,spec)=='partial':
+        return PARTIAL_FORMAT
+    if grammar_half_rule(q) and has_grammar_evidence(r,r):
+        return PARTIAL_GRAMMAR
+    return PARTIAL_GENERIC
+
+
+def learning_row(record):
+    """旧版曾给全部半对附上分词标签。只修正展示副本，不改库和教师记录。"""
+    row=dict(record)
+    if (row['verdict']=='partial' and row.get('error_tag')==PARTIAL_FORMAT and not row.get('manual_tag')):
+        q=dict(type=row.get('question_type') or '',confirmed=True,
+               answer=row.get('expected') or '',prompt=row.get('prompt') or '')
+        row['error_tag']=partial_tag(q,row)
+    return row
+
+
 def initial_error_tag(q,r):
-    if r['verdict']=='partial':return PARTIAL_FORMAT
+    if r['verdict']=='partial':return partial_tag(q,r)
     if r['verdict']!='incorrect':return ''
     if r.get('is_blank') or re.search(r'多选|多填|涂改不明|审题|书写规范',r.get('reason') or ''):
         return FORMAT
@@ -51,9 +88,15 @@ def assignment_snapshot(project,batch,classroom,name,day):
     except ValueError:raise ValueError('请按 年-月-日 输入有效日期。') from None
     bid=batch['id'];cid=classroom['id'];pid=project_id(project)
     roster={s['id']:s['name'] for s in classroom['students']}
-    questions={q['id']:(i,q) for i,q in enumerate(project['questions'],1)}
-    signature=sha256(json.dumps([tuple(q.get(k) for k in ('id','page','type','prompt','answer','rubric'))
-                                for _,q in questions.values()],ensure_ascii=False).encode()).hexdigest()
+    from core.learning_source import archive_questions, is_card
+    from core.learning_profile import english_subject
+    subject=(project.get('subject_pack') or {}).get('name')
+    card=is_card(project)
+    questions={q['id']:(i,q) for i,q in enumerate(archive_questions(project),1)}
+    # 只用批改时的题目版本检查同班各批次是否共用相同答案。归档标注可逐批更新。
+    signature_rows=[tuple(q.get(k) for k in ('id','page','type','prompt','answer','rubric'))
+                    for q in project['questions']]
+    signature=sha256(json.dumps(signature_rows,ensure_ascii=False).encode()).hexdigest()
     assignment={'assignment_id':sha256(f'{pid}:{cid}'.encode()).hexdigest(),'class_id':cid,
                 'project_id':pid,'name':name,'date':day,'total_questions':len(questions),
                 'source_summary':f'GradeDesk 项目 {pid[:12]} · 题目 {signature}'}
@@ -79,7 +122,22 @@ def assignment_snapshot(project,batch,classroom,name,day):
                  'question_type':q.get('type') or '未标题型','prompt':q.get('prompt') or '',
                  'expected':q.get('answer') or '','transcription':r.get('transcription') or '',
                  'is_blank':int(bool(r.get('is_blank'))),'verdict':r['verdict'],'error_tag':initial_error_tag(q,r)}
-            row['atom_evidence']=atom_evidence(q,row,spelling=row['error_tag']==SPELLING or initial_spelling(q))
+            # 没有学科包的旧作业沿用原课标。已明确其他学科时不再凭题型套用英语标签。
+            target=q.get('learning_target')
+            topic_subject=(target or {}).get('subject') or subject
+            legacy_english=not topic_subject or english_subject(topic_subject)
+            if row['verdict']=='incorrect' and (card or topic_subject):
+                if row['is_blank']:
+                    row['error_tag']=UNANSWERED
+                elif card or not legacy_english:
+                    row['error_tag']=UNVERIFIED
+            if not legacy_english and row['error_tag'] in (PARTIAL_FORMAT,PARTIAL_GRAMMAR):
+                row['error_tag']=PARTIAL_GENERIC
+            row['atom_evidence']=([] if not legacy_english or q.get('_learning_unlabelled') else
+                                  atom_evidence(q,row,spelling=row['error_tag']==SPELLING or initial_spelling(q)))
+            if target:
+                from core.learning_profile import target_atom
+                row['atom_evidence'].append(target_atom(target['subject'],target['domain'],target['skill'],row))
             rows.append(row)
     return assignment,rows,counts
 
@@ -92,9 +150,11 @@ def trends(records):
     baseline={}
     for (day,name,_),rows in sorted(groups.items()):
         errors=Counter(r['error_tag'] for r in rows if r['verdict']=='incorrect')
-        partial=sum(r['verdict']=='partial' for r in rows)
-        if partial:errors[PARTIAL_FORMAT]=.5*partial
-        tags=REVIEW_TAGS if partial or PARTIAL_FORMAT in baseline else ERROR_TAGS
+        for row in rows:
+            if row['verdict']=='partial':
+                tag=row.get('error_tag')
+                errors[tag if tag in PARTIAL_TAGS else PARTIAL_GENERIC]+=.5
+        tags=(*ERROR_TAGS,*(tag for tag in (UNANSWERED,*PARTIAL_TAGS) if tag in errors or tag in baseline))
         for tag in tags:
             rate=errors[tag]/len(rows)
             baseline.setdefault(tag,rate)
@@ -114,12 +174,12 @@ def write_learning_csv(path,records,scope='当前选择'):
         partial=sum(bool(r['reviewed'] and r['verdict']=='partial') for r in records)
         if partial:
             writer.writerow([])
-            writer.writerow(['书写规范半对题数','扣分（每题 0.5）'])
+            writer.writerow(['半对题数','折合失分题次（每题 0.5）'])
             writer.writerow([partial,partial*.5])
         writer.writerow([])
         writer.writerow(['题型','错因','错误题次'])
         for (kind,tag),count in sorted(summary.items()):
-            writer.writerow([_cell(kind),tag,count])
+            writer.writerow([_cell(kind),_cell(tag),count])
 
 
 def write_error_book(path,records,student_name,paper):

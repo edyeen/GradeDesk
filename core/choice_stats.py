@@ -25,6 +25,18 @@ def selected(q,r):
     if len(keys)>1 and not re.search('多选|多项选择',str(q.get('type'))):return []
     return keys
 
+def reference_choices(q):
+    """讲评只显示已确认且能逐项核实的选项符号，绝不传递原始答案。"""
+    if (not q.get('confirmed') or q.get('needs_context') or q.get('card_number_pending')
+            or q.get('accepted_answers') or q.get('context_status_error')):
+        return []
+    if not (q.get('omr_boxes') or re.search(r'选择|单选|多选|判断|正误|对错',str(q.get('type')))):
+        return []
+    raw = q.get('answer')
+    if not isinstance(raw,str) or not raw.strip():
+        return []
+    return selected(q, {'transcription':raw})
+
 def record_choices(questions,run):
     lookup={q['id']:q for q in questions if options(q)}
     for row in run['results']:

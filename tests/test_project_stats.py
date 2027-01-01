@@ -118,6 +118,22 @@ class ReportTests(unittest.TestCase):
                     self.assertAlmostEqual(pg.rect.width*25.4/72,paper[0],places=3)
                     self.assertTrue(pg.get_images())
 
+    def test_corner_summary_moves_past_header_without_scaling_the_paper(self):
+        for corner in ('left','right'):
+            pixels=np.full((760,550,3),255,np.uint8)
+            cv2.line(pixels,(30,54),(520,54),(0,0,0),2)
+            cv2.line(pixels,(30,139),(520,139),(0,0,0),2)
+            opts=ReportOptions(answers=False,rates=False,summary=True,corner=corner)
+            data,detail=report_pdf([encode(pixels)],self.stats,(195,270),opts)
+            self.assertEqual(detail['pages'],1)
+            with fitz.open(stream=data,filetype='pdf') as doc:
+                page=doc[0]
+                title=page.search_for('全卷汇总')[0]
+                self.assertEqual(title.x0>page.rect.width/2,corner=='right')
+                self.assertGreater(title.y0,55)
+                self.assertLess(title.y0,75)
+                self.assertEqual(page.get_image_rects(page.get_images()[0][0]),[page.rect])
+
     def test_original_size_and_corner_text_are_independent_of_summary_toggle(self):
         pixels=np.full((760,550,3),255,np.uint8)
         cv2.rectangle(pixels,(285,12),(525,104),(0,0,0),-1)

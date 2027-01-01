@@ -616,6 +616,36 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(learn['total_records'], 2)
         self.assertEqual(learn['wrong_count'], 1)
+        self.assertTrue(all('correction_key' not in row for row in learn['wrong_items']))
+
+        status, personal = _http_json(
+            self.base_url, f'/api/learning/classes/{cid}?student_id={sid}', token=self.token)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(personal['wrong_items']), 1)
+        chosen = personal['wrong_items'][0]
+        target = Path(self.tmp.name) / '个人订正单.pdf'
+        payload = dict(class_id=cid, student_id=sid, keys=[chosen['correction_key']],
+                       paper='16K', path=str(target))
+        status, _ = _http_json(self.base_url, '/api/learning/corrections', method='POST', body=payload)
+        self.assertEqual(status, 401)
+        self.assertFalse(target.exists())
+        status, exported = _http_json(self.base_url, '/api/learning/corrections',
+                                      method='POST', token=self.token, body=payload)
+        self.assertEqual(status, 200)
+        self.assertEqual((exported['count'], exported['pages']), (1, 1))
+        with fitz.open(target) as doc:
+            self.assertEqual(len(doc), 1)
+            self.assertAlmostEqual(doc[0].rect.width*25.4/72, 195, places=3)
+            text = doc[0].get_text().replace(' ', '')
+            self.assertIn('订正', text)
+            self.assertIn(chosen['prompt'], text)
+            self.assertNotIn(chosen['student_name'], text)
+            self.assertNotIn(chosen['expected'], text)
+        previous = target.read_bytes()
+        status, _ = _http_json(self.base_url, '/api/learning/corrections', method='POST',
+                               token=self.token, body=dict(payload, keys=['outdated']))
+        self.assertEqual(status, 400)
+        self.assertEqual(target.read_bytes(), previous)
 
         learn_csv = Path(self.tmp.name) / 'learning.csv'
         status, _ = _http_json(

@@ -130,6 +130,7 @@ def validate_questions(obj,pages):
  return obj
 
 def validate_items(obj,ids,grading=False):
+ from core.model_response import mark_request_failed,unfinished_grade_reason
  its=obj.get('items')
  if not isinstance(its,list):raise ValueError('模型未返回题目列表')
  seen={}
@@ -138,6 +139,11 @@ def validate_items(obj,ids,grading=False):
   if x['id'] in seen:raise ValueError('模型返回重复题号，请检查调用记录')
   seen[x['id']]=x
  for qid in ids:
+  if grading and (qid not in seen or unfinished_grade_reason(seen[qid].get('reason'))):
+   # 判分缺项不能用空转录覆盖第一阶段识别结果，也不能沿用残缺的判分或比例。
+   why='模型漏题' if qid not in seen else '模型没有给出完整判分依据'
+   seen[qid]={'id':qid}
+   mark_request_failed(seen[qid],why+'，可单独重批此题。')
   if qid not in seen:seen[qid]={'id':qid,'verdict':'needs_review','reason':'模型漏题，需人工补充','transcription':'','uncertain':True,'note':'模型漏题','teacher_marks':''}
  its=[seen[qid] for qid in ids]
  for x in its:
@@ -377,26 +383,38 @@ _EN_GRAMMAR_HALF = (
 
 def _scoring_text(q, field):
  import unicodedata
- return ' '.join(unicodedata.normalize('NFKC', str(q.get(field) or '')).lower().split())
+ from core.partial_credit import teacher_rubric
+ value=teacher_rubric(q) if field=='rubric' else str(q.get(field) or '')
+ return ' '.join(unicodedata.normalize('NFKC', value).lower().split())
 
-def allows_partial(q):
- """Require an affirmative scoring instruction, not a mention in the answer."""
+def _blocks_partial(rubric,answer,*,explicit_only=False):
  import re
- rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
- for text in (rubric, answer):
-  compact = text.replace(' ', '')
-  # Leave questions, discretionary decisions and negated instructions to
-  # the teacher. Adverbs may intervene between the negation and the award.
-  if (re.search(r'只判对错|只给满分或零分|(?:不|禁止|严禁|拒绝|无|取消|勿|别|未|请勿|不得)'
-                r'[^。;!?\n]*' + _HALF, compact)
-      or re.search(r'是否|能否|可否|要不要|给不给|判不判|酌情|待定|另议|视情况|[?]|'
-                   r'(?:老师|教师|人工).{0,8}(?:决定|确定|裁定|判断|核对|复核|确认|处理|裁决|把握)', compact)
-      or re.search(_HALF + r'(?:吗|么|呢|需|待|由|仅供)', compact)
-      or re.search(_HALF + r'(?:不适用|不允许|不予采用|禁止|不可|无效)', compact)
+ from core.partial_credit import blocks_partial_award
+ for text,reference in ((rubric,False),(answer,True)):
+  if explicit_only:text=re.sub(r'\bhalf credit\b','partial credit',text)
+  if (blocks_partial_award(text,_HALF,reference=reference,explicit_only=explicit_only)
       or re.search(r"\b(?:no|not|never|without|deny|disallow|cannot|(?:do|should|must|ca)n['’]t)\b"
                    r'[^.;!?]*\bpartial credit\b', text)
       or re.search(r'\bpartial credit (?:is )?(?:not|forbidden|disallowed)\b', text)):
-   return False
+   return True
+ return False
+
+def spelling_half_blocked(q):
+ """严格拼写已有断词给分规则，仅核对本题是否明确限制半对。"""
+ return _blocks_partial(_scoring_text(q,'rubric'),_scoring_text(q,'answer'),explicit_only=True)
+
+def allows_partial(q, *, spelling_vote=None):
+ """核实本题授权。严格拼写按本地规则核验，教师明确禁止时同样不得给半对。"""
+ import re
+ # 复核旧票时复算本次转录。断词判定本身也会核对本题禁令。
+ if (spelling_vote and spelling_vote.get('spelling_checked') is True and q.get('id')
+     and isinstance(spelling_vote.get('transcription'),str) and isinstance(spelling_vote.get('reason',''),str)):
+  from core.spelling import spelling_spec,spelling_verdict
+  if spec:=spelling_spec(q):
+   return spelling_verdict(q,spelling_vote,spec,isolated=True)['verdict']=='partial'
+ rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
+ if _blocks_partial(rubric,answer):
+  return False
  # Older projects store the explicit conditional grammar rule beside the key.
  if re.search(_GRAMMAR_HALF, answer.replace(' ', '')):
   return True
@@ -428,10 +446,13 @@ def has_grammar_evidence(reading,score):
  return quote in text and bool(re.search(r'(?<![A-Za-z])'+re.escape(quote)+r'(?![A-Za-z])',text))
 
 def apply_rubric(q,reading,score):
- """Apply a confirmed grammar rule only to an evidenced English response."""
+ """先检查半对的分值依据和本题授权，再核对英语语法证据。"""
  verdict=score['verdict']
  if verdict not in DECIDED:
   return score
+ if verdict=='partial':
+  from core.partial_credit import hold_for_score
+  if pending:=hold_for_score(q,score):return pending
  allowed=allows_partial(q)
  if verdict=='partial' and not allowed:
   pending=dict(score,verdict='needs_review',reason='判为半对但评分规则未允许，请教师确认')
@@ -450,9 +471,10 @@ def apply_rubric(q,reading,score):
 
 def grade(config,questions,pages,record_callback=lambda r:None):
  from core.choices import choice_verdict
+ from core.subjects import grading_prompt, reading_hint
  ids=[q['id'] for q in questions]
  descriptions=[{k:q[k] for k in ['id','page','label','type','prompt']} for q in questions]
- raw,rec=call_model(config,READ_PROMPT+'\n题目描述：'+json.dumps(descriptions,ensure_ascii=False),pages);rec['stage']='transcription';record_callback(rec)
+ raw,rec=call_model(config,READ_PROMPT+reading_hint(questions)+'\n题目描述：'+json.dumps(descriptions,ensure_ascii=False),pages);rec['stage']='transcription';record_callback(rec)
  trans=validate_items(parse_json(raw,rec),ids)
  data=[];by_read={t['id']:t for t in trans};verdicts={}
  for q in questions:
@@ -468,7 +490,7 @@ def grade(config,questions,pages,record_callback=lambda r:None):
   if config.get('_text_grader'):
    from core.dual_review import shared_reviewer
    text_cfg=shared_reviewer(config,config['_text_grader'])
-  raw,rec=call_model(text_cfg,GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[]);rec['stage']='grading';record_callback(rec)
+  raw,rec=call_model(text_cfg,grading_prompt(GRADE_PROMPT,questions,data),[]);rec['stage']='grading';record_callback(rec)
   verdicts.update((v['id'],v) for v in validate_items(parse_json(raw,rec),[x['id'] for x in data],True))
  results=[]
  for q in questions:

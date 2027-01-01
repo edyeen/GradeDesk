@@ -6,6 +6,7 @@ import unicodedata
 from core.choices import has_choice_rubric,single_letter,choice_letters
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
+from core.partial_credit import hold_for_score
 from core.review_position import hold_disputed_readings
 from core.spelling import spelling_spec
 from core.spending import SpendingStop
@@ -41,7 +42,8 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
                     or (q and has_choice_rubric(q)) or rev_risk(r))
         proposed_deduction=guarded and r.get('verdict')=='incorrect' and not r.get('is_blank') and not clear_deduction(r)
         if (not q or q.get('omr_boxes') or not q.get('confirmed') or q.get('needs_context') or q.get('native_multi_review')
-                or r.get('comparison_hold') or (r.get('revision_expert')=='missing' and r.get('model_request_failed'))
+                or r.get('comparison_hold') or r.get('partial_score_hold')
+                or (r.get('revision_expert')=='missing' and r.get('model_request_failed'))
                 or r.get('tf_status') or r.get('revision_expert') in ('resolved','ambiguous') or r.get('glyph_expert') or r.get('teacher_verdict') or r.get('manual_mark') or r.get('reviewed')
                 or (r.get('auto_review') and not independent)
                 or (scope!='all' and not risk_check and not review_issue(r) and not unresolved_revision and not pair and not proposed_deduction
@@ -169,6 +171,9 @@ def merge_auto_review(rows,replies,questions,plan):
             elif deduction:
                 r.update(verdict='needs_review',reason='拟扣分的拼写未完成复读，请核对原字迹后判分')
             r['auto_review']='incomplete';out.append(r);continue
+        if pending:=hold_for_score(byid.get(key,{}),r,new):
+            hold_disputed_readings(pending,previous,new)
+            out.append(dict(pending,auto_review='unresolved'));continue
         before,after=_text(r,byid.get(key)),_text(new,byid.get(key))
         differs=bool(before and after and before!=after)
         if (r.get('revision_state')=='cancelled') != (new.get('revision_state')=='cancelled'):

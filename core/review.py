@@ -7,6 +7,7 @@ from PIL import Image, ImageTk
 from core import theme, number_adjust
 from core.marks import *
 from core.geometry import check_box
+from core.fraction_symbols import is_comparison, place_review_mark
 from core.image_store import cached_rgb
 from core.layout import place_mark, review_issue, output_issue, approve_clear, choice_mark_box, needs_comparison_position
 from core.batching import reanchor, offset_for, latest_runs, corner_marks
@@ -356,11 +357,13 @@ class ReviewPane(ttk.Frame):
         is_blank=verdict=='blank'
         target_verdict='incorrect' if is_blank else verdict
         if not is_blank and (row.get('position_pending') or not valid_box(row.get('mark_box'))):
-            row['verdict']=target_verdict
-            ReviewPane._auto_place_fallback(self,row)
-        self._apply_verdict(row,target_verdict,'' if is_blank else row.get('transcription',''),is_blank)
-        if hasattr(self.app,'project') and not row.get('final_source_conflict'):
-            corner_marks(self.app.project,run,[row])
+            project=getattr(self.app,'project',None) or {}
+            q=next((q for q in project.get('questions',()) if q['id']==row['id']),{})
+            if not is_comparison(q):
+                row['verdict']=target_verdict
+                ReviewPane._auto_place_fallback(self,row)
+        # 快刷卡片可能来自另一张学生卷，必须使用该卡对应的核对图。
+        self._apply_verdict(row,target_verdict,'' if is_blank else row.get('transcription',''),is_blank,False,run)
         return commit_review_edit(self,run,row,before,rollback=True)
 
     def confirm_card_position(self,run,row):
@@ -916,7 +919,12 @@ class ReviewPane(ttk.Frame):
         self.app.status.set(f"第 {r['label']} 题已确认判分"+('，请继续点击作答位置' if location_pending else '和位置'))
         if not location_pending:self.advance_if_needed(advance)
 
-    def _apply_verdict(self,r,verdict,text,is_blank,adjusted=False):
+    def _apply_verdict(self,r,verdict,text,is_blank,adjusted=False,run=None):
+        if run is None:run=getattr(self,'run',None)
+        questions=(getattr(self.app,'project',None) or {}).get('questions',())
+        q=next((item for item in questions if item['id']==r['id']),{})
+        comparison=is_comparison(q)
+        manual_circle=comparison and (r.get('manual_mark') or r.get('teacher_position')) and valid_box(r.get('mark_box'))
         was_blank=bool(r.get('is_blank'))
         r['is_blank']=is_blank
         old_verdict = r['verdict']
@@ -926,15 +934,14 @@ class ReviewPane(ttk.Frame):
         r['transcription'] = text
         if 'student_choices' in r:
             from core.choice_stats import selected
-            question=next((q for q in self.app.project['questions'] if q['id']==r['id']),{})
-            r['student_choices']=selected(question,r)
+            r['student_choices']=selected(q,r)
         r['teacher_verdict'] = True
         r.pop('auto_approved', None)
         r['reason'] = '教师已核对原卷并确认判分'
         if r.get('final_source_conflict'):
             hold_final_position(r)
             return True
-        if was_blank and not is_blank and not adjusted:
+        if was_blank and not is_blank and not adjusted and not manual_circle:
             # A number circle is not evidence for where an answer was written.
             answer=next((b for b in (r.get('final_answer_bbox'),r.get('ink_bbox'),r.get('answer_bbox'))
                          if valid_box(b) and b!=r.get('print_number_bbox') and b!=r.get('number_bbox')),None)
@@ -943,9 +950,7 @@ class ReviewPane(ttk.Frame):
                 r['position_pending']=False
             else:
                 r['position_pending']=True
-        if is_blank and (not r.get('manual_mark') or r.get('position_pending') or not valid_box(r.get('mark_box'))):
-            project=getattr(self.app,'project',None) or {}
-            q=next((item for item in project.get('questions',()) if item.get('id')==r.get('id')),{})
+        if is_blank and not manual_circle and (not r.get('manual_mark') or r.get('position_pending') or not valid_box(r.get('mark_box'))):
             anchor=next((box for box in (r.get('print_number_bbox'),q.get('number_bbox'),q.get('write_box')) if valid_box(box)),None)
             if anchor is not None:
                 cx,cy=(anchor[0]+anchor[2])/2,(anchor[1]+anchor[3])/2
@@ -957,7 +962,9 @@ class ReviewPane(ttk.Frame):
         # Preserve dragged center when converting between ✓ and ○
         b = r.get('mark_box')
         short=r.get('single_choice') or self._is_choice(r)
-        if not is_blank and valid_box(b) and (old_verdict in CHECK_VERDICTS)!=(verdict in CHECK_VERDICTS) and not r.get('position_pending'):
+        if manual_circle and old_verdict!=verdict:
+            r.pop('corner_target',None)
+        elif not is_blank and valid_box(b) and (old_verdict in CHECK_VERDICTS)!=(verdict in CHECK_VERDICTS) and not r.get('position_pending'):
             cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
             if verdict in CHECK_VERDICTS:
                 mm = r.get('check_mm') or max(5, min(10, (b[3] - b[1]) * self.app.paper_size()[1]))
@@ -978,8 +985,11 @@ class ReviewPane(ttk.Frame):
                 if not short:
                     r['mark_box'] = [max(.003, cx - hw), max(.003, cy - hh), min(.997, cx + hw), min(.997, cy + hh)]
 
-        if getattr(self,'run',None) and hasattr(self.app,'project') and any(item is r for item in self.run.get('results',[])):
-            corner_marks(self.app.project,self.run,[r])
+        if run and hasattr(self.app,'project') and any(item is r for item in run.get('results',[])):
+            if comparison and place_review_mark(r,old_verdict,q,self.app.paper_size(),run,questions):
+                r['uncertain']=False
+                r.pop('model_request_failed',None)
+            corner_marks(self.app.project,run,[r])
         location_pending=(bool(r.get('position_pending')) or not valid_box(r.get('mark_box')))
         r['geometry_review']=location_pending
         r['reviewed']=not location_pending

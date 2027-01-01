@@ -122,9 +122,9 @@ def fallback_printed_rows(questions,rows,lines):
             a,y,c=nearby[0]
             b=[max(0,a-.003),max(0,y-max(.012,h*1.4)),min(1,c+.003),min(1,y+.005)]
         elif re.search(r'[（(]\s*[)）]',row['text']):
-            # OCR boxes sometimes cover an entire printed row. A shallow
-            # row band is safer than assigning an arbitrary point inside it.
-            b=[max(0,p[0]-.006),max(0,p[1]-.002),min(1,p[2]+.065),min(1,p[3]+.003)]
+            # 拼出的整行可能跨栏。未量到括号空隙或横线时，只保留待核候选。
+            q['auto_layout_note']='未测到明确的括号作答区，请核对题框'
+            continue
         if not valid_box(b):continue
         q.update(write_box=b,bbox=b[:],prompt_bbox=p[:],layout_source='ocr_print_anchor_v095',
                  anchor=[(b[0]+b[2])/2,(b[1]+b[3])/2])

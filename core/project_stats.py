@@ -107,8 +107,11 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
     for run in project.get('runs', []):
         if run.get('revision') == revision and not run.get('comparison_only') and run.get('submission') in active:
             latest[run['submission']] = run
-    from core.choice_stats import options,selected
+    from core.choice_stats import options,reference_choices,selected
     selections={q['id']:dict.fromkeys((*options(q),'未答','不明'),0) for q in questions if options(q)}
+    # 保留学生实际选择。只在已核对且判错的作答里计数，不能把最热门的正确项当作错选。
+    wrong_selections = {key: Counter() for key in selections}
+    blanks = Counter()
     counts = Counter()
     fully_reviewed = []
     earned_scores = []
@@ -119,11 +122,16 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
             r = rows.get(q['id'], {})
             if not score_issue(q, r, run, project['submissions'][index]):
                 # A blank is an assessed wrong answer, not a missing review.
+                value=score(r)
+                if r.get('is_blank'):
+                    blanks[q['id']] += 1
                 if q['id'] in selections:
                     dist=selections[q['id']]
-                    for key in selected(q,r) or ['未答' if r.get('is_blank') else '不明']:
+                    picks = selected(q,r)
+                    if value == 0 and picks:
+                        wrong_selections[q['id']].update(picks)
+                    for key in picks or ['未答' if r.get('is_blank') else '不明']:
                         dist[key]+=1
-                value=score(r)
                 counts[(q['id'],value)]+=1
                 reviewed += 1
                 correct += value
@@ -136,6 +144,8 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
         correct,partial,wrong=(counts[(q['id'],value)] for value in (1,.5,0))
         n=correct+partial+wrong
         items.append(dict(question=q,ordinal=i,choice_counts=selections.get(q["id"]),correct=correct,partial=partial,wrong=wrong,reviewed=n,
+                          wrong_choices=dict(wrong_selections.get(q['id'], {})), blank=blanks[q['id']],
+                          reference_choices=reference_choices(q) if q['id'] in selections else [],
                           pending=len(active)-n,rate=(correct+.5*partial)/n if n else None))
     averages = sum(earned_scores)/len(earned_scores) if earned_scores else None
     distribution = Counter(band(n,len(questions)) for n in fully_reviewed)

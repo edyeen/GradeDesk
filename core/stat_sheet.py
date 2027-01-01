@@ -207,6 +207,20 @@ def summary_box(corner,bounds,row=0):
     return fitz.Rect(x,top,x+width,top+63)
 
 
+def summary_positions(c, corner, count, avoid):
+    """卷头有文字时在同侧找连续留白。多班汇总一起移动，保持顺序及原卷大小。"""
+    cards=[summary_box(corner,c.bounds,i) for i in range(count)]
+    if not cards or c.frame.y0>0:
+        return cards
+    # 仅在卷首尝试。没有合适留白时保留教师指定角，不挤到题目中间或增加附页。
+    room=min(100,int(c.height*.26-cards[-1].y1))
+    for dy in range(0,room+1,2):
+        positions=[r+(0,dy,0,dy) for r in cards]
+        if all(c.open(r,avoid) for r in positions):
+            return positions
+    return cards
+
+
 def summary_card(c,r,stats,color):
     title=stats.get('name','全部批次')
     title='全卷汇总' if title=='全部批次' else title+'汇总'
@@ -384,17 +398,25 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                 inset=w*top/h/2
                 frame=fitz.Rect(inset,top,w-inset,h)
             c=Canvas(page,fonts,source,frame,footer_height)
-            if opts.summary and side==1:
-                max_rows=max(1,int(h*.26)//68)
-                for corner in ('left','right'):
-                    groups=summaries.get(corner,[])
-                    for row,group in enumerate(groups[:max_rows]):
-                        summary_card(c,summary_box(corner,c.bounds,row),group,summary_color)
-                    extra[corner]=groups[max_rows:]
             samples=[{**i,'question':mapped_question(i['question'],registration)}
                      for i in stats['items'] if i['question']['page']==side]
             slots={i['ordinal']:report_slot(c,i['question']) for i in samples}
             numbers=[c.rect(i['question']['number_bbox']) for i in samples if valid_box(i['question'].get('number_bbox'))]
+            if opts.summary and side==1:
+                max_rows=max(1,int(h*.26)//68)
+                avoid=numbers+[r for r in slots.values() if r]
+                for it in samples:
+                    q=it['question']
+                    if valid_box(q.get('prompt_bbox')):
+                        avoid.append(c.rect(q['prompt_bbox']))
+                    if isinstance(q.get('option_boxes'),dict):
+                        avoid.extend(c.rect(b) for b in q['option_boxes'].values() if valid_box(b))
+                for corner in ('left','right'):
+                    groups=summaries.get(corner,[])
+                    positions=summary_positions(c,corner,min(len(groups),max_rows),avoid)
+                    for pos,group in zip(positions,groups):
+                        summary_card(c,pos,group,summary_color)
+                    extra[corner]=groups[max_rows:]
             left={}
             # Reserve answers before rates so a percentage never displaces a solution.
             for kind,enabled in (('answer',opts.answers),('rate',opts.rates)):

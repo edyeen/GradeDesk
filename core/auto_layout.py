@@ -174,17 +174,18 @@ def _auto_layout(questions,pages,progress,*,teacher_answer_source,teacher_sample
         return refine(result,pages,report)
     out=apply_native_pages(questions,pages)
     for q in out:
-        if q.get('layout_source')=='ocr_lines_v085':q['layout_source']=None
+        if q.get('layout_source')=='ocr_lines_v085' and not q.get('layout_confirmed'):q['layout_source']=None
     from core.structured_layout import merged_rows,repair_page_numbers,locate
     allrows=[]
     for side,page in enumerate(pages,1):
         if all(q.get('layout_source') in ('native_pdf_v084','table_cell_v090','manual') for q in out if q['page']==side):allrows.append([]);continue
         try:allrows.append(merged_rows(ocr_rows(page)))
         except Exception:allrows.append([])
-    repair_page_numbers(out,allrows)
+    repair_page_numbers([q for q in out if not q.get('layout_confirmed')],allrows)
     report=[]
     for side,page in enumerate(pages,1):
-        qs=[q for q in out if q['page']==side];pending=[q for q in qs if q.get('layout_source') not in TRUSTED_LAYOUT]
+        qs=[q for q in out if q['page']==side]
+        pending=[q for q in qs if not q.get('layout_confirmed') and q.get('layout_source') not in TRUSTED_LAYOUT]
         if pending or any(q.get('layout_source')=='native_pdf_v084' and q.get('pdf_geometry_kind')=='vector_line'
                           for q in qs):
             progress(f'本地OCR自动定位：第{side}/{len(pages)}页，不调用付费API')
@@ -193,7 +194,7 @@ def _auto_layout(questions,pages,progress,*,teacher_answer_source,teacher_sample
                 if page.get('native_size') and any(q.get('native_binding_conflict') for q in qs):
                     restore_numbered_blanks(page,rows,lines)
                     qs=apply_native_pages(qs,[{}]*(side-1)+[page])
-                fixed=locate_short_rows(qs,page,rows)
+                fixed=locate_short_rows([q for q in qs if not q.get('layout_confirmed')],page,rows)
                 fixed=locate(fixed,page,rows,lines)
                 fixed=fallback_printed_rows(match_rows(fixed,rows,lines),merged_rows(rows),lines);byid={q['id']:q for q in fixed}
                 out=[byid.get(q['id'],q) if q['page']==side else q for q in out]
@@ -207,15 +208,15 @@ def _auto_layout(questions,pages,progress,*,teacher_answer_source,teacher_sample
         from core.row_geometry import label_number, measure_number_bbox
         from core.marks import valid_box
         for q in out:
-            if (q['page']!=side or q.get('layout_source') in ('manual','native_pdf_v084')
+            # 括号行已结合印刷题号测过。不能再假定题号紧跟右括号，误圈正文。
+            if (q['page']!=side or q.get('layout_source') in ('manual','native_pdf_v084','ocr_parentheses_v096')
                     or q.get('layout_confirmed') or valid_box(q.get('number_bbox'))
                     or not valid_box(q.get('write_box')) or not valid_box(q.get('prompt_bbox'))):
                 continue
             if gray is None and (page.get('image') or page.get('image_ref')):
                 gray=cv2.cvtColor(decode(page),cv2.COLOR_RGB2GRAY)
             if gray is None:break
-            bracket=q.get('layout_source')=='ocr_parentheses_v096'
-            num_box=measure_number_bbox(gray,label_number(q),q['prompt_bbox'],q['write_box'],bracket=bracket)
+            num_box=measure_number_bbox(gray,label_number(q),q['prompt_bbox'],q['write_box'])
             if valid_box(num_box):q['number_bbox']=num_box
         local=sum(q.get('layout_source') in TRUSTED_LAYOUT for q in out if q['page']==side)
         report.append({'page':side,'local':local,'total':len(qs)})

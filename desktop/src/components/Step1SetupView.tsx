@@ -132,6 +132,7 @@ export function Step1SetupView({
   }, [state.project.id, setup?.card_mode]);
 
   const [subjects,setSubjects] = useState<SubjectSettings | null>(null);
+  const [showRule, setShowRule] = useState(false);
   const [duplex,setDuplex] = useState(true);
   const [autoCardSide, setAutoCardSide] = useState(false);
   const [stackMode,setStackMode] = useState(false);
@@ -146,6 +147,8 @@ export function Step1SetupView({
   const [mobile,setMobile] = useState<Awaited<ReturnType<typeof api.mobileStart>> | null>(null);
   useEffect(() => {
     let active = true;
+    setSubjects(null);
+    setShowRule(false);
     void api.getSubjects().then(data => { if (active) setSubjects(data); })
       .catch(e => { if (active) setError(e.message); });
     return () => { active = false; };
@@ -774,15 +777,26 @@ export function Step1SetupView({
         {/* Left Controls */}
         <div className="col-span-6 flex min-w-0 flex-col gap-4 overflow-y-auto pr-1 lg:col-span-5">
           <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-2xs lg:p-5">
-            {subjects && <fieldset disabled={unavailable || setup?.has_questions} className="mb-4 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3 text-sm">
-              <label>本次学科 <select className="max-w-48 rounded-lg border border-slate-200 p-2" value={subjects.current ?? ''}
+            {subjects && <div className="mb-4 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3 text-sm">
+              <label>本次学科 <select disabled={unavailable || setup?.has_questions}
+                className="max-w-48 rounded-lg border border-slate-200 bg-white p-2 disabled:bg-slate-50" value={subjects.current ?? ''}
                 onChange={e=>void changeSubject(e.target.value)}>
                 {!subjects.current && <option value="" disabled>沿用原项目规则</option>}
                 {subjects.current && !subjects.packs.some(p=>p.title===subjects.current) && <option>{subjects.current}</option>}
-                {subjects.packs.map(p=><option key={p.title}>{p.title}</option>)}
+                {subjects.packs.filter(p=>!p.legacy).map(p=><option key={p.title}>{p.title}</option>)}
+                {subjects.packs.some(p=>p.legacy) && <optgroup label="旧版规则">
+                  {subjects.packs.filter(p=>p.legacy).map(p=><option value={p.title} key={p.title}>{p.title}（旧版）</option>)}
+                </optgroup>}
               </select></label>
-              <button className="text-teal-700" onClick={()=>void changeSubject()}>导入规则包</button>
-            </fieldset>}
+              {subjects.current_rule && <button type="button" className="text-teal-700" aria-expanded={showRule}
+                onClick={()=>setShowRule(!showRule)}>{showRule ? '收起规则' : '查看规则'}</button>}
+              {!setup?.has_questions && <button type="button" disabled={unavailable}
+                className="text-slate-600 disabled:opacity-50" onClick={()=>void changeSubject()}>导入规则包</button>}
+              {subjects.current_rule && showRule && <div className="basis-full space-y-1.5 rounded-lg bg-slate-50 p-3 text-xs leading-5 text-slate-700">
+                <div className="font-semibold">{subjects.current} · 本次作业规则</div>
+                {subjects.current_rule.split('\n').map((line, i) => <p className="[overflow-wrap:anywhere]" key={i}>{line}</p>)}
+              </div>}
+            </div>}
             {webScanHint && !studentCard && <p className="mb-3 rounded-lg bg-teal-50 p-2 text-xs leading-5 text-teal-900">{webScanHint}</p>}
             {setup?.card_mode ? <div className="space-y-3 text-sm text-slate-700 [&_button]:rounded-lg [&_button]:border [&_button]:border-teal-200 [&_button]:px-2 [&_button]:py-1.5 [&_button]:text-teal-800 [&_button:disabled]:opacity-40">
               <fieldset disabled={unavailable} className="min-w-0 space-y-2">

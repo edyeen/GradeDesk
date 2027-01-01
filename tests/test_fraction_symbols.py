@@ -318,7 +318,7 @@ class FractionSymbols(unittest.TestCase):
 class ClassicComparisonTicks(unittest.TestCase):
     paper = [210, 297]
 
-    def project(self, *, scale=1, obstacles=()):
+    def project(self, *, scale=1, obstacles=(), reading='<'):
         from core.project_store import new_project
         template, scan, questions = sheet(['<'])
         for dy in obstacles:
@@ -329,7 +329,7 @@ class ClassicComparisonTicks(unittest.TestCase):
         frames = {1:dict(paper_mm=self.paper, source_size=[900,1000], target_size=[900,1000],
                          matrix=[[scale,0,450*(1-scale)],[0,scale,500*(1-scale)]])} if scale != 1 else None
         reg = dict(accepted=True, alignment_checked=True, ink_status='available')
-        with patch('core.engine.call_model', return_value=(json.dumps({'items':readings(['<'])}), {})):
+        with patch('core.engine.call_model', return_value=(json.dumps({'items':readings([reading])}), {})):
             run = grade_template({'model':'fake'}, questions, [blank], {'mapping':[1]}, self.paper,
                                  lambda _:None, prepared={1:(page,reg)}, paper_frames=frames)
         run.update(revision=1, submission=0)
@@ -455,3 +455,215 @@ class ClassicComparisonTicks(unittest.TestCase):
         placed = row['mark_box'][:]
         self.refresh(p)
         self.assertEqual(row['mark_box'], placed)
+
+    def test_manual_position_survives_verdict_round_trip_and_refresh(self):
+        for refresh in (False, True):
+            p = self.project()
+            pane = self.refresh(p)
+            row, = pane.run['results']
+            pane._place_point_mark(row, .25, .15)
+            placed = row['mark_box'][:]
+            if refresh:
+                pane = self.refresh(p)
+            for verdict in ('incorrect', 'correct'):
+                pane._apply_verdict(row, verdict, '<', False)
+                self.refresh(p)
+                self.assertTrue(row.get('manual_mark'))
+                self.assertEqual(row['mark_box'], placed)
+
+    def test_fast_card_uses_selected_sheet_not_current_preview(self):
+        p = self.project()
+        pane = self.refresh(p)
+        for obstacles in ((), (-30,30)):
+            other, = self.project(reading='>', obstacles=obstacles)['runs']
+            row, = other['results']
+            with patch('core.review.commit_review_edit', return_value=True):
+                pane.review_card(other, row, 'correct')
+            self.assertTrue(row['teacher_verdict'])
+            self.assertFalse(row.get('manual_mark'))
+            if obstacles:
+                self.assertIsNone(row['mark_box'])
+                self.assertTrue(row['position_pending'])
+            else:
+                self.assertLess(row['mark_box'][3], row['answer_bbox'][1])
+
+
+class ComparisonReviewTests(unittest.TestCase):
+    def setUp(self):
+        from server.session import WorkspaceSession
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = temp.name
+        self.session = WorkspaceSession(data_dir=Path(temp.name))
+        self.session.mark_options = {}
+        for mock in (patch('server.review_print_ops._checkpoint'),
+                     patch.object(self.session, 'state_summary', return_value={})):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def prepare(self, **options):
+        self.session.project = ClassicComparisonTicks().project(**options)
+        self.run_data, = self.session.project['runs']
+        self.row, = self.run_data['results']
+        return self.row
+
+    def edit(self, **payload):
+        from server.review_print_ops import update_review_item
+        return update_review_item(self.session, 0, 'F0', payload)
+
+    def red_pixels(self):
+        import fitz
+        from core.batching import offset_for
+        from core.print_output import write_face_pdf
+        from server.review_print_ops import _face_plan_for_batch
+        plan = _face_plan_for_batch(self.session, 'b', 1)
+        offset = offset_for(self.session.project, 'b', 1)
+        path, _, _ = write_face_pdf(plan, 1, [210,297], offset, self.folder)
+        with fitz.open(path) as doc:
+            page = doc[0]
+            scale = fitz.Matrix(900/page.rect.width, 1000/page.rect.height)
+            pix = page.get_pixmap(matrix=scale)
+            rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+            return np.where((rgb[:,:,0] > 180) & (rgb[:,:,1] < 110))
+
+    def test_confirmed_disagreement_uses_clear_tick_in_output(self):
+        row = self.prepare(reading='>')
+        self.assertEqual(row['verdict'], 'needs_review')
+        self.edit(verdict='correct', transcription='<')
+        self.assertTrue(row['reviewed'] and row['teacher_verdict'])
+        y, x = self.red_pixels()
+        self.assertLess(y.max(), 179)
+        self.assertLess(x.min(), 160)
+        self.assertGreater(x.max(), 160)
+        saved = row['mark_box'][:]
+        self.session.project['settings'].update(printer_offset=[.5,0], batch_offsets={'b':{'1':[1.5,0]}})
+        _, shifted = self.red_pixels()
+        self.assertAlmostEqual(shifted.min()-x.min(), 2*900/210, delta=1)
+        self.assertEqual(row['mark_box'], saved)
+
+    def test_wrong_mark_wraps_ring_instead_of_empty_tick_location(self):
+        row = self.prepare()
+        self.edit(verdict='incorrect')
+        y, x = self.red_pixels()
+        self.assertLess(y.min(), 180)
+        self.assertGreater(y.max(), 220)
+        self.assertLess(x.min(), 140)
+        self.assertGreater(x.max(), 180)
+        self.assertNotIn('comparison_tick', row)
+
+    def test_scaled_review_partial_and_reopen_keep_teacher_tick(self):
+        from core.marks import review_symbol
+        row = self.prepare(scale=.85, reading='>')
+        original = row['read_box'][:]
+        self.edit(verdict='partial')
+        self.assertEqual(row['score_ratio'], .5)
+        self.assertEqual(row['read_box'], original)
+        self.assertTrue(row['reviewed'])
+        placed = row['mark_box'][:]
+        self.assertLess(placed[3], row['answer_bbox'][1])
+        self.assertAlmostEqual(sum(placed[::2]), sum(row['answer_bbox'][::2]))
+        q, = self.session.project['questions']
+        self.assertEqual(review_symbol(row, q, {}, [210,297])['box'], placed)
+        saved = ClassicComparisonTicks().reopen(self.session.project, self.folder)
+        self.assertEqual(saved['runs'][0]['results'][0]['mark_box'], placed)
+
+    def test_wrong_to_correct_checks_other_side_and_no_room_needs_position_only(self):
+        for obstacles in ((-30,), (-30,30)):
+            row = self.prepare(obstacles=obstacles, reading='>')
+            self.edit(verdict='incorrect')
+            self.edit(verdict='correct')
+            self.assertTrue(row['teacher_verdict'])
+            if len(obstacles) == 1:
+                self.assertGreater(row['mark_box'][1], row['answer_bbox'][3])
+                continue
+            self.assertIsNone(row['mark_box'])
+            self.assertTrue(row['position_pending'] and row['geometry_review'])
+            self.assertFalse(row['reviewed'])
+            with self.assertRaisesRegex(ValueError, '位置待确认'):
+                self.red_pixels()
+            with self.assertRaises(ValueError):
+                self.edit(confirm_position=True)
+            manual = [.24,.14,.26,.16]
+            self.edit(mark_box=manual)
+            for verdict in ('partial','incorrect','correct'):
+                self.edit(verdict=verdict)
+                self.assertEqual(row['mark_box'], manual)
+                self.assertTrue(row['reviewed'] and row['manual_mark'])
+
+    def test_unsafe_paper_or_missing_ring_never_reuses_placeholder(self):
+        for change in ('warning', 'missing', 'changed', 'unregistered'):
+            row = self.prepare(reading='>')
+            reg = self.run_data['registrations']['1']
+            if change == 'warning':
+                reg['paper_frame_warning'] = '尺寸不符'
+            elif change == 'missing':
+                self.run_data['review_pages'].clear()
+            elif change == 'changed':
+                self.run_data['review_pages']['1'] = encode(np.full((1000,900,3),255,'uint8'))
+            else:
+                reg['accepted'] = False
+            self.edit(verdict='partial')
+            self.assertIsNone(row['mark_box'])
+            self.assertTrue(row['teacher_verdict'] and row['position_pending'])
+            pane = ClassicComparisonTicks().refresh(self.session.project)
+            self.assertFalse(pane._auto_place_fallback(row))
+            self.assertIsNone(row['mark_box'])
+
+    def test_accept_existing_tick_and_regrade_do_not_drop_evidence(self):
+        from core.batching import corner_marks
+        from core.regrade import merge_results
+        row = self.prepare()
+        tick = row['mark_box'][:]
+        self.edit(verdict='correct')
+        saved = self.session.project
+        corner_marks(saved, self.run_data)
+        self.assertEqual(row['mark_box'], tick)
+        pending = ClassicComparisonTicks().project(reading='>')['runs'][0]
+        pending['auto_review_summary'] = {}
+        merged = merge_results(self.run_data, pending, {'F0'}, saved['questions'], [210,297],
+                               preserve_teacher=True)
+        corner_marks(saved, merged)
+        after, = merged['results']
+        self.assertTrue(after['teacher_verdict'] and after['reviewed'])
+        self.assertEqual(after['mark_box'], tick)
+
+    def test_no_room_for_check_does_not_prevent_correcting_to_wrong(self):
+        row = self.prepare(obstacles=(-30,30))
+        self.assertTrue(row['position_pending'])
+        self.edit(verdict='incorrect')
+        self.assertTrue(row['reviewed'])
+        self.assertLess(row['mark_box'][1], row['answer_bbox'][1])
+        self.assertGreater(row['mark_box'][3], row['answer_bbox'][3])
+
+    def test_tight_pair_checks_neighbour_even_in_single_item_run(self):
+        template, scan, qs = tight_pair()
+        refine_layout(qs, [encode(template)])
+        self.prepare()
+        p = self.session.project
+        p['questions'], p['blank'] = qs, [encode(template)]
+        p['submissions'][0]['pages'] = [encode(scan)]
+        with patch('core.engine.call_model', return_value=(json.dumps({'items':readings(['>'])}), {})):
+            run = grade_template({'model':'fake'}, qs, p['blank'], {'mapping':[1]}, [210,297],
+                                 lambda _:None, only_ids={'F0'},
+                                 prepared={1:(encode(scan), dict(accepted=True, alignment_checked=True))})
+        run.update(revision=1, submission=0)
+        p['runs'] = [run]
+        row, = run['results']
+        self.edit(verdict='correct')
+        self.assertTrue(row['position_pending'])
+        self.assertIsNone(row['mark_box'])
+
+    def test_synchronised_redraw_or_batch_move_never_restores_old_circle(self):
+        from server.question_batch import _adjust, _translate, synced_row
+        for move in (False, True):
+            row = self.prepare(reading='>')
+            p = self.session.project
+            q, = p['questions']
+            new = _translate(q, .2, 0) if move else _adjust(q, 'write_box', [.54,.31,.59,.35])
+            p['questions'] = [new]
+            row.update(synced_row(p, self.run_data, row, new))
+            self.edit(verdict='incorrect')
+            self.assertEqual(row['mark_box'], new['write_box'])
+            self.edit(verdict='correct')
+            self.assertIsNone(row['mark_box'])
+            self.assertTrue(row['teacher_verdict'] and row['position_pending'])

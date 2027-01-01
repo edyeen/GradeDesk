@@ -10,7 +10,7 @@ if not exist ".venv\Scripts\python.exe" (
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -c "import openpyxl"
 if errorlevel 1 goto fail
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --onedir --name GradeDesk --collect-all websockets --collect-all rapidocr --collect-all onnxruntime --collect-all pypinyin --collect-all customtkinter --add-data "使用说明.txt;." --add-data "先读这里.md;." --add-data "assets;assets" --add-data "LICENSE;." app.py
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --onedir --name GradeDesk --collect-all websockets --collect-all rapidocr --collect-all onnxruntime --collect-all pypinyin --collect-all customtkinter --add-data "使用说明.txt;." --add-data "先读这里.md;." --add-data "subjects;subjects" --add-data "assets;assets" --add-data "LICENSE;." app.py
 if errorlevel 1 goto fail
 echo Build complete. Copy the ENTIRE dist\GradeDesk folder to another Windows PC.
 pause

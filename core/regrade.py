@@ -29,7 +29,7 @@ def _valid_for_region(saved_row, version_key, question):
     return not saved_row.get('region_stale')
 
 
-def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None):
+def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None, questions=()):
     """Resize non-manual mark boxes when verdict flips between tick and wrong mark."""
     from core.choices import choice_key
     from core.geometry import check_box
@@ -41,7 +41,12 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None):
         from core.omr_marks import place
         place(row, question, paper, run=run)
         return
-    if new_verdict not in DECIDED or row.get('is_blank'):
+    if new_verdict not in DECIDED:
+        return
+    from core.fraction_symbols import place_review_mark
+    if place_review_mark(row, old_verdict, question or {}, paper, run, questions):
+        return
+    if row.get('is_blank'):
         return
     if row.get('manual_mark') or row.get('teacher_position'):
         if old_verdict != new_verdict:
@@ -354,7 +359,7 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                     row.pop('transcription_needs_verdict', None)
                     row['uncertain'] = False
                     if old.get('coordinate_space') == 'template':
-                        reshape_mark_for_verdict(row, old_v, q, paper, run=new)
+                        reshape_mark_for_verdict(row, old_v, q, paper, run=new, questions=byid.values())
                     elif qid in byid:
                         _place_teacher_mark(row, q, paper, new)
                     row['reviewed'] = bool(saved.get('reviewed') and not review_issue(row))
@@ -442,6 +447,9 @@ def replay_spelling(run,questions,targets,paper):
         if precise and (not second or row_incomplete_review_reason(run,row)):continue
         first=with_partial(saved)
         if second is None and first.get('verdict')=='partial':
+            # 旧初判可能在教师禁令下直接给了断词半对，重算未通过时不能原样恢复。
+            from core.engine import spelling_half_blocked
+            if spelling_half_blocked(q):continue
             result,state=first,'resolved'
         else:
             result,state=_merge(first,with_partial(second) if second else None,q,precise=precise,

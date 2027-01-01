@@ -55,6 +55,7 @@ if [ "${1:-}" = "--standalone" ]; then
       --collect-all customtkinter \
       --add-data "使用说明.txt:." \
       --add-data "先读这里.md:." \
+      --add-data "subjects:subjects" \
       --add-data "assets:assets" \
       --add-data "LICENSE:." \
       app.py

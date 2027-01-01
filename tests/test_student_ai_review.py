@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 from core.geometry import encode, decode
-from core.engine import upload_image
+from core.engine import apply_rubric, upload_image
 from core.project_store import load_project
 from server import student_ai_review as ai, review_print_ops as rp
 from server.session import WorkspaceSession
@@ -80,6 +80,127 @@ class StudentReviewTests(unittest.TestCase):
         p = ai.preview(self.s, self.body(scope, target))
         done = self.finish(self.send(p))
         return dict(proposal_id=done['proposal_id'], id=p['items'][0]['id'])
+
+    def test_教师禁止半对时从预览到采纳都不改原判(self):
+        q = self.p['questions'][1]
+        q.update(type='材料题', prompt='概括两点', answer='甲和乙', rubric='禁止给半对。')
+        self.answer.update(verdict='partial', transcription='甲', reason='只答对一点。')
+        self.assertEqual(apply_rubric(q, self.answer, self.answer)['verdict'], 'needs_review')
+        self.s.checkpoint()
+        before = copy.deepcopy(self.p['runs'])
+        preview = ai.preview(self.s, self.body(target=1))
+        item, = preview['items']
+        self.assertFalse(item['locked'])
+        self.assertIn(q['rubric'], item['criteria'])
+        self.network.assert_not_called()
+        done = self.finish(self.send(preview))
+        result = done['results'][item['id']]
+        self.assertEqual(result['verdict'], 'needs_review')
+        self.assertIn('半对', result['reason'])
+        proposal = dict(proposal_id=done['proposal_id'], id=item['id'], verdict='partial')
+        with self.assertRaisesRegex(ValueError, '仅供对照'):
+            ai.apply(self.s, proposal)
+        # 客户端没有权力更改待采纳的服务器判定。
+        result['verdict'] = 'partial'
+        with self.assertRaises(ValueError):
+            ai.apply(self.s, proposal)
+        self.assertEqual(self.p['runs'], before)
+        self.assertEqual(load_project(self.s.path)['runs'][0]['results'][1]['verdict'], 'correct')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_半对规则与证据和常规判分一致(self):
+        q = dict(self.p['questions'][1], type='材料题', answer='甲和乙')
+        base = dict(verdict='partial', transcription='甲', reason='只有第一点。', is_blank=False)
+        for rule, changes, expected in (
+            ('禁止给半对。', {}, 'needs_review'),
+            ('', {}, 'needs_review'),
+            ('是否给半对由教师确定。', {}, 'needs_review'),
+            ('答对一点给半对。', dict(answer='甲和乙。不得给半对。'), 'needs_review'),
+            ('答对一点给半对。', dict(answer='甲和乙。No partial credit.'), 'needs_review'),
+            ('答对一点给半对。', {}, 'partial'),
+        ):
+            question = dict(q, rubric=rule, **changes)
+            with self.subTest(question=question):
+                self.assertEqual(apply_rubric(question, base, base)['verdict'], expected)
+                self.assertEqual(ai._prediction(json.dumps(base), question)['verdict'], expected)
+        q.update(type='英语造句', answer='She goes.', rubric='内容正确但语法错误给半对。')
+        for meaning, quote, expected in [(True, None, 'needs_review'), (True, 'goes', 'needs_review'),
+                                         (False, 'go', 'needs_review'), (True, 'go', 'partial')]:
+            vote = dict(base, transcription='She go.', meaning_correct=meaning, grammar_error=quote)
+            self.assertEqual(apply_rubric(q, vote, vote)['verdict'], expected)
+            self.assertEqual(ai._prediction(json.dumps(vote), q)['verdict'], expected)
+
+    def test_授权半对可采纳撤销并保留教师改判(self):
+        q = self.p['questions'][1]
+        q.update(type='材料题', prompt='概括两点', answer='甲和乙', rubric='答对一点给半对。')
+        self.answer.update(verdict='partial', transcription='甲', reason='只答对一点。')
+        preview = ai.preview(self.s, self.body(target=1))
+        q['rubric'] = '禁止给半对。'
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.send(preview)
+        self.network.assert_not_called()
+        q['rubric'] = '答对一点给半对。'
+        stale = self.suggestion(target=1)
+        q['rubric'] = '禁止给半对。'
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            ai.apply(self.s, stale)
+        q['rubric'] = '答对一点给半对。'
+        reply = ai.apply(self.s, self.suggestion(target=1))
+        row = self.run['results'][1]
+        self.assertEqual((row['verdict'], row['score_ratio']), ('partial', .5))
+        rp.restore_review_item(self.s, 0, 't', reply['before'])
+        self.assertEqual(self.run['results'][1]['verdict'], 'correct')
+        proposal = self.suggestion(target=1)
+        rp.update_review_item(self.s, 0, 't', dict(verdict='incorrect'))
+        manual = copy.deepcopy(self.run['results'][1])
+        with self.assertRaises(ValueError):
+            ai.apply(self.s, proposal)
+        with self.assertRaisesRegex(ValueError, '仅供对照'):
+            ai.apply(self.s, self.suggestion(target=1))
+        self.assertEqual(self.run['results'][1], manual)
+        self.assertTrue(manual['teacher_verdict'])
+
+    def test_手工半对即使与自动规则不同也保留(self):
+        self.p['questions'][1].update(type='材料题', answer='甲和乙', rubric='禁止给半对。')
+        rp.update_review_item(self.s, 0, 't', dict(verdict='partial'))
+        before = copy.deepcopy(self.run['results'][1])
+        self.assertEqual((before['verdict'], before['score_ratio']), ('partial', .5))
+        self.assertTrue(before['teacher_verdict'])
+        with self.assertRaisesRegex(ValueError, '仅供对照'):
+            ai.apply(self.s, self.suggestion(target=1))
+        self.assertEqual(self.run['results'][1], before)
+        self.assertEqual(load_project(self.s.path)['runs'][0]['results'][1], before)
+
+    def test_拼写断词有依据才可半对且遵守教师禁令(self):
+        q = dict(self.p['questions'][1], type='英语单词拼写', prompt='写出单词', answer='join')
+        raw = json.dumps(dict(self.answer, verdict='partial', transcription='j oin', reason='单词断开。'))
+        self.assertEqual(ai._prediction(raw, q)['verdict'], 'partial')
+        self.assertEqual(ai._prediction(raw, dict(q, rubric='禁止给半对。'))['verdict'], 'needs_review')
+        q.update(type='首字母填空', prompt='We can j____ the club.', rubric='单词断开给半对。')
+        self.assertEqual(ai._prediction(raw, q)['verdict'], 'needs_review')
+        q['rubric'] = '必须写出首字母，单词断开给半对。'
+        self.assertEqual(ai._prediction(raw, q)['verdict'], 'partial')
+
+    def test_涂卡半对只接受按规则漏选且不绕过禁令(self):
+        from core.card_layout import default_card_rubric
+        q = dict(self.p['questions'][0], type='涂卡多选', answer='AB')
+        q['rubric'] = default_card_rubric(q, q['answer'])
+
+        def predict(question, text):
+            raw = json.dumps(dict(self.answer, verdict='partial', transcription=text))
+            return ai._prediction(raw, question)['verdict']
+
+        self.assertEqual(predict(q, 'A'), 'partial')
+        self.assertEqual(predict(dict(q, rubric=''), 'B'), 'partial')
+        self.assertEqual(predict(q, 'AB'), 'needs_review')
+        self.assertEqual(predict(dict(q, rubric=q['rubric'] + '此题禁止给半对。'), 'A'), 'needs_review')
+        self.assertEqual(predict(dict(q, rubric='禁止给半对。'), 'A'), 'needs_review')
+        self.assertEqual(predict(dict(q, rubric='', strict_multi=True), 'A'), 'needs_review')
+        self.assertEqual(predict(dict(q, rubric='只答对一项给半对。', strict_multi=True), 'A'), 'needs_review')
+        self.assertEqual(predict(dict(q, confirmed=False), 'A'), 'needs_review')
+        self.assertEqual(predict(self.p['questions'][0], 'B'), 'needs_review')
+        single = dict(q, omr_boxes=[], type='单选题', answer='A', rubric='答对一点给半对。')
+        self.assertEqual(predict(single, 'B'), 'needs_review')
 
     def test_preview_then_send_only_chosen_anonymous_student_blocks_even_if_identical(self):
         self.s.checkpoint()

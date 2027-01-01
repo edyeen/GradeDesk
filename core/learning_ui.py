@@ -11,6 +11,7 @@ from core import theme
 from core.classrooms import pair_in_order
 from core.curriculum import DOMAINS, LEVELS
 from core.learning_atoms import atom_mastery, weak_atoms, weighted_mastery
+from core.learning_profile import english_profile_rows
 from core.targeted_practice import (dictation_items, generate_practice, practice_targets,
                                     write_practice_pdf, write_practice_project, write_profile_html)
 from core.learning import (ERROR_TAGS,PAPER_SIZES,assignment_snapshot,trends,
@@ -195,35 +196,92 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
 
 
 def archive_dialog(app,batch,classroom):
+    from core import learning_source as src
+    from core.learning_source_ui import SourceDialog
+    from core.project_store import project_id
+    import hashlib
+
+    project = app.project
+    # 旧项目首次归档会补 project_id。取消时连这个字段也不写入原作业。
+    pid = project_id(dict(project))
+    original = link = project.get('learning_source')
+    bid, cid = batch['id'], classroom['id']
+
+    def current():
+        if (app.project is not project or project_id(dict(project)) != pid
+                or project.get('learning_source') is not original
+                or not any(b is batch for b in project.get('batches', ()))
+                or batch['id'] != bid or (batch.get('classroom') or {}).get('id') != cid
+                or (hasattr(app, 'selected_batch') and app.selected_batch() != bid)):
+            raise ValueError('作业或批次已变化，请关闭后重新归档。')
+        return dict(project, project_id=pid, learning_source=link)
+
     win=tk.Toplevel(app.root);win.title('归档到班级学情库');win.transient(app.root)
     body=dialog_ui.form(win,16)
     ttk.Label(body,text=classroom['name']+' · 归档作业',style='Title.TLabel').grid(row=0,columnspan=2,sticky='w',pady=(0,10))
     name=tk.StringVar(value=Path(app.path).name.removesuffix('.gradedesk.json') if app.path else batch['name'])
     day=tk.StringVar(value=date.today().isoformat())
-    pid=app.project.get('project_id')
     previous=app.class_register.learning_records(classroom['id'])
-    from core.project_store import project_id
-    import hashlib
-    if pid or app.project.get('batches'):
-        aid=hashlib.sha256(f"{project_id(app.project)}:{classroom['id']}".encode()).hexdigest()
-        prior=next((r for r in previous if r['assignment_id']==aid),None)
-        if prior:name.set(prior['assignment_name']);day.set(prior['date'])
+    aid=hashlib.sha256(f"{pid}:{cid}".encode()).hexdigest()
+    prior=next((r for r in previous if r['assignment_id']==aid),None)
+    if prior:name.set(prior['assignment_name']);day.set(prior['date'])
     for row,label,var in ((1,'作业名称',name),(2,'作业日期（年-月-日）',day)):
         ttk.Label(body,text=label).grid(row=row,column=0,sticky='w',pady=4)
         ttk.Entry(body,textvariable=var,width=34).grid(row=row,column=1,sticky='ew',padx=8)
-    def save():
+    def accept(value):
+        nonlocal link
+        link = value
+        status.set('原题已核对，确认归档时保存到本作业。')
+        confirm.state(['!disabled'])
+
+    def edit():
         try:
-            assignment,rows,counts=assignment_snapshot(app.project,batch,classroom,name.get(),day.get())
+            SourceDialog(win, app, current, accept, cid)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            messagebox.showerror('无法核对原题', str(exc), parent=win)
+
+    def save():
+        nonlocal original
+        try:
+            assignment,rows,counts=assignment_snapshot(current(),batch,classroom,name.get(),day.get())
             tip=f"将归档 {len(rows)} 条已审核题目。{counts['unbound']} 份未配对，{counts['pending']} 题待审核。重复归档会更新该批次。"
             if not rows and not messagebox.askyesno('没有可归档题目',tip+'继续会清除此批已归档记录。继续？',parent=win):return
-            app.checkpoint()
+            current()
+            had_id = 'project_id' in project
+            old_id = project.get('project_id')
+            project['project_id'] = pid
+            if link is not original:
+                project['learning_source'] = link
+            try:
+                app.checkpoint()
+            except Exception:
+                if had_id:
+                    project['project_id'] = old_id
+                else:
+                    project.pop('project_id', None)
+                if original is None:
+                    project.pop('learning_source', None)
+                else:
+                    project['learning_source'] = original
+                raise
+            original = link
             app.class_register.archive_batch(assignment,batch['id'],rows)
             app.status.set(tip)
         except (ValueError,OSError,sqlite3.Error) as exc:messagebox.showerror('无法归档',str(exc),parent=win);return
         messagebox.showinfo('归档完成',tip,parent=win);win.destroy()
     foot=dialog_ui.action_bar(win)
     ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
-    ttk.Button(foot,text='确认归档',style='Primary.TButton',command=save).pack(side='right')
+    confirm=ttk.Button(foot,text='确认归档',style='Primary.TButton',command=save)
+    confirm.pack(side='right')
+    if src.is_card(project) or link:
+        status = tk.StringVar(win, '原题已确认，可直接归档。')
+        try:
+            src.confirmed_rows(current())
+        except (ValueError, OSError) as exc:
+            status.set(str(exc) if link else '请先核对完整试题。没有对应试题时可补传 PDF 或图片。')
+            confirm.state(['disabled'])
+        ttk.Label(body,textvariable=status,wraplength=350).grid(row=3,columnspan=2,sticky='w',pady=6)
+        ttk.Button(body,text='核对原题与能力',command=edit).grid(row=4,columnspan=2,sticky='w')
     win.grab_set()
 
 
@@ -245,7 +303,7 @@ class LearningWindow(tk.Toplevel):
         self.summary=tk.StringVar()
         ttk.Label(body,textvariable=self.summary,wraplength=940).pack(anchor='w',pady=(0,5))
         tabs=ttk.Notebook(body);tabs.pack(fill='both',expand=True)
-        profile=ttk.Frame(tabs,padding=8);tabs.add(profile,text='课标学情与回炉练习')
+        profile=ttk.Frame(tabs,padding=8);tabs.add(profile,text='英语课标与回炉练习')
         actions=ttk.Frame(profile);actions.pack(fill='x',pady=(0,6))
         ttk.Button(actions,text='导出个人档案',command=self.export_profile).pack(side='left')
         ttk.Button(actions,text='导出错词默写单 PDF',command=self.dictation).pack(side='left',padx=6)
@@ -308,9 +366,10 @@ class LearningWindow(tk.Toplevel):
             self.series.insert('','end',values=(day,name,tag,n,total,f'{rate:.1%}','—' if change is None else f'{change:.1%}'))
         self.wrong=[r for r in self.rows if r['reviewed'] and r['verdict']=='incorrect']
         tags=Counter(r['error_tag'] for r in self.wrong);kinds=Counter(r['question_type'] for r in self.wrong)
-        text=' · '.join(f'{tag} {tags[tag]}' for tag in ERROR_TAGS)
+        parts=[f'{tag} {n}' for tag,n in tags.most_common() if tag]
         partial=sum(r['reviewed'] and r['verdict']=='partial' for r in self.rows)
-        if partial:text+=f' · 书写规范半对 {partial} 题'
+        if partial:parts.append(f'半对 {partial} 题')
+        text=' · '.join(parts) or '暂无错题或半对题'
         self.summary.set(text+'\n题型  '+(' · '.join(f'{k} {n}' for k,n in kinds.most_common()) or '暂无错题')+
                          '\n错因率按已审核题次计算，相对首份降幅在首份错因率为零时留空。')
         self.populate_profile(c,s)
@@ -370,9 +429,9 @@ class LearningWindow(tk.Toplevel):
     def show_heatmap(self):
         index=self.class_box.current()
         if index<0:return
-        rows=self.app.class_register.atom_records(self.classes[index]['id'])
+        rows=english_profile_rows(self.app.class_register.atom_records(self.classes[index]['id']))
         if not rows:
-            messagebox.showinfo('班级热力图','这个班级还没有课标作答记录。',parent=self);return
+            messagebox.showinfo('班级热力图','暂无英语课标作答记录。各学科个人学情请在新版工作台查看。',parent=self);return
         groups={}
         for row in rows:groups.setdefault(row['student_id'],[]).append(row)
         win=tk.Toplevel(self);win.title(self.classes[index]['name']+' · 班级能力热力图')
@@ -404,11 +463,12 @@ class LearningWindow(tk.Toplevel):
 
     def populate_profile(self, class_index, student_index):
         sid=self.students[student_index-1][0] if student_index>0 else None
-        self.atom_rows=self.app.class_register.atom_records(self.classes[class_index]['id'],sid) if class_index>=0 else []
+        self.atom_rows=english_profile_rows(
+            self.app.class_register.atom_records(self.classes[class_index]['id'],sid)) if class_index>=0 else []
         self.masteries=atom_mastery(self.atom_rows)
         self.profile.delete(*self.profile.get_children());self.profile_details={}
         self.profile_tip.set('近期作业权重更高。连续两次作业同一考点全对，即标记已攻克。' if self.atom_rows
-                             else '暂无课标学情。可在第 2 步补标签，再到第 5 步重新归档已审核批次。')
+                             else '暂无英语课标作答记录。各学科个人学情请在新版工作台查看。')
         def add(group,name,measure,detail,students=(),key=None):
             iid=self.profile.insert('','end',values=(group,name,measure,detail),tags=('weak',) if group=='核心薄弱项' else ())
             if students or key:

@@ -407,12 +407,14 @@ export interface SubjectPack {
   name: string;
   version: string;
   rule: string;
+  legacy?: boolean;
 }
 
 export interface SubjectSettings {
   packs: SubjectPack[];
   default: string;
   current: string | null;
+  current_rule?: string;
 }
 
 export interface DemoPreview {
@@ -712,6 +714,12 @@ export interface ProjectStatsItem {
   id: string;
   label: string;
   type: string;
+  group?: string;
+  page?: number | null;
+  choice_counts?: Record<string, number> | null;
+  reference_choices?: string[];
+  wrong_choices?: Record<string, number>;
+  blank?: number;
   correct: number;
   partial: number;
   wrong: number;
@@ -767,7 +775,12 @@ export interface PrintState {
   jobs: PrintJobRecord[];
 }
 
+export type CorrectionPaper = 'A4' | '16K';
+
 export interface LearningWrongItem {
+  correction_key?: string;
+  ordinal?: number;
+  is_blank?: boolean;
   date: string;
   assignment_name: string;
   student_name: string;
@@ -780,6 +793,8 @@ export interface LearningWrongItem {
 }
 
 export interface ClassLearningSummary {
+  profile?: PersonalProfile | null;
+  outdated_batches?: number;
   total_records: number;
   wrong_count: number;
   partial_count: number;
@@ -794,6 +809,45 @@ export interface ClassLearningSummary {
     change: number | null;
   }[];
   wrong_items: LearningWrongItem[];
+}
+
+export interface LearningExample {
+  assignment_id: string;
+  batch_id: string;
+  question_id: string;
+  assignment_name: string;
+  ordinal: number;
+  date: string;
+  verdict: string;
+  is_blank: boolean;
+  prompt: string;
+  correction_key?: string;
+}
+
+export interface LearningTarget {
+  key: string;
+  subject: string;
+  domain: string;
+  skill: string;
+  local: boolean;
+  status: string;
+  latest: string;
+  tried: number;
+  correct: number;
+  partial: number;
+  wrong: number;
+  blank: number;
+  rate: number | null;
+  assignments: number;
+  examples: LearningExample[];
+}
+
+export interface PersonalProfile {
+  total: number;
+  covered: number;
+  unmapped: number;
+  blank: number;
+  targets: LearningTarget[];
 }
 
 export interface LogFileEntry {

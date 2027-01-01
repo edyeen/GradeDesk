@@ -312,18 +312,18 @@ export default function App() {
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#F6F8FA]">
       {/* Dark Brand Sidebar */}
-      <aside className="flex w-[224px] shrink-0 flex-col bg-[#0E232B] text-[#D8E6E9] select-none">
-        <div className="flex items-center gap-2.5 px-4 pt-5 pb-4">
-          <img src="./logo.png" alt="纸羽" className="h-9 w-9 rounded-lg object-cover shadow-xs" />
+      <aside className="flex w-40 shrink-0 flex-col bg-[#0E232B] text-[#D8E6E9] select-none xl:w-[224px] max-xl:[&_button]:gap-1.5 max-xl:[&_button]:p-1.5 max-xl:[&_button]:text-xs">
+        <div className="flex items-center gap-1.5 px-2 py-3 xl:gap-2.5 xl:px-4 xl:pt-5 xl:pb-4">
+          <img src="./logo.png" alt="纸羽" className="h-7 w-7 rounded-lg object-cover shadow-xs xl:h-9 xl:w-9" />
           <div className="min-w-0">
-            <div className="truncate text-sm font-bold tracking-wide text-white">纸羽 · GradeDesk</div>
+            <div className="truncate text-xs font-bold tracking-wide text-white xl:text-sm">纸羽 · GradeDesk</div>
             <div className="text-[11px] text-[#9AB2B8]">3.0 · 本地工作台</div>
           </div>
         </div>
 
         <div className="mx-3 h-px bg-[#18333B]" />
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3">
+        <nav className="flex-1 space-y-1 overflow-y-auto p-1.5 xl:px-2.5 xl:py-3">
           <button
             type="button"
             onClick={() => setView('home')}
@@ -380,7 +380,7 @@ export default function App() {
           })}
         </nav>
 
-        <div className="space-y-1 border-t border-[#18333B] p-2.5">
+        <div className="space-y-1 border-t border-[#18333B] p-1.5 xl:p-2.5">
           <button
             type="button"
             onClick={() => setClassesOpen(true)}
@@ -430,11 +430,11 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Header Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-2 lg:px-5">
           <div className="flex min-w-0 items-center gap-3">
-            <span className="truncate text-sm font-semibold text-slate-900">{state.project.name}</span>
+            <span title={state.project.name} className="truncate text-sm font-semibold text-slate-900">{state.project.name}</span>
             <span
-              className={`inline-flex items-center gap-1.5 text-xs ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs ${
                 state.project.dirty
                   ? 'text-amber-700'
                   : state.project.path
@@ -455,7 +455,7 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1 whitespace-nowrap lg:gap-2 max-lg:[&_button]:px-2">
             <button
               type="button"
               disabled={busy}
@@ -499,7 +499,7 @@ export default function App() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>
+              <span className="max-w-32 truncate xl:max-w-56">
                 {state.model_configured
                   ? `${state.route_summary?.active_vendor_name || '模型'} 已就绪`
                   : state.route_summary?.ready_vendors?.length ? '模型分工待设置' : '模型未配置'}

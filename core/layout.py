@@ -91,8 +91,8 @@ def answer_needs_review(r):
 
 
 def needs_comparison_position(r,q):
-    """A circle without room for a tick needs a teacher, not a centred fallback."""
-    if not r.get('position_pending') or r.get('verdict') != 'correct':
+    """Keep an unresolved comparison mark pending, including after a teacher edit."""
+    if not r.get('position_pending') or (r.get('verdict') not in CHECK_VERDICTS and not r.get('teacher_verdict')):
         return False
     from core.fraction_symbols import is_comparison
     return is_comparison(q)
