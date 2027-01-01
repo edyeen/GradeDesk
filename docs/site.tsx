@@ -39,7 +39,7 @@ export default function Home(){
  <h1>AI 批改作业，<br/><em>红勾印回原卷。</em></h1>
  <p>把整班纸质作业交给纸羽，集中核对有疑问的题目。<br className="large"/>从批改到讲评，学生依然能拿到自己的那张练习纸。</p>
  <div className="actions"><a className="btn" href={exe}><Download size={20}/>Windows 64 位</a><a className="btn light" href={mac}><Download size={20}/>Mac 苹果芯片</a><a className="btn light" href="#setup"><BookOpen size={19}/>查看搭建教程</a>{mirror&&<a className="btn light" href={mirror}>备用下载</a>}</div>
- <div className="start-links"><a href="./guide.html">新手图文教程</a><a href="./guide.pdf" download="纸羽-教师图文入门.pdf">下载 PDF</a><a href="./practice.zip" download="纸羽-模拟练习.zip">下载练习卷</a></div>
+ <div className="start-links"><a href="./guide.html?v=313">新手图文教程</a><a href="./guide.pdf?v=313" download="纸羽-教师图文入门.pdf">下载 PDF</a><a href="./practice.zip" download="纸羽-模拟练习.zip">下载练习卷</a></div>
  <small>Windows Alpha.13 预览版 · Mac 第八次预览版 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>Windows 未签名，Mac 未经 Apple 公证。请核实来源，先用样卷试批。</small></div>
  <div className="art" role="img" aria-label="纸羽识别英语练习上的手写单词和选择题，并在原卷上标出红勾与错题圈"/></section></div>
 <section className="wrap" id="preview"><h2>从核对到出纸</h2><p>真实英语作业匿名演示（点击可放大查看细节）</p>
@@ -49,8 +49,8 @@ export default function Home(){
  <p><b>答题卡</b>　Windows 配合同版空白卡可在本机批改纯涂卡。只批改和打印时无需原题。第 5 步归档学情时，可复用第 1 步的完整试题，或补传同版 PDF、图片并逐题核对。未标注考点的题只记成绩。AI 识别混合示范卡时，可能向所选模型发送手写题所在面的整页图像。请先移除姓名、学号等信息。</p>
  <p><b>边扫边批</b>　Windows 下需用单面模板和单面输稿器（汉王 WebScan 或 NAPS2 的 WIA / TWAIN）。驱动逐页交图时可边扫边批，整叠交图时要等扫描结束。</p></section></div>
  <section id="setup" className="wrap setup">
- <aside className="starter"><div><strong>第一次用纸羽，先试批两份</strong><p>跟着 16 页图文教程，从配置模型到导出批注。用模拟练习卷就能完成，无需扫描仪。教程以 Windows Alpha.9 为例，可在<a href={repo+"/releases"}>全部版本</a>下载。</p></div>
- <div className="actions"><a className="btn" href="./guide.html"><BookOpen size={18}/>在线阅读</a><a className="btn light" href="./guide.pdf" download="纸羽-教师图文入门.pdf">下载 PDF</a><a className="btn light" href="./practice.zip" download="纸羽-模拟练习.zip">模拟练习卷</a></div></aside>
+ <aside className="starter"><div><strong>第一次用，先试批两份</strong><p>用模拟卷试批、导出，无需扫描仪。教程截图取自 Windows Alpha.9，请点本页「Windows 64 位」下载。<a href={repo+"/blob/main/%E5%85%88%E8%AF%BB%E8%BF%99%E9%87%8C.md#%E7%AD%94%E9%A2%98%E5%8D%A1%E5%A6%82%E4%BD%95%E5%BD%92%E6%A1%A3"}>新版答题卡归档与个人练习</a></p></div>
+ <div className="actions"><a className="btn" href="./guide.html?v=313"><BookOpen size={18}/>在线阅读</a><a className="btn light" href="./guide.pdf?v=313" download="纸羽-教师图文入门.pdf">下载 PDF</a><a className="btn light" href="./practice.zip" download="纸羽-模拟练习.zip">模拟练习卷</a></div></aside>
  <h2>你手边有哪些设备？</h2><p>勾选已有设备，可多选。下方会显示适合你的搭建步骤。</p>
  <div className="equipment">{devices.map((name,i)=>{const Icon=icons[i];return <button key={name} aria-pressed={d[i]} onClick={()=>change(i)}><Icon size={30} strokeWidth={1.6}/>{name}<span>{d[i]&&<Check size={14} strokeWidth={3}/>}</span></button>})}</div>
  {aio&&<label><input type="checkbox" checked={color} onChange={()=>change(5)}/> 一体机支持彩色打印</label>}
