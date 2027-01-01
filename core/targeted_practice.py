@@ -171,6 +171,12 @@ def write_practice_project(path,items,paper,title):
 
 
 def write_profile_html(path,student,rows,masteries):
+    from core.learning_profile import english_profile_rows
+    from core.learning_atoms import atom_mastery
+    english = english_profile_rows(rows)
+    if len(english) != len(rows):
+        rows = english
+        masteries = atom_mastery(rows)
     sections=[]
     def section(title,items):
         lines=''.join(f'<li>{escape(item)}</li>' for item in items)

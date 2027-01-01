@@ -285,7 +285,7 @@ class ClassRegister:
 
     def atom_records(self,class_id,student_id=None):
         if not self.path.exists():return []
-        sql="""SELECT r.*,a.date,s.student_name FROM student_atom_records r
+        sql="""SELECT r.*,a.date,s.student_name,s.is_blank FROM student_atom_records r
             JOIN assignments a USING(assignment_id)
             JOIN student_records s ON s.assignment_id=r.assignment_id AND s.batch_id=r.batch_id
             AND s.student_id=r.student_id AND s.question_id=r.question_id WHERE r.class_id=?"""

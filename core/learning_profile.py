@@ -77,6 +77,25 @@ def target_labels(atom):
         return labels
 
 
+def english_subject(name):
+    return '英语' in _clean(name) or bool(re.search(r'\benglish\b', _clean(name), re.I))
+
+
+def english_profile_rows(rows):
+    """经典版英语档案仅使用英语课标和已作答记录。保留没有学科列的旧英语记录。"""
+    rows = list(rows)
+    # 同一份旧题可能同时有原课标记录和后来明确标注的其他学科，后者覆盖前者。
+    def identity(row):
+        return tuple(row.get(field) for field in _IDENTITY)
+    excluded = set()
+    for row in rows:
+        if row.get('atom_type') == 'learning_target':
+            labels = target_labels(row)
+            if not labels or not english_subject(labels[0]):
+                excluded.add(identity(row))
+    return [r for r in rows if not r.get('is_blank') and identity(r) not in excluded]
+
+
 def _legacy_target(atom, row):
     # 英语旧课标以能力维度及具体考点为证。只凭选项、拼写推断或宽泛领域不入档。
     domain = _clean(atom.get('skill_domain'))
