@@ -166,6 +166,40 @@ def archive_questions(project):
     return result
 
 
+def import_pages(paths):
+    from pathlib import Path
+    import fitz
+    from core import engine
+
+    pages, texts = [], []
+    for value in paths:
+        path = Path(value).expanduser()
+        if (not path.is_absolute() or path.suffix.lower() not in (
+                '.pdf', '.jpeg', '.jpg', '.png', '.bmp', '.tif', '.tiff', '.webp', '.heic', '.heif')):
+            raise ValueError('请选择完整的原试题 PDF 或图片。')
+        engine._check_file_size(path, path.stat().st_size)
+        if path.suffix.lower() == '.pdf':
+            # Use the same in-memory bytes for the text suggestions and the preview.
+            data = path.read_bytes()
+            engine._check_file_size(path, len(data))
+            try:
+                with fitz.open(stream=data, filetype='pdf') as doc:
+                    if doc.needs_pass or not doc.page_count:
+                        raise ValueError('请选择未加密且有内容的原试题。')
+                    texts.extend(page.get_text(sort=True) for page in doc)
+                values = engine.pdf_pages(data, '原试题.pdf')
+            except (RuntimeError, fitz.FileDataError) as exc:
+                raise ValueError('无法读取原试题，请检查 PDF 文件。') from exc
+        else:
+            values = engine.load_pages(path)
+            texts.extend('' for _ in values)
+        for page in values:
+            pages.append(dict(image=page['image'], name=f'原试题第 {len(pages)+1} 页'))
+    if not pages:
+        raise ValueError('请导入完整的原试题。')
+    return pages, texts
+
+
 def suggest_pdf_rows(rows, texts):
     """本地只建议有唯一印刷题号的文本行。同号、跨栏或解析不明的保留给教师。"""
     from core.card_paper import _key

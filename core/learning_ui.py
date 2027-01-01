@@ -195,35 +195,92 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
 
 
 def archive_dialog(app,batch,classroom):
+    from core import learning_source as src
+    from core.learning_source_ui import SourceDialog
+    from core.project_store import project_id
+    import hashlib
+
+    project = app.project
+    # 旧项目首次归档会补 project_id。取消时连这个字段也不写入原作业。
+    pid = project_id(dict(project))
+    original = link = project.get('learning_source')
+    bid, cid = batch['id'], classroom['id']
+
+    def current():
+        if (app.project is not project or project_id(dict(project)) != pid
+                or project.get('learning_source') is not original
+                or not any(b is batch for b in project.get('batches', ()))
+                or batch['id'] != bid or (batch.get('classroom') or {}).get('id') != cid
+                or (hasattr(app, 'selected_batch') and app.selected_batch() != bid)):
+            raise ValueError('作业或批次已变化，请关闭后重新归档。')
+        return dict(project, project_id=pid, learning_source=link)
+
     win=tk.Toplevel(app.root);win.title('归档到班级学情库');win.transient(app.root)
     body=dialog_ui.form(win,16)
     ttk.Label(body,text=classroom['name']+' · 归档作业',style='Title.TLabel').grid(row=0,columnspan=2,sticky='w',pady=(0,10))
     name=tk.StringVar(value=Path(app.path).name.removesuffix('.gradedesk.json') if app.path else batch['name'])
     day=tk.StringVar(value=date.today().isoformat())
-    pid=app.project.get('project_id')
     previous=app.class_register.learning_records(classroom['id'])
-    from core.project_store import project_id
-    import hashlib
-    if pid or app.project.get('batches'):
-        aid=hashlib.sha256(f"{project_id(app.project)}:{classroom['id']}".encode()).hexdigest()
-        prior=next((r for r in previous if r['assignment_id']==aid),None)
-        if prior:name.set(prior['assignment_name']);day.set(prior['date'])
+    aid=hashlib.sha256(f"{pid}:{cid}".encode()).hexdigest()
+    prior=next((r for r in previous if r['assignment_id']==aid),None)
+    if prior:name.set(prior['assignment_name']);day.set(prior['date'])
     for row,label,var in ((1,'作业名称',name),(2,'作业日期（年-月-日）',day)):
         ttk.Label(body,text=label).grid(row=row,column=0,sticky='w',pady=4)
         ttk.Entry(body,textvariable=var,width=34).grid(row=row,column=1,sticky='ew',padx=8)
-    def save():
+    def accept(value):
+        nonlocal link
+        link = value
+        status.set('原题已核对，确认归档时保存到本作业。')
+        confirm.state(['!disabled'])
+
+    def edit():
         try:
-            assignment,rows,counts=assignment_snapshot(app.project,batch,classroom,name.get(),day.get())
+            SourceDialog(win, app, current, accept, cid)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            messagebox.showerror('无法核对原题', str(exc), parent=win)
+
+    def save():
+        nonlocal original
+        try:
+            assignment,rows,counts=assignment_snapshot(current(),batch,classroom,name.get(),day.get())
             tip=f"将归档 {len(rows)} 条已审核题目。{counts['unbound']} 份未配对，{counts['pending']} 题待审核。重复归档会更新该批次。"
             if not rows and not messagebox.askyesno('没有可归档题目',tip+'继续会清除此批已归档记录。继续？',parent=win):return
-            app.checkpoint()
+            current()
+            had_id = 'project_id' in project
+            old_id = project.get('project_id')
+            project['project_id'] = pid
+            if link is not original:
+                project['learning_source'] = link
+            try:
+                app.checkpoint()
+            except Exception:
+                if had_id:
+                    project['project_id'] = old_id
+                else:
+                    project.pop('project_id', None)
+                if original is None:
+                    project.pop('learning_source', None)
+                else:
+                    project['learning_source'] = original
+                raise
+            original = link
             app.class_register.archive_batch(assignment,batch['id'],rows)
             app.status.set(tip)
         except (ValueError,OSError,sqlite3.Error) as exc:messagebox.showerror('无法归档',str(exc),parent=win);return
         messagebox.showinfo('归档完成',tip,parent=win);win.destroy()
     foot=dialog_ui.action_bar(win)
     ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
-    ttk.Button(foot,text='确认归档',style='Primary.TButton',command=save).pack(side='right')
+    confirm=ttk.Button(foot,text='确认归档',style='Primary.TButton',command=save)
+    confirm.pack(side='right')
+    if src.is_card(project) or link:
+        status = tk.StringVar(win, '原题已确认，可直接归档。')
+        try:
+            src.confirmed_rows(current())
+        except (ValueError, OSError) as exc:
+            status.set(str(exc) if link else '请先核对完整试题。没有对应试题时可补传 PDF 或图片。')
+            confirm.state(['disabled'])
+        ttk.Label(body,textvariable=status,wraplength=350).grid(row=3,columnspan=2,sticky='w',pady=6)
+        ttk.Button(body,text='核对原题与能力',command=edit).grid(row=4,columnspan=2,sticky='w')
     win.grab_set()
 
 
