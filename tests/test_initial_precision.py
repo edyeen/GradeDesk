@@ -109,6 +109,16 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
         row.update(extra)
         return spelling_verdict(q, row, spelling_spec(q), True)
 
+    def _check_split(self, q, text, *, blocked):
+        row = self._grade(q, text)
+        if blocked:
+            self.assertEqual(row['verdict'], 'needs_review')
+            self.assertTrue(row['partial_score_hold'])
+            self.assertNotIn('score_ratio', row)
+        else:
+            self.assertEqual(row['verdict'], 'partial')
+            self.assertEqual(row['score_ratio'], .5)
+
     def test_required_initial_in_question_fields(self):
         for fields in (
             dict(rubric='不允许遗漏首字母'),
@@ -129,14 +139,17 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
             dict(group='根据首字母提示，首字母也要重新填写'),
             dict(group='首字母不得遗漏', rubric='不需要写出完整单词'),
         ):
-            with self.subTest(fields=fields):
-                q = self._q(**fields)
-                self.assertEqual(spelling_spec(q)[0], ['trip'])
-                self.assertEqual(self._grade(q, 'rip')['verdict'], 'incorrect')
-                self.assertEqual(self._grade(q, 't rip')['verdict'], 'partial')
-                self.assertEqual(self._grade(q, 'trip')['verdict'], 'correct')
-                for text in ('rip', 't rip'):
-                    self.assertNotEqual(_text({'transcription': text}, q), 'trip')
+            # 保留各处“必须写首字母”的要求，同一作答分别核对默认断词给分和原题禁令。
+            rule = fields.get('rubric', '拼写完全正确得1分')
+            for rubric, blocked in ((rule, False), (rule + '，不允许给半对', True)):
+                with self.subTest(fields=fields, rubric=rubric):
+                    q = self._q(**dict(fields, rubric=rubric))
+                    self.assertEqual(spelling_spec(q)[0], ['trip'])
+                    self.assertEqual(self._grade(q, 'rip')['verdict'], 'incorrect')
+                    self._check_split(q, 't rip', blocked=blocked)
+                    self.assertEqual(self._grade(q, 'trip')['verdict'], 'correct')
+                    for text in ('rip', 't rip'):
+                        self.assertNotEqual(_text({'transcription': text}, q), 'trip')
 
     def test_optional_full_word_in_question_fields(self):
         for fields in (
@@ -199,9 +212,9 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
                 self.assertEqual(self._grade(q_allow, 'rip')['verdict'], 'correct')
                 self.assertEqual(self._grade(q_allow, 't rip')['verdict'], 'correct')
 
-        # Anti-examples: mid-word split still partial; full-word requirement blocks suffix & 't rip'
-        mid_split = self._grade(q, 'tr ip')
-        self.assertEqual(mid_split['verdict'], 'partial')
+        # “tr ip”是真正的词内断开，区别于允许只填后半词时的“t rip”。
+        self._check_split(q, 'tr ip', blocked=True)
+        self._check_split(self._q(rubric='拼写完全正确得1分'), 'tr ip', blocked=False)
         for strict_rubric in (
             '不允许省略首字母，必须写出完整单词',
             '不允许漏掉首字母',
@@ -214,7 +227,8 @@ class InitialBlankPrintedWordTests(unittest.TestCase):
             with self.subTest(rubric=strict_rubric):
                 q_full = self._q(rubric=strict_rubric)
                 self.assertEqual(self._grade(q_full, 'rip')['verdict'], 'incorrect')
-                self.assertEqual(self._grade(q_full, 't rip')['verdict'], 'partial')
+                self._check_split(q_full, 't rip', blocked=False)
+                self._check_split(self._q(rubric=strict_rubric + '，不允许给半对'), 't rip', blocked=True)
         # Repeated leading letters ('ooze', 'llama') must NOT double-strip on spaced reads
         for prompt, answer, good_suffix, good_spaced, bad_spaced, bad_short in (
             ('The liquid will o____ out.', 'ooze', 'oze', 'o oze', 'o ze', 'ze'),

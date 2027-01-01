@@ -14,6 +14,7 @@ def teacher_rubric(q):
 
 
 _REVOKED = r'(?:取消|废止|撤销|废除|作废|不再适用)'
+_STOPPED = r'(?:撤回|停用|不再(?:执行|采用|实行|使用|有效|生效))'
 _NOT_AUTHORIZED = r'(?:未|不|无)(?:经|获|有|得到)?(?:教师|老师)?(?:明确)?(?:授权|许可|允许|批准|同意|准许)'
 _BINARY = r'只判对错|只给满分或零分|(?:只|仅|一律)(?:按|判|给|计)?全对(?:或|与|和|、)全错'
 
@@ -33,14 +34,18 @@ def blocks_partial_award(text, half, *, reference, explicit_only=False):
     prohibition = rf'(?:禁止|严禁|拒绝|勿|别|不得|不许|不可|不能|不准|{_NOT_AUTHORIZED}|{_REVOKED})'
     if explicit_only:
         # 断词已有默认判法。“不得省略首字母，断词给半对”中的禁令针对省略，不针对给分。
-        before = rf'(?:(?:{prohibition}|不要|不可以)[^。,;!?]*|(?:不|无|未)(?:再|自动|直接|判|给|予|出|计|评|为|按|算|得|打|接受|采用)*)'
+        # 弱否定词只连接给分动作，避免把“未写首字母给半对”误当成禁止给分。
+        action = (r'(?:再|自动|直接|判|给|予|出|计|评|为|按|算|得|打|接受|采用|设(?:置|立)?|'
+                  r'支持|提供|认可|认定|承认|实行|允许|考虑|保留|使用)')
+        before = rf'(?:(?:{prohibition}|不要|不可以)[^。,;!?]*|(?:不|无|未|没有){action}*[“‘「『"]?)'
     else:
         before = rf'(?:{prohibition}[^。;!?]*|(?:不|无|未)[^。,;!?]*)'
-    if re.search(_BINARY + '|' + before + half, compact):
+    # “不再使用旧教材，答对一项给半对”不应撤销后一句的授权。
+    if re.search(_BINARY + '|' + before + half, compact) or re.search(_STOPPED + r'[^。,;!?]*' + half, compact):
         return True
     if re.search(half + r'(?:吗|么|呢|需|待|由|仅供|不适用|不允许|不予采用|禁止|不可|无效'
-                 r'|[”’」』"]?[。;,]?(?:(?:的|此|该|上述)?(?:项|条)?(?:规定|规则|要求|办法|标准|做法))?'
-                 rf'(?:现已|已|现)?(?:被|予以|正式)?{_REVOKED})', compact):
+                 r'|[”’」』"]?[。;,]?(?:(?:的|此|该|上述)?(?:项|条)?(?:规定|规则|要求|办法|标准|做法|条款|政策|判法))?'
+                 rf'(?:现已|已|现|现在|自?即日起)?(?:被|予以|正式)?(?:{_REVOKED}|{_STOPPED}))', compact):
         return True
     if explicit_only:
         return bool(re.search(half + r'[^。;!?]*(?:老师|教师|人工).{0,8}(?:决定|确认|核对|复核)', compact))

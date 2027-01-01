@@ -123,6 +123,41 @@ class SplitWordCredit(unittest.TestCase):
         self.assertEqual(replay_spelling(run, [Q], {Q['id']}, PAPER), {Q['id']})
         self.assertEqual(run['results'][0]['verdict'], 'partial')
 
+    def test_断词半对禁令和撤销同样约束旧双票与重算(self):
+        from core.auto_review import merge_auto_review
+        from core.dual_review import compact, reconcile_tie
+        from core.regrade import replay_spelling
+
+        saved = dict(split_read('pla net'), page=1, answer_bbox=Q['write_box'], mark_box=Q['write_box'])
+        self.assertEqual(saved['verdict'], 'partial')
+        first, second = compact(saved), compact(saved)
+        pending = dict(saved, verdict='needs_review')
+        pending.pop('score_ratio')
+        bans = ('本题不设半对', '本题不支持半对', '本题不提供半对', '本题不设置半分',
+                '本题没有半对', '本题不再认可半对', '本题不设“半对”', '本题不予半对',
+                '断词给半对。此规定已取消。', '断词给半对的规则已撤销。',
+                '断词给半对。该条款现已废止。', '不再执行断词给半对的规则。',
+                '断词给半对，上述规定不再执行。', '断词给半对，此项规定自即日起作废。')
+        for rule in (*bans, '不得省略首字母，断词给半对', '按拼写判分。', '未写首字母给半对。',
+                     '不再使用旧教材，断词给半对。'):
+            with self.subTest(rule=rule):
+                blocked = rule in bans
+                q = dict(Q, type='英语单词拼写', rubric=rule)
+                row = split_read('pla net', q)
+                self.assertEqual(row['verdict'], 'needs_review' if blocked else 'partial')
+                self.assertEqual(row.get('score_ratio'), None if blocked else .5)
+                for precise in (True, False):
+                    merged, state = _merge(first, second, q, precise=precise)
+                    self.assertEqual(state, 'uncertain' if blocked else 'agreed')
+                    self.assertEqual(merged['verdict'], row['verdict'])
+                    self.assertEqual(merged.get('score_ratio'), row.get('score_ratio'))
+                self.assertEqual(reconcile_tie(pending, first, None, second, q)[1],
+                                 'uncertain' if blocked else 'resolved')
+                self.assertEqual(merge_auto_review([pending], [second], [q], {q['id']:'line'})[1], int(not blocked))
+                run = dict(coordinate_space='template', results=[deepcopy(pending)], original_results=[saved])
+                self.assertEqual(replay_spelling(run, [q], {q['id']}, PAPER), set() if blocked else {q['id']})
+                self.assertEqual(run['results'][0]['verdict'], row['verdict'])
+
 
 class BlankCardLine(unittest.TestCase):
     def test_shifted_rule_and_specks_need_both_sources(self):
