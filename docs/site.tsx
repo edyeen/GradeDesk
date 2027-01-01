@@ -2,7 +2,7 @@
 import {useState,useRef} from "react";
 import {Monitor,Smartphone,ScanLine,Printer,PrinterCheck,Download,Check,ChevronRight,BookOpen,MessageSquareText,Layers,ChartNoAxesCombined,FileCheck2,ExternalLink,Menu,X} from "lucide-react";
 const repo="https://github.com/edyeen/GradeDesk";
-const exe=repo+"/releases/download/v3.0.0-alpha.12/GradeDesk-3.0.0-alpha.12-Windows-x64.exe";
+const exe=repo+"/releases/download/v3.0.0-alpha.13/GradeDesk-3.0.0-alpha.13-Windows-x64.exe";
 const mac=repo+"/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-macOS-arm64.dmg";
 const mirror="";
 const devices=["电脑","手机","独立扫描仪","彩色打印机","打印扫描一体机"];
@@ -11,7 +11,7 @@ const features=[
  ["整叠导入","教师答案卷放在最前面，接着放学生卷。也可以把照片或 PDF 导入电脑。"],
  ["识别与批改","核对参考答案和答题框后，AI 按题批改。看不清的字、划改和有分歧的题会集中列出。"],
  ["老师核对","用「疑点快刷」查看局部放大图，按 1 判对、2 判错、3 标未作答、4 判半对。可展开整卷查看。"],
- ["留下批注与学情","导出批注，或校准打印机后将红勾印在原卷上。绑定名单后，把核对结果归入个人学情档案。"]
+ ["批注与个人练习","可导出批注或在原卷上套印。Windows 版可按学生查看多次作业中的易错考点，生成个人订正单和巩固题。"]
 ];
 const plans=[
  ["电脑 + 手机","先拍照试批","拍全四角，避免阴影。把照片传到 电脑，或导入现有 PDF。无需购置扫描仪。"],
@@ -40,13 +40,13 @@ export default function Home(){
  <p>把整班纸质作业交给纸羽，集中核对有疑问的题目。<br className="large"/>从批改到讲评，学生依然能拿到自己的那张练习纸。</p>
  <div className="actions"><a className="btn" href={exe}><Download size={20}/>Windows 64 位</a><a className="btn light" href={mac}><Download size={20}/>Mac 苹果芯片</a><a className="btn light" href="#setup"><BookOpen size={19}/>查看搭建教程</a>{mirror&&<a className="btn light" href={mirror}>备用下载</a>}</div>
  <div className="start-links"><a href="./guide.html">新手图文教程</a><a href="./guide.pdf" download="纸羽-教师图文入门.pdf">下载 PDF</a><a href="./practice.zip" download="纸羽-模拟练习.zip">下载练习卷</a></div>
- <small>Windows Alpha.12 预览版 · Mac 第八次预览版 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>Windows 未签名，Mac 未经 Apple 公证。请核实来源，先用样卷试批。</small></div>
+ <small>Windows Alpha.13 预览版 · Mac 第八次预览版 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>Windows 未签名，Mac 未经 Apple 公证。请核实来源，先用样卷试批。</small></div>
  <div className="art" role="img" aria-label="纸羽识别英语练习上的手写单词和选择题，并在原卷上标出红勾与错题圈"/></section></div>
 <section className="wrap" id="preview"><h2>从核对到出纸</h2><p>真实英语作业匿名演示（点击可放大查看细节）</p>
 <div className="gallery">{gallery.map(item=><button key={item[0]} onClick={()=>{show(item);dialog.current?.showModal();dialog.current?.scrollTo(0,0)}}><img loading="lazy" src={"./"+item[0]+".png"} alt={item[2]}/><strong>{item[1]}</strong><span>放大 ↗</span></button>)}</div>
 <dialog aria-label={photo[1]} ref={dialog} onClick={e=>{if(e.target===dialog.current)dialog.current.close()}}><button aria-label="关闭预览" onClick={()=>dialog.current?.close()}><X/></button>{photo.length>0&&<img key={photo[0]} alt={photo[2]} src={"./"+photo[0]+".png"} onClick={e=>e.currentTarget.classList.toggle("actual")}/>}</dialog>
-</section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v3.0.0-alpha.12"}><b>Windows Alpha.12 更新说明 ↗</b></a>　可分班核对，按大题设置分值、逐题微调，也可按班内排名定等级。卷面印分默认关闭。</p>
- <p><b>答题卡</b>　Windows 配合同版空白卡可在本机批改纯涂卡。AI 识别混合示范卡时，可能向所选模型发送手写题所在面的整页图像。请先移除姓名、学号等信息。</p>
+</section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v3.0.0-alpha.13"}><b>Windows Alpha.13 更新说明 ↗</b></a>　确认答案后自动跳到下一题，支持按同一道题集中复核。归档后在「班级讲评与学情」选学生，查看考点表现、准备练习和教师解析。AI 生成的题目与答案请先核对。</p>
+ <p><b>答题卡</b>　Windows 配合同版空白卡可在本机批改纯涂卡。只批改和打印时无需原题。第 5 步归档学情时，可复用第 1 步的完整试题，或补传同版 PDF、图片并逐题核对。未标注考点的题只记成绩。AI 识别混合示范卡时，可能向所选模型发送手写题所在面的整页图像。请先移除姓名、学号等信息。</p>
  <p><b>边扫边批</b>　Windows 下需用单面模板和单面输稿器（汉王 WebScan 或 NAPS2 的 WIA / TWAIN）。驱动逐页交图时可边扫边批，整叠交图时要等扫描结束。</p></section></div>
  <section id="setup" className="wrap setup">
  <aside className="starter"><div><strong>第一次用纸羽，先试批两份</strong><p>跟着 16 页图文教程，从配置模型到导出批注。用模拟练习卷就能完成，无需扫描仪。教程以 Windows Alpha.9 为例，可在<a href={repo+"/releases"}>全部版本</a>下载。</p></div>
@@ -58,7 +58,7 @@ export default function Home(){
  {!pc&&<p className="notice">纸羽支持 Windows 64 位电脑和苹果芯片 Mac。手机可拍照传卷，无法独立完成批改。可以先借用学校的电脑，再按下面的步骤试用。</p>}
  <ol>
  <li><b>下载并启动</b>　<a href={exe}>Windows</a> 双击 EXE，<a href={mac}>苹果芯片 Mac</a> 打开 DMG 后拖入「应用程序」。在「设备与纸张」勾选设备，选择实际纸型，例如 A4 或 16K。</li>
- <li><b>连接 AI</b>　Windows Alpha.12 可单独使用自定义 OpenAI 兼容网关或本机 Ollama 的视觉模型。火山方舟默认沿用所选模型或接入点拆题，复核和终审可分层使用其他模型。请核对各步骤的模型设置。<br/>
+ <li><b>连接 AI</b>　Windows Alpha.13 可单独使用自定义 OpenAI 兼容网关或本机 Ollama 的视觉模型。火山方舟默认沿用所选模型或接入点拆题，复核和终审可分层使用其他模型。请核对各步骤的模型设置。<br/>
  如用百炼，请先<a href="https://help.aliyun.com/zh/model-studio/get-api-key" target="_blank" rel="noreferrer">创建 API Key</a>。创建成功后，<b>先别关窗口，立即复制完整密钥并安全保存。</b>新版密钥只完整显示一次，关闭后无法再复制完整内容。没保存请重置或重新创建。在纸羽的模型配置中选择百炼，粘贴完整密钥，通过 5 位数字读图测试后保存。联网会发送相关图文，可能计费，请先用匿名样卷。</li>
  <li><b>导入两三份试卷试批</b>　{scanner?<>Mac 请用「图像捕捉」扫描并导入文件。Windows 直连请安装厂商驱动和 <a href="https://www.naps2.com/download" target="_blank" rel="noreferrer">NAPS2</a>，选中扫描设备。教师答案卷排第一，学生卷依次放好。用 300 dpi 彩色扫描，双面保留空白页。{phone&&"也可以用手机扫码上传照片。"}</>:phone?"手机与电脑接入同一局域网，按电脑提示扫码，先拍教师答案卷，再拍学生卷。纸面铺平、四角拍全。也可以传到电脑再按文件名导入。":"先用现有 PDF 或按页码排好序的图片。新建作业，导入教师答案卷或空白试卷，再导入学生卷。没有文件时，可先用学校的复印机扫描成 PDF。"}</li>
  <li><b>确认后再批整班</b>　检查参考答案、题号和答题框。先试批一份，确认无串题再继续。到「核对疑点」逐题确认。</li>
