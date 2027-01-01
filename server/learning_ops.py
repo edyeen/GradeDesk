@@ -205,7 +205,10 @@ def outdated_batches(session, class_id, records, student_id=None):
     if not room:
         return batches
     fields = ('student_id', 'question_id', 'prompt', 'expected', 'verdict', 'transcription', 'is_blank')
-    atom_keys = {(a['batch_id'], a['student_id'], a['question_id'], a['atom_key'])
+    # 旧英语项目可仅有能力维度、具体考点，atom_key 为空。旧原子也可用显示名作为考点。
+    def atom_signature(atom):
+        return tuple(atom.get(k) or '' for k in ('atom_key', 'atom_type', 'atom_label', 'skill_domain', 'sub_skill'))
+    atom_keys = {(a['batch_id'], a['student_id'], a['question_id'], atom_signature(a))
                  for a in session.class_register.atom_records(class_id, student_id or None)
                  if a['assignment_id'] == aid}
     def compare(rows):
@@ -218,7 +221,7 @@ def outdated_batches(session, class_id, records, student_id=None):
         old = [r for r in archived if r['batch_id'] == bid]
         try:
             _, current, _ = assignment_snapshot(project, batch, room, old[0]['assignment_name'], old[0]['date'])
-            expected_atoms = {(bid, r['student_id'], r['question_id'], a['atom_key'])
+            expected_atoms = {(bid, r['student_id'], r['question_id'], atom_signature(a))
                               for r in current if not student_id or r['student_id'] == student_id
                               for a in r.get('atom_evidence', ())}
             if compare(old) == compare(current) and expected_atoms == {a for a in atom_keys if a[0] == bid}:

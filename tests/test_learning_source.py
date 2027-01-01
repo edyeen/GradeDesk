@@ -350,6 +350,29 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(q['curriculum_tags'])
         self.assertEqual(reports.get_class_learning(self.session,self.cid,'student')['profile']['unmapped'],1)
 
+    def test_v1_english_skill_change_without_atom_key_invalidates_practice(self):
+        self.p.update(card_mode=False, subject_pack={'name':'英语'})
+        q = self.p['questions'][0]
+        q.update(prompt='Choose the correct tense. She ___ every day. A. walks B. walk',
+                 curriculum_tags={'skill_domain':'语法结构','sub_skill':'一般现在时'})
+        self.archive()
+        self.assertEqual(self.db.atom_records(self.cid)[0]['atom_key'], '')
+        def report():
+            return reports.get_class_learning(self.session, self.cid, 'student')
+        self.assertEqual(report()['outdated_batches'], 0)
+        key = report()['profile']['targets'][0]['key']
+        q['curriculum_tags']['sub_skill'] = '一般过去时'
+        self.assertEqual(report()['outdated_batches'], 1)
+        with patch('server.learning_ops._answer_config') as config, self.assertRaisesRegex(ValueError, '重新归档'):
+            ops.generate_practice(self.session, class_id=self.cid, student_id='student', key=key,
+                                  count=1, level='', consent=True)
+        config.assert_not_called()
+        self.archive()
+        self.assertEqual(report()['outdated_batches'], 0)
+        self.assertEqual(report()['profile']['targets'][0]['skill'], '一般过去时')
+        q['curriculum_tags']['skill_domain'] = '语篇理解'
+        self.assertEqual(report()['outdated_batches'], 1)
+
     def test_multiple_batches_can_rearchive_tags_one_at_a_time(self):
         self.p['batches'].append(dict(self.batch,id='b2'))
         self.p['submissions'].append(dict(self.p['submissions'][0],batch_id='b2',student_id='other'))
