@@ -155,7 +155,8 @@ def split_word_verdict(q, raw, spec):
         return 'correct'
     joined = raw.replace(' ', '')
     if any(joined == ref if case_sensitive else joined.casefold() == ref.casefold() for ref in keys):
-        return 'partial'
+        from core.engine import spelling_half_blocked
+        return 'needs_review' if spelling_half_blocked(q) else 'partial'
     return None
 
 
@@ -368,6 +369,10 @@ def spelling_verdict(q,t,spec,isolated):
     split = split_word_verdict(q, raw, spec) if not t.get('uncertain') and isolated and clear_spelling_read(t) else None
     if split == 'correct' and valid_chars:
         return dict(id=q['id'], verdict='correct', reason='印刷首字母与手写后半词核对一致',
+                    suggested_answer=q['answer'], spelling_checked=True)
+    if split == 'needs_review':
+        return dict(id=q['id'], verdict='needs_review', partial_score_hold=True,
+                    reason='单词内部断开，本题限制半对，请教师核对。',
                     suggested_answer=q['answer'], spelling_checked=True)
     if split == 'partial' and (chars is None or (isinstance(chars,list) and all(isinstance(c,str) for c in chars)
                                                 and _clean(''.join(chars))==raw)):

@@ -61,6 +61,69 @@ def split_read(text='blue sky', q=Q):
     return dict(row, **spelling_verdict(q, row, spelling_spec(q), True))
 
 
+class SplitWordCredit(unittest.TestCase):
+    def test_严格拼写初判直接遵守本题半对禁令(self):
+        ref, _ = sheet()
+        scan = ref.copy()
+        cv2.putText(scan, 'pla net', (444,572), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0,0,0), 2)
+        template = dict(encode(ref), pdf_mm=PAPER, paper_reference='physical_blank_v093')
+        page = encode(scan)
+        vote = dict(EMPTY, transcription='pla net', literal_chars=list('pla net'),
+                    is_blank=False, answer_bbox=[.2,.25,.7,.75])
+        for rule, blocked in (('', False), ('按拼写判分。', False), ('核对是否符合首字母要求。', False),
+                              ('断词给半对。', False), ('禁止给半对。', True),
+                              ('只判对错。', True), ('No partial credit.', True)):
+            q = dict(Q, type='英语单词拼写', rubric=rule)
+            config = dict(model='mock', _grading_mode='fast')
+            response = json.dumps({'items':[vote]}), {'finish_reason':'stop'}
+            with self.subTest(rule=rule), patch('core.engine.call_model', return_value=response) as api:
+                run = grade_with_review(config, [q], [template], dict(mapping=[1], pages=[page]),
+                                        PAPER, lambda _: None, prepared={1:(page, dict(REG))})
+                api.assert_called_once()
+                for row in (run['original_results'][0], run['results'][0]):
+                    self.assertTrue(row['spelling_checked'])
+                    self.assertEqual(row['verdict'], 'needs_review' if blocked else 'partial')
+                    self.assertEqual(row.get('score_ratio'), None if blocked else .5)
+                    self.assertEqual(review_issue(row), blocked)
+                    if blocked:
+                        self.assertTrue(row['partial_score_hold'])
+                        self.assertIn('半对', row['reason'])
+                self.assertEqual(run['auto_review_summary']['remaining'], int(blocked))
+
+    def test_禁令只影响单词内部断开不影响完整词或印刷首字母(self):
+        q = dict(Q, type='英语单词拼写', rubric='禁止给半对。')
+        self.assertEqual(split_read('planet', q)['verdict'], 'correct')
+        self.assertEqual(split_read('planat', q)['verdict'], 'incorrect')
+        printed = dict(q, type='首字母填空', prompt='A p____ in space.', rubric='只写后半词。禁止给半对。')
+        self.assertEqual(split_read('p lanet', printed)['verdict'], 'correct')
+        for rule in ('不允许给半对。', '不要给半对。', 'No half credit.', '断词给半对的规则已取消。'):
+            with self.subTest(rule=rule):
+                self.assertEqual(split_read('pla net', dict(q, rubric=rule))['verdict'], 'needs_review')
+        for rule in ('单词不连写给半对。', '不得省略首字母，断词给半对。', '核对是否完整。断词给半对。'):
+            with self.subTest(rule=rule):
+                self.assertEqual(split_read('pla net', dict(q, rubric=rule))['verdict'], 'partial')
+
+    def test_旧断词重算不恢复被禁止的半对且保留手工结果(self):
+        from core.regrade import replay_spelling
+        q = dict(Q, type='英语单词拼写', rubric='禁止给半对。')
+        saved = dict(split_read('pla net'), page=1, answer_bbox=Q['write_box'], mark_box=Q['write_box'])
+        self.assertEqual(saved['verdict'], 'partial')
+        for manual in (False, True):
+            current = dict(saved, teacher_verdict=manual, reviewed=manual)
+            if not manual:
+                current.update(verdict='needs_review')
+                current.pop('score_ratio')
+            run = dict(coordinate_space='template', results=[current], original_results=[saved])
+            before = deepcopy(run)
+            self.assertEqual(replay_spelling(run, [q], {q['id']}, PAPER), set())
+            self.assertEqual(run, before)
+        pending = dict(saved, verdict='needs_review')
+        pending.pop('score_ratio')
+        run = dict(coordinate_space='template', results=[pending], original_results=[saved])
+        self.assertEqual(replay_spelling(run, [Q], {Q['id']}, PAPER), {Q['id']})
+        self.assertEqual(run['results'][0]['verdict'], 'partial')
+
+
 class BlankCardLine(unittest.TestCase):
     def test_shifted_rule_and_specks_need_both_sources(self):
         row = run_sheet(EMPTY)

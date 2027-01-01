@@ -447,6 +447,9 @@ def replay_spelling(run,questions,targets,paper):
         if precise and (not second or row_incomplete_review_reason(run,row)):continue
         first=with_partial(saved)
         if second is None and first.get('verdict')=='partial':
+            # 旧初判可能在教师禁令下直接给了断词半对，重算未通过时不能原样恢复。
+            from core.engine import spelling_half_blocked
+            if spelling_half_blocked(q):continue
             result,state=first,'resolved'
         else:
             result,state=_merge(first,with_partial(second) if second else None,q,precise=precise,

@@ -387,29 +387,39 @@ def _scoring_text(q, field):
  value=teacher_rubric(q) if field=='rubric' else str(q.get(field) or '')
  return ' '.join(unicodedata.normalize('NFKC', value).lower().split())
 
-def allows_partial(q, *, spelling_vote=None):
- """核实本题授权。严格拼写按本地规则核验，教师明确禁止时同样不得给半对。"""
+def _blocks_partial(rubric,answer,*,explicit_only=False):
  import re
  from core.partial_credit import blocks_partial_award
- rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
  for text,reference in ((rubric,False),(answer,True)):
-  if (blocks_partial_award(text,_HALF,reference=reference)
+  if explicit_only:text=re.sub(r'\bhalf credit\b','partial credit',text)
+  if (blocks_partial_award(text,_HALF,reference=reference,explicit_only=explicit_only)
       or re.search(r"\b(?:no|not|never|without|deny|disallow|cannot|(?:do|should|must|ca)n['’]t)\b"
                    r'[^.;!?]*\bpartial credit\b', text)
       or re.search(r'\bpartial credit (?:is )?(?:not|forbidden|disallowed)\b', text)):
-   return False
+   return True
+ return False
+
+def spelling_half_blocked(q):
+ """严格拼写已有断词给分规则，仅核对本题是否明确限制半对。"""
+ return _blocks_partial(_scoring_text(q,'rubric'),_scoring_text(q,'answer'),explicit_only=True)
+
+def allows_partial(q, *, spelling_vote=None):
+ """核实本题授权。严格拼写按本地规则核验，教师明确禁止时同样不得给半对。"""
+ import re
+ # 复核旧票时复算本次转录。断词判定本身也会核对本题禁令。
+ if (spelling_vote and spelling_vote.get('spelling_checked') is True and q.get('id')
+     and isinstance(spelling_vote.get('transcription'),str) and isinstance(spelling_vote.get('reason',''),str)):
+  from core.spelling import spelling_spec,spelling_verdict
+  if spec:=spelling_spec(q):
+   return spelling_verdict(q,spelling_vote,spec,isolated=True)['verdict']=='partial'
+ rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
+ if _blocks_partial(rubric,answer):
+  return False
  # Older projects store the explicit conditional grammar rule beside the key.
  if re.search(_GRAMMAR_HALF, answer.replace(' ', '')):
   return True
- if re.search(_ZH_AWARD + _HALF, rubric.replace(' ', '')) or re.search(_EN_PARTIAL, rubric):
-  return True
- # 严格拼写初判直接按断词规则给分。复核旧票时须能从本次转录复算，不能只信半对标记。
- if (not spelling_vote or spelling_vote.get('spelling_checked') is not True or not q.get('id')
-     or not isinstance(spelling_vote.get('transcription'),str) or not isinstance(spelling_vote.get('reason',''),str)):
-  return False
- from core.spelling import spelling_spec,spelling_verdict
- spec=spelling_spec(q)
- return bool(spec and spelling_verdict(q,spelling_vote,spec,isolated=True)['verdict']=='partial')
+ return bool(re.search(_ZH_AWARD + _HALF, rubric.replace(' ', ''))
+             or re.search(_EN_PARTIAL, rubric))
 
 def grammar_half_rule(q):
  """Identify grammar deductions without granting permission for half credit."""

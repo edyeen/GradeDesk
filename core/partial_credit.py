@@ -18,7 +18,7 @@ _NOT_AUTHORIZED = r'(?:未|不|无)(?:经|获|有|得到)?(?:教师|老师)?(?:�
 _BINARY = r'只判对错|只给满分或零分|(?:只|仅|一律)(?:按|判|给|计)?全对(?:或|与|和|、)全错'
 
 
-def blocks_partial_award(text, half, *, reference):
+def blocks_partial_award(text, half, *, reference, explicit_only=False):
     """区分半对授权本身的限制、作答中的否定和独立的字迹复核条件。"""
     compact = text.replace(' ', '')
     compact = re.sub(r'分别(?=(?:为|是|计|占|:)?[0-9一二两三四五六七八九十])|不等权|(?:权重|分值)(?:不等|不一|不同)', '', compact)
@@ -30,13 +30,20 @@ def blocks_partial_award(text, half, *, reference):
     # 仅排除独立的条件句。与给分相连的“须教师确认”仍须核对。
     compact = re.sub(r'(?:^|(?<=[。;!?]))(?:若|如|当)?(?:涂改|字迹|笔迹|书写|划改)(?:不清晰?|模糊|难辨)'
                      r'(?:时|者)?,?(?:请|交给?|由|须|需)?(?:老师|教师|人工)(?:核对|复核|确认)(?=[。;!?]|$)', '', compact)
-    if re.search(_BINARY + rf'|(?:(?:禁止|严禁|拒绝|勿|别|不得|不许|不可|不能|不准|{_NOT_AUTHORIZED}|{_REVOKED})[^。;!?]*'
-                 r'|(?:不|无|未)[^。,;!?]*)' + half, compact):
+    prohibition = rf'(?:禁止|严禁|拒绝|勿|别|不得|不许|不可|不能|不准|{_NOT_AUTHORIZED}|{_REVOKED})'
+    if explicit_only:
+        # 断词已有默认判法。“不得省略首字母，断词给半对”中的禁令针对省略，不针对给分。
+        before = rf'(?:(?:{prohibition}|不要|不可以)[^。,;!?]*|(?:不|无|未)(?:再|自动|直接|判|给|予|出|计|评|为|按|算|得|打|接受|采用)*)'
+    else:
+        before = rf'(?:{prohibition}[^。;!?]*|(?:不|无|未)[^。,;!?]*)'
+    if re.search(_BINARY + '|' + before + half, compact):
         return True
     if re.search(half + r'(?:吗|么|呢|需|待|由|仅供|不适用|不允许|不予采用|禁止|不可|无效'
                  r'|[”’」』"]?[。;,]?(?:(?:的|此|该|上述)?(?:项|条)?(?:规定|规则|要求|办法|标准|做法))?'
                  rf'(?:现已|已|现)?(?:被|予以|正式)?{_REVOKED})', compact):
         return True
+    if explicit_only:
+        return bool(re.search(half + r'[^。;!?]*(?:老师|教师|人工).{0,8}(?:决定|确认|核对|复核)', compact))
     # 旧项目可能把评分决定写在参考答案内，普通史实问句则不影响教师授权。
     if re.search(r'(?:老师|教师|人工).{0,8}(?:决定|确定|裁定|判断|核对|复核|确认|处理|裁决|把握)', compact):
         return True
