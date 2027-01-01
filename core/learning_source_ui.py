@@ -7,29 +7,11 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 from core import dialog_ui, learning_source as src
-from core.image_store import image_base64, image_base64_hash, image_pil
+from core.image_store import image_pil
 
 
 def _title(row):
     return ' · '.join(filter(None, (row['group'], row['label'])))
-
-
-def _allowed(project, source, pages):
-    if source not in ('paper', 'import') or not pages:
-        return False
-    from core.reference_pair import STUDENT_REFERENCE
-
-    def private(page):
-        return (page.get('teacher_demo') or page.get('student_card_template') or
-                page.get('card_paper') == 'student' or page.get('answer_mode') == 'student' or
-                page.get('reference_kind') == STUDENT_REFERENCE)
-
-    # 将第 1 步标明的学生卷重新选作补传文件，也不能放开同一页的外发。
-    try:
-        blocked = {image_base64_hash(p) for key in ('context', 'blank') for p in project.get(key, ()) if private(p)}
-        return all(not private(p) and image_base64_hash(p) not in blocked for p in pages)
-    except (ValueError, OSError):
-        return False
 
 
 class SourceDialog(tk.Toplevel):
@@ -257,7 +239,9 @@ class SourceDialog(tk.Toplevel):
     def load(self, source, pages, rows, notice):
         project = self.current()
         signature = src.fingerprint(project, source, pages)
-        allowed = _allowed(project, source, pages)
+        if source == 'import':
+            pages = src.mark_local_pages(project, pages)
+        allowed = src.allows_paper_ai(project, source, pages)
         self.source, self.pages, self.rows = source, pages, rows
         self.signature, self.allowed = signature, allowed
         self.manual = set()
@@ -350,7 +334,7 @@ class SourceDialog(tk.Toplevel):
         try:
             self.flush()
             project = self.checked_project()
-            if not _allowed(project, self.source, self.pages):
+            if not src.allows_paper_ai(project, self.source, self.pages):
                 raise ValueError('学生试题只能在本机核对。')
             config = {**self.app.connection_fields(), **optional_edge_mask(self.app.settings())}
             validate_connection(config, '拆题模型')
@@ -360,12 +344,10 @@ class SourceDialog(tk.Toplevel):
                     "可能计费。建议会更新未手调的草稿，取消核对可放弃。确认发送吗？",
                     parent=self, default='no'):
                 return
-            if not self.clean.get() or not _allowed(self.checked_project(), self.source, self.pages):
+            if not self.clean.get():
                 raise ValueError('试题来源已变化，请重新核对。')
             # 脱离可变的作业和磁盘引用，后台线程不接触 Tk、项目或响应缓存。
-            pages = [dict(image=image_base64(p)) for p in self.pages]
-            if src.fingerprint(project, self.source, pages) != self.signature:
-                raise ValueError('原卷内容已变化，请重新核对。')
+            pages = src.paper_for_ai(self.checked_project(), self.source, self.pages, self.signature)
             rows = [dict(r) for r in self.rows]
             subject, source = self.subject, self.source
         except (OSError, ValueError) as exc:

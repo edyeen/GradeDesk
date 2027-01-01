@@ -277,15 +277,26 @@ class ClassicSourceTests(TestCase):
         self.assertFalse(self.db.learning_records(self.cid))
 
     def test_reimport_known_student_page_no_ai(self):
+        from server import learning_ops
+        from server.session import WorkspaceSession
         pages, _ = src.import_pages([str(self.paper)])
         self.p['context'] = [dict(pages[0], card_paper='student')]
-        self.open()
+        win = self.open()
         editor = self.edit()
         self.click(editor, '补传完整试题')
         self.assertIn('本机', editor.note.get())
         self.assertTrue(editor.ai.instate(['disabled']))
         editor.clean.set(True)
         editor.suggest()
+        self.confirm(editor)
+        self.click(win, '确认归档')
+        session = WorkspaceSession(self.paper.parent)
+        session.project = load_project(self.app.path)
+        view = learning_ops.prepare_source(session, 'batch')
+        self.assertTrue(view['confirmed'])
+        self.assertEqual(view['source'], 'student')
+        with self.assertRaisesRegex(ValueError, '本机'):
+            learning_ops.suggest_source(session, view['token'], True)
         self.model.assert_not_called()
 
     def test_disk_failure_then_changed_project_cannot_commit(self):

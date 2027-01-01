@@ -128,6 +128,60 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '变化'):
             self.archive()
 
+    def test_known_student_pdf_stays_local_across_classic_and_desktop(self):
+        pages, _ = source.import_pages([str(self.paper)])
+        self.p['context'] = [dict(pages[0], card_paper='student')]
+        start = ops.prepare_source(self.session, 'batch')
+        view = ops.prepare_source(self.session, 'batch', [str(self.paper)], start['token'])
+        self.assertEqual(view['source'], 'student')
+        view['rows'][0].update(page=1, prompt='较大的分数是？ A. 3/4 B. 2/5')
+        # 与经典窗口共用的确认流程保留补传原卷，绝不改变原始页。
+        self.p['learning_source'] = source.make_link(self.p, 'import', pages, view['rows'])
+        self.assertNotIn('learning_local_only', pages[0])
+        self.p['context'].clear()
+        self.session.checkpoint()
+        self.session.project = self.p = load_project(self.session.path)
+        current = ops.prepare_source(self.session, 'batch')
+        self.assertTrue(current['confirmed'])
+        self.assertEqual(current['source'], 'student')
+        with patch('core.engine.call_model') as model, patch('server.learning_ops._answer_config') as config:
+            with self.assertRaisesRegex(ValueError, '本机'):
+                ops.suggest_source(self.session, current['token'], True)
+            model.assert_not_called()
+            config.assert_not_called()
+        self.assertEqual(self.archive(current['token'])['saved_rows'], 1)
+        self.assertIn('3/4', self.db.learning_records(self.cid)[0]['prompt'])
+
+    def test_private_page_in_mixed_upload_keeps_whole_request_local(self):
+        pages, _ = source.import_pages([str(self.paper)])
+        clean = self.p['blank'][0]
+        self.p['context'] = [dict(pages[0], card_paper='student')]
+        copies = source.mark_local_pages(self.p, [clean, pages[0]])
+        self.assertEqual([bool(p.get('learning_local_only')) for p in copies], [False, True])
+        self.assertFalse(source.allows_paper_ai(self.p, 'import', copies))
+        self.assertTrue(source.allows_paper_ai(self.p, 'import', copies[:1]))
+        with self.assertRaisesRegex(ValueError, '变化'):
+            source.paper_for_ai(self.p, 'import', copies[:1], 'old')
+
+    def test_recheck_known_paper_at_send_time_and_accept_new_clean_paper(self):
+        view = self.prepare()
+        pages, _ = source.import_pages([str(self.paper)])
+        from core.reference_pair import STUDENT_REFERENCE
+        with patch('core.learning_assist.annotate') as model, patch('server.learning_ops._answer_config') as config:
+            for origin in (dict(card_paper='student'), dict(answer_mode='student'),
+                           dict(reference_kind=STUDENT_REFERENCE), dict(student_card_template=True)):
+                self.p['context'] = [dict(pages[0], **origin)]
+                with self.assertRaisesRegex(ValueError, '本机'):
+                    ops.suggest_source(self.session, view['token'], True)
+            model.assert_not_called()
+            config.assert_not_called()
+            self.p['context'] = [dict(self.p['blank'][0], card_paper='student')]
+            model.return_value = view['rows']
+            ops.suggest_source(self.session, view['token'], True)
+            sent, = model.call_args.args[3]
+            self.assertEqual(set(sent), {'image'})
+            self.assertEqual(sent['image'], pages[0]['image'])
+
     def test_archive_roundtrip_and_old_session_expiry(self):
         before = deepcopy(self.p)
         result = self.confirm()

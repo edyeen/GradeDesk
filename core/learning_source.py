@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 
-from core.image_store import image_base64_hash
+from core.image_store import image_base64, image_base64_hash
 from core.learning_profile import _placeholder, _labels, english_subject
 
 
@@ -44,6 +44,43 @@ def _digest(data):
 
 def _page_ids(pages):
     return [image_base64_hash(p) for p in pages]
+
+
+def local_page_flags(project, pages):
+    """已知学生来源随原图保留。重选同一张图或同一份 PDF 不会变回空白试题。"""
+    from core.reference_pair import STUDENT_REFERENCE
+
+    def private(page):
+        return (page.get('learning_local_only') or page.get('teacher_demo') or
+                page.get('student_card_template') or page.get('card_paper') == 'student' or
+                page.get('answer_mode') == 'student' or page.get('reference_kind') == STUDENT_REFERENCE)
+
+    try:
+        groups = (project.get('context', ()), project.get('blank', ()),
+                  (project.get('learning_source') or {}).get('pages', ()))
+        blocked = {image_base64_hash(p) for group in groups for p in group if private(p)}
+        return [bool(private(p) or image_base64_hash(p) in blocked) for p in pages]
+    except (ValueError, OSError):
+        return [True] * len(pages)
+
+
+def mark_local_pages(project, pages):
+    flags = local_page_flags(project, pages)
+    return [dict(page, learning_local_only=True) if local else page for page, local in zip(pages, flags)]
+
+
+def allows_paper_ai(project, source, pages):
+    return source in ('paper', 'import') and bool(pages) and not any(local_page_flags(project, pages))
+
+
+def paper_for_ai(project, source, pages, signature):
+    """两个界面在发送前重查来源，只读取与已核对内容一致的图像快照。"""
+    if not allows_paper_ai(project, source, pages):
+        raise ValueError('学生试题只能在本机核对。请另选无个人信息的空白原卷。')
+    copies = [dict(image=image_base64(p)) for p in pages]
+    if fingerprint(project, source, copies) != signature:
+        raise ValueError('原卷内容已变化，请重新核对。')
+    return copies
 
 
 def fingerprint(project, source, pages):
@@ -134,7 +171,7 @@ def validate_rows(project, source, pages, edits):
 def make_link(project, source, pages, edits):
     rows = validate_rows(project, source, pages, edits)
     signature = fingerprint(project, source, pages)
-    return dict(source=source, pages=pages if source == 'import' else [], rows=rows,
+    return dict(source=source, pages=mark_local_pages(project, pages) if source == 'import' else [], rows=rows,
                 signature=signature, confirmation=_digest([signature, rows]))
 
 

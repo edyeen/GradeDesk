@@ -27,8 +27,11 @@ class Source:
     confirmed: bool = False
 
     def view(self, project, rows=None):
+        # 界面沿用学生卷的仅本机模式。原卷仍按真实来源保存，以便继续本地核对。
+        local = self.source in ('paper', 'import') and not src.allows_paper_ai(project, self.source, self.pages)
         return dict(token=self.token, card=src.is_card(project), subject=src.subject_name(project),
-                    source=self.source, pages=len(self.pages), confirmed=self.confirmed and rows is None,
+                    source='student' if local else self.source, pages=len(self.pages),
+                    confirmed=self.confirmed and rows is None,
                     rows=self.rows if rows is None else rows, vocabulary=self.vocabulary)
 
 
@@ -86,6 +89,8 @@ def prepare_source(session, batch_id, paths=None, token=None):
             if paths:
                 _stage(session, token, batch_id)
                 rows = src.suggest_pdf_rows(src.original_rows(project), texts)
+            if source == 'import':
+                pages = src.mark_local_pages(project, pages)
             vocabulary = session.class_register.learning_vocabulary(class_id, src.subject_name(project))
             stage = Source(secrets.token_hex(16), generation, batch_id, class_id, source, pages,
                            src.fingerprint(project, source, pages), rows, vocabulary, confirmed)
@@ -111,6 +116,7 @@ def suggest_source(session, token, consent, prompts=None):
     with session._lock:
         stage = _stage(session, token)
         rows = stage.rows
+        pages = []
         if stage.source == 'exercise':
             # 教师可能已在核对框中删除敏感文字。禁止回退到未编辑的原始题干。
             if not isinstance(prompts, list) or len(prompts) != len(rows) or any(
@@ -120,13 +126,15 @@ def suggest_source(session, token, consent, prompts=None):
             ):
                 raise ValueError('请核对当前可发送的题干后再试。')
             rows = [dict(row, prompt=edit['prompt']) for row, edit in zip(rows, prompts)]
+        else:
+            pages = src.paper_for_ai(session.project, stage.source, stage.pages, stage.signature)
         config = _answer_config(session)
         subject = src.subject_name(session.project)
         if getattr(session, '_suggesting_source', None):
             raise ValueError('正在生成建议，请勿重复点击。')
         session._suggesting_source = token
     try:
-        rows = assist.annotate(config, subject, stage.source, stage.pages, rows)
+        rows = assist.annotate(config, subject, stage.source, pages, rows)
         with session._lock:
             return _stage(session, token).view(session.project, rows)
     finally:
