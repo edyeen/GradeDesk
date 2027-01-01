@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 from core.image_store import image_base64_hash
-from core.learning_profile import _placeholder, _labels
+from core.learning_profile import _placeholder, _labels, english_subject
 
 
 def is_card(project):
@@ -63,12 +63,14 @@ def original_rows(project):
     if not ids or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
         raise ValueError('请先在第 2 步核对题目，确保每题有唯一编号。')
     card = is_card(project)
+    subject = (project.get('subject_pack') or {}).get('name')
     rows = []
     for q in questions:
         tags = q.get('curriculum_tags') or {}
         target = q.get('learning_target') or {}
         domain, skill = target.get('domain'), target.get('skill')
-        if not domain and not card and tags.get('skill_domain') and tags.get('sub_skill'):
+        if (not domain and not card and (not subject or english_subject(subject))
+                and tags.get('skill_domain') and tags.get('sub_skill')):
             domain, skill = tags['skill_domain'], tags['sub_skill']
         rows.append(dict(id=q['id'], label=str(q.get('label') or q['id']),
                          group=str(q.get('group') or ''), kind=str(q.get('type') or ''),

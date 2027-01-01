@@ -3,6 +3,7 @@ import unittest
 
 from core.learning import assignment_snapshot, trends
 from core.learning_atoms import atom_mastery
+from core.learning_source import original_rows
 from core.targeted_practice import write_profile_html
 from server import review_print_ops as reports
 import test_learning_source as fixtures
@@ -54,10 +55,13 @@ class SubjectGuardTests(unittest.TestCase):
                       curriculum_tags={'skill_domain': '语法结构', 'sub_skill': '一般现在时'})
         for subject in ('数学', '历史', '道德与法治', '语文', '通用'):
             f.p['subject_pack'] = {'name': subject}
+            draft, = original_rows(f.p)
+            self.assertEqual((draft['domain'], draft['skill']), ('', ''))
             _, rows, _ = assignment_snapshot(f.p, f.batch, f.room, '练习', '2027-01-01')
             self.assertEqual(rows[0]['error_tag'], '错因待核')
             self.assertFalse(rows[0]['atom_evidence'])
         f.p['subject_pack'] = {'name': '英语'}
+        self.assertEqual(original_rows(f.p)[0]['skill'], '一般现在时')
         self.q['prompt'] = 'She ___ every day. A. walks B. walk'
         f.archive()
         english, = f.db.atom_records(f.cid)

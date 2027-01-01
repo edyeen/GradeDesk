@@ -11,6 +11,7 @@ from core import theme
 from core.classrooms import pair_in_order
 from core.curriculum import DOMAINS, LEVELS
 from core.learning_atoms import atom_mastery, weak_atoms, weighted_mastery
+from core.learning_profile import english_profile_rows
 from core.targeted_practice import (dictation_items, generate_practice, practice_targets,
                                     write_practice_pdf, write_practice_project, write_profile_html)
 from core.learning import (ERROR_TAGS,PAPER_SIZES,assignment_snapshot,trends,
@@ -302,7 +303,7 @@ class LearningWindow(tk.Toplevel):
         self.summary=tk.StringVar()
         ttk.Label(body,textvariable=self.summary,wraplength=940).pack(anchor='w',pady=(0,5))
         tabs=ttk.Notebook(body);tabs.pack(fill='both',expand=True)
-        profile=ttk.Frame(tabs,padding=8);tabs.add(profile,text='课标学情与回炉练习')
+        profile=ttk.Frame(tabs,padding=8);tabs.add(profile,text='英语课标与回炉练习')
         actions=ttk.Frame(profile);actions.pack(fill='x',pady=(0,6))
         ttk.Button(actions,text='导出个人档案',command=self.export_profile).pack(side='left')
         ttk.Button(actions,text='导出错词默写单 PDF',command=self.dictation).pack(side='left',padx=6)
@@ -365,9 +366,10 @@ class LearningWindow(tk.Toplevel):
             self.series.insert('','end',values=(day,name,tag,n,total,f'{rate:.1%}','—' if change is None else f'{change:.1%}'))
         self.wrong=[r for r in self.rows if r['reviewed'] and r['verdict']=='incorrect']
         tags=Counter(r['error_tag'] for r in self.wrong);kinds=Counter(r['question_type'] for r in self.wrong)
-        text=' · '.join(f'{tag} {tags[tag]}' for tag in ERROR_TAGS)
+        parts=[f'{tag} {n}' for tag,n in tags.most_common() if tag]
         partial=sum(r['reviewed'] and r['verdict']=='partial' for r in self.rows)
-        if partial:text+=f' · 半对 {partial} 题'
+        if partial:parts.append(f'半对 {partial} 题')
+        text=' · '.join(parts) or '暂无错题或半对题'
         self.summary.set(text+'\n题型  '+(' · '.join(f'{k} {n}' for k,n in kinds.most_common()) or '暂无错题')+
                          '\n错因率按已审核题次计算，相对首份降幅在首份错因率为零时留空。')
         self.populate_profile(c,s)
@@ -427,9 +429,9 @@ class LearningWindow(tk.Toplevel):
     def show_heatmap(self):
         index=self.class_box.current()
         if index<0:return
-        rows=self.app.class_register.atom_records(self.classes[index]['id'])
+        rows=english_profile_rows(self.app.class_register.atom_records(self.classes[index]['id']))
         if not rows:
-            messagebox.showinfo('班级热力图','这个班级还没有课标作答记录。',parent=self);return
+            messagebox.showinfo('班级热力图','暂无英语课标作答记录。各学科个人学情请在新版工作台查看。',parent=self);return
         groups={}
         for row in rows:groups.setdefault(row['student_id'],[]).append(row)
         win=tk.Toplevel(self);win.title(self.classes[index]['name']+' · 班级能力热力图')
@@ -461,11 +463,12 @@ class LearningWindow(tk.Toplevel):
 
     def populate_profile(self, class_index, student_index):
         sid=self.students[student_index-1][0] if student_index>0 else None
-        self.atom_rows=self.app.class_register.atom_records(self.classes[class_index]['id'],sid) if class_index>=0 else []
+        self.atom_rows=english_profile_rows(
+            self.app.class_register.atom_records(self.classes[class_index]['id'],sid)) if class_index>=0 else []
         self.masteries=atom_mastery(self.atom_rows)
         self.profile.delete(*self.profile.get_children());self.profile_details={}
         self.profile_tip.set('近期作业权重更高。连续两次作业同一考点全对，即标记已攻克。' if self.atom_rows
-                             else '暂无课标学情。可在第 2 步补标签，再到第 5 步重新归档已审核批次。')
+                             else '暂无英语课标作答记录。各学科个人学情请在新版工作台查看。')
         def add(group,name,measure,detail,students=(),key=None):
             iid=self.profile.insert('','end',values=(group,name,measure,detail),tags=('weak',) if group=='核心薄弱项' else ())
             if students or key:
