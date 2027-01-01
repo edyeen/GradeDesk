@@ -3,12 +3,33 @@ import json
 import re
 from pathlib import Path
 
-def preset(name, rule):
-    return dict(schema=1,name=name,version='1.0',rule=rule)
+def preset(name, rule, version='1.0'):
+    return dict(schema=1,name=name,version=version,rule=rule)
 
-BUILTINS=[preset('英语',''),preset('通用','按题干要求和教师标准判分，不额外要求英文拼写。'),
-          preset('语文','区分默写与阅读理解。默写逐字核对，阅读按要点接受合理同义表达。'),
-          preset('数学','区分结果题与过程题。接受等值表达，核对单位和题目要求，不确定等价性时交教师。')]
+
+LEGACY_PRESETS = [
+    preset('语文','区分默写与阅读理解。默写逐字核对，阅读按要点接受合理同义表达。'),
+    preset('数学','区分结果题与过程题。接受等值表达，核对单位和题目要求，不确定等价性时交教师。'),
+]
+
+
+def is_preset(project, name, version):
+    pack=project.get('subject_pack')
+    return any(p['name']==name and p['version']==version and p==pack for p in BUILTINS)
+
+
+def available_packs(prefs):
+    """已安装的自定义包与新增预设重名时，保留原包及原默认选项。"""
+    packs={title(p):p for p in BUILTINS}
+    custom=prefs.get('subject_packs')
+    for raw in custom if isinstance(custom,list) else []:
+        try:pack=validate(raw)
+        except ValueError:continue
+        key=title(pack)
+        if key not in packs or packs[key] in SUBJECT_PRESETS:
+            packs[key]=pack
+    return packs
+
 
 def validate(obj):
     if (not isinstance(obj,dict) or set(obj)!={'schema','name','version','rule'} or
@@ -26,6 +47,22 @@ def load(path):
     if len(raw)>16384:raise ValueError('学科规则包不能超过 16 KB。')
     return validate(json.loads(raw.decode('utf-8-sig')))
 
+# 只加载随程序交付的指定文件，用户自定义包仍通过显式导入处理。
+def _bundled_presets():
+    folder=Path(__file__).resolve().parent.parent/'subjects'
+    for stem,name,version in (('chinese','语文','1.2'),('math','数学','1.1'),
+                              ('history','历史','1.2'),('civics','道德与法治','1.0')):
+        pack=load(folder/(stem+'.gradedesk-subject.json'))
+        if pack['name']!=name or pack['version']!=version:
+            raise ValueError(f'内置{name}规则包版本不匹配，请重新安装。')
+        yield pack
+
+
+SUBJECT_PRESETS=list(_bundled_presets())
+BUILTINS=[preset('英语',''),preset('通用','按题干要求和教师标准判分，不额外要求英文拼写。'),
+          *SUBJECT_PRESETS,*LEGACY_PRESETS]
+
+
 def hint(project):
     pack=project.get('subject_pack')
     if not pack:return ''
@@ -34,24 +71,66 @@ def hint(project):
 
 def apply_rules(project,questions):
     extra=hint(project)
+    # 项目文件中的同名字段一律不作为指令。标记只在本次批改的题目副本间传递。
+    metadata=('_grading_preset','_grading_suffix')
+    if any(any(k in q for k in metadata) for q in questions):
+        questions=[{k:v for k,v in q.items() if k not in metadata} for q in questions]
+    pack=project.get('subject_pack')
+    if pack in SUBJECT_PRESETS:
+        return [dict(q,_grading_preset=title(pack)) for q in questions]
     if not extra:return questions
     out=[]
     for q in questions:
         rubric=q.get('rubric') or ''
-        out.append(dict(q,rubric=rubric) if extra in rubric else dict(q,rubric=rubric+extra))
+        if not rubric.endswith(extra):
+            rubric+=extra
+        out.append(dict(q,rubric=rubric,_grading_suffix=extra))
     return out
 
 def title(pack):
     return pack['name']+' v'+pack['version']
 
+
+def question_hint(q):
+    key=q.get('_grading_preset')
+    if not key:return ''
+    pack=next((p for p in SUBJECT_PRESETS if title(p)==key),None)
+    return hint({'subject_pack':pack}) if pack else ''
+
+
+def reading_hint(questions):
+    """转录阶段仅提示观察要点，不给出参考答案和评分规则。"""
+    hints=[]
+    for q in questions:
+        key=q.get('_grading_preset')
+        kind=q.get('type') or ''
+        if key=='数学 v1.1' and re.search('比较|大小|填符号|比一比|关系符号|不等号',kind):
+            hints.append('比较题按本空手写的尖端方向和横线条数转录 <、>、=，不可根据算式推测。笔画不全或涂改难辨时标 uncertain。')
+        if key=='语文 v1.2':
+            if re.search('作文|习作|写话|写作',kind):
+                hints.append('按书写顺序逐字转录保留的正文，保留标点，不补写，不抄作废文字。明显缺页、关键涂改难辨时在 note 注明。')
+            if '拼音' in kind:
+                hints.append('逐音节保留学生写下的拼音和声调位置，不按英文拼写纠正。')
+    return ' '.join(dict.fromkeys(hints))
+
+
+def grading_prompt(base,questions,data):
+    """共享学科要求在每次请求中只出现一次，保留逐题评分细则及末行 JSON。"""
+    by_id={q['id']:q for q in questions}
+    hints=[question_hint(by_id[row['id']]) for row in data]
+    if any(hints):
+        shared=hints[0] if len(set(hints))==1 else ''
+        base+=shared
+        data=[{**row,'type':by_id[row['id']].get('type',''),
+               **({'subject_rule':rule} if rule and not shared else {})}
+              for row,rule in zip(data,hints)]
+    return base+'\n'+json.dumps(data,ensure_ascii=False)
+
 def mount(app,parent):
     from tkinter import ttk,filedialog,messagebox
     from core.local_preferences import _read_dict
     opts=_read_dict(app.local_preferences.path)
-    packs={title(p):p for p in BUILTINS}
-    for p in opts.get('subject_packs',[]) if isinstance(opts.get('subject_packs'),list) else []:
-        try:packs.setdefault(title(validate(p)),p)
-        except ValueError:continue
+    packs=available_packs(opts)
     default=opts.get('default_subject')
     if not isinstance(default,str) or default not in packs:default=title(BUILTINS[0])
     row=ttk.Frame(parent);row.pack(fill='x',pady=4)

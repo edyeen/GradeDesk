@@ -149,15 +149,23 @@ def write_practice_pdf(path,items,paper,title,include_answers=False):
     Path(path).write_bytes(data)
 
 
-def write_practice_project(path,items,paper,title):
-    from core.project_store import new_project,write_project,clear_review_edits
-    data,questions=_practice_document(items,paper,title)
+def _project_from_pdf(data,questions,paper,title):
+    """题框和页码由排版器提供。项目只保存学生卷，不保存教师版。"""
+    from core.project_store import new_project
     project=new_project()
     blank=engine.pdf_pages(data,title+'.pdf')
-    width,height=blank[0]['native_size']
-    blank[0]['header_box']=[30/width,52/height,(width-30)/width,76/height]
     project.update(blank=blank,questions=questions,
                    settings={'paper':list(paper),'printer_offset':[0,0],'batch_offsets':{}},layout_engine_version=86)
+    return project
+
+
+def write_practice_project(path,items,paper,title):
+    from core.project_store import write_project,clear_review_edits
+    data,questions=_practice_document(items,paper,title)
+    project=_project_from_pdf(data,questions,paper,title)
+    first=project['blank'][0]
+    width,height=first['native_size']
+    first['header_box']=[30/width,52/height,(width-30)/width,76/height]
     write_project(path,project)
     clear_review_edits(path)
 

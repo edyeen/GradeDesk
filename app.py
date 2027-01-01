@@ -1458,6 +1458,8 @@ class App(Workflow):
    if issues:self.show_layout_block(issues);return
   from core.layout_approval import approved
   if not approved(self.project):self.template_editor();return
+  from core.subjects import apply_rules
+  qs=apply_rules(self.project,qs)
   pure_omr=bool(qs) and all(q.get('omr_boxes') for q in qs)
   if pure_omr:
    c={'model':'本地涂卡识别','provider':'本地 OMR','_grading_mode':self.grading_mode.get(),'key':''}

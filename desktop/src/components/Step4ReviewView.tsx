@@ -31,9 +31,11 @@ import type {
 } from '../types';
 import { Modal } from './Modal';
 import { PaperScoreEditor, ScorePin } from './PaperScoreEditor';
-import { fastFocusAfterSave, issueKey, markStatus, placementBox, previewCrop } from '../reviewMarks';
+import { issueKey, markStatus, placementBox, previewCrop } from '../reviewMarks';
 import { MarkStyleEditor } from './MarkStyleEditor';
 import { reviewClassScope } from '../reviewClasses';
+import { changeZoom, scrollCorrection, sheetAnchor, sheetPoint, sheetSize } from '../reviewZoom';
+import { fastCursor, fastQueue, questionKey, queueFocusAfterSave, type FastOrder } from '../reviewQueue';
 import { StudentAiReview } from './StudentAiReview';
 import type { Target } from '../studentAiReview';
 
@@ -104,6 +106,8 @@ export function Step4ReviewView({
   const [side, setSide] = useState(1);
   const [selectedQid, setSelectedQid] = useState('');
   const [batch, setBatch] = useState<string | null>(null);
+  const [fastOrder, setFastOrder] = useState<FastOrder>('paper');
+  const [questionOrder, setQuestionOrder] = useState<string[]>([]);
   const [fastFocus, setFastFocus] = useState('');
   const fastToken = useRef<string | undefined>(undefined);
   const [stylesOpen, setStylesOpen] = useState(false);
@@ -132,6 +136,8 @@ export function Step4ReviewView({
   // Smooth 60fps drag state for mark_box repositioning
   const runDetail = loadedRun?.run_index === runIndex ? loadedRun : null;
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const zoomAnchor = useRef<ReturnType<typeof sheetAnchor>>(null);
   const [dragState, setDragState] = useState<{
     qid: string;
     token: string;
@@ -140,6 +146,35 @@ export function Step4ReviewView({
     origBox: NormBox;
     liveBox: NormBox;
   } | null>(null);
+
+  const dragging = !!dragState;
+  const zoomBy = useCallback((delta: number | null, pointer?: WheelEvent) => {
+    if (dragging) return;
+    const sheet = stageRef.current;
+    const view = viewportRef.current;
+    zoomAnchor.current = sheet && view ? sheetAnchor(sheet.getBoundingClientRect(), view.getBoundingClientRect(), pointer) : null;
+    setZoom(z => delta === null ? 1 : changeZoom(z, delta));
+  }, [dragging]);
+
+  useLayoutEffect(() => {
+    const anchor = zoomAnchor.current;
+    zoomAnchor.current = null;
+    if (anchor && stageRef.current && viewportRef.current) {
+      viewportRef.current.scrollBy(scrollCorrection(anchor, stageRef.current.getBoundingClientRect()));
+    }
+  }, [zoom]);
+
+  useEffect(() => {
+    const view = viewportRef.current;
+    if (!view) return;
+    function wheel(e: WheelEvent) {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      zoomBy(e.deltaY < 0 ? .12 : -.12, e);
+    }
+    view.addEventListener('wheel', wheel, { passive: false });
+    return () => view.removeEventListener('wheel', wheel);
+  }, [mode, runIndex, zoomBy]);
 
   const loadState = useCallback(async () => {
     if (editing.current) return;
@@ -178,6 +213,8 @@ export function Step4ReviewView({
       .then((detail) => {
         if(stale)return;
         setRunDetail(detail);
+        // 切卷加载期间保留左栏题序，不能按剩下的疑点重新推断题序。
+        if (!detail.revision_mismatch) setQuestionOrder(detail.items.map(questionKey));
         setSide((prev) => (detail.sides.includes(prev) ? prev : detail.sides[0] ?? 1));
         setSelectedQid((prev) => {
           if (prev && detail.items.some((i) => i.id === prev)) return prev;
@@ -194,6 +231,16 @@ export function Step4ReviewView({
     [runDetail, side],
   );
 
+  function selectSide(s: number) {
+    const items = runDetail?.items.filter(it => it.page === s) ?? [];
+    setSelectedQid((items.find(it => it.issue) ?? items[0])?.id ?? '');
+    setSide(s);
+    setPlaceMode(false);
+    setDragState(null);
+  }
+
+  const faceName = (s: number) => s === 1 ? '正面' : s === 2 ? '背面' : `第 ${s} 面`;
+
   const selectedItem = useMemo(
     () => runDetail?.items.find((it) => it.id === selectedQid) ?? null,
     [runDetail, selectedQid],
@@ -209,11 +256,17 @@ export function Step4ReviewView({
 
   const { batchNames } = scope;
   const activeBatch = mode === 'fast' && batch !== null && batchNames.has(batch) ? batch : '*';
-  const issues = scope.issues.filter(it => activeBatch === '*' || byRun.get(it.run_index)?.batch_id === activeBatch);
+  const issues = useMemo(() => fastQueue(scope, activeBatch, fastOrder, questionOrder),
+    [scope, activeBatch, fastOrder, questionOrder]);
   const checkPaper = runs.filter(r => r.paper_warning && (activeBatch === '*' || r.batch_id === activeBatch));
-  const fastIdx = Math.max(0, issues.findIndex(it => issueKey(it) === fastFocus));
-  const currentFastIssue = issues[fastIdx];
+  const { current: currentFastIssue, next: nextFastIssue, sameCount } = useMemo(
+    () => fastCursor(issues, fastFocus, fastOrder), [issues, fastFocus, fastOrder]);
   const displayedRun = byRun.get((mode === 'fast' ? currentFastIssue?.run_index : null) ?? runIndex ?? -1);
+  const fastTitle = currentFastIssue && `${questionTitle(currentFastIssue)}（第 ${currentFastIssue.page} 面）`;
+  const fastPaper = currentFastIssue && `原纸 ${String(currentFastIssue.sheet_no).padStart(3, '0')} · ${currentFastIssue.student_name || currentFastIssue.paper_name}`;
+  const fastBatch = displayedRun && batchNames.get(displayedRun.batch_id);
+  const fastHeading = (fastOrder === 'question' ? [fastTitle, fastPaper, fastBatch] : [fastBatch, fastPaper, fastTitle])
+    .filter(Boolean).join(' · ');
   const aiItem = mode === 'fast' ? currentFastIssue : selectedItem;
   useEffect(() => {
     if (displayedRun) setActiveBatchId(displayedRun.batch_id);
@@ -238,7 +291,6 @@ export function Step4ReviewView({
   }, [mode, currentFastIssue?.review_token]);
   const fastMark = currentFastIssue && markStatus(currentFastIssue, state.marks.hide_correct);
   const wholeMark = selectedItem && markStatus(selectedItem, state.marks.hide_correct);
-  const nextFastIssue = issues.length > 1 ? issues[(fastIdx + 1) % issues.length] : undefined;
   const shownFastKey = currentFastIssue ? issueKey(currentFastIssue) : '';
   useEffect(() => { setFastFocus(shownFastKey); }, [shownFastKey]);
   const advanceFast = useCallback(() => {
@@ -274,7 +326,7 @@ export function Step4ReviewView({
         const res = await api.updateReviewItem(targetRunIdx, qid, { ...patch, review_token: item.review_token });
         if (mode === 'fast') {
           if (fastToken.current !== item.review_token) return;
-          const focus = fastFocusAfterSave(currentFastIssue, nextFastIssue, res.run, res.review);
+          const focus = queueFocusAfterSave(currentFastIssue, nextFastIssue, res, fastOrder, scope.key, activeBatch);
           if (focus === null) {
             setError('保存回执与疑点队列不一致，请重新加载复核结果。');
             return;
@@ -302,7 +354,8 @@ export function Step4ReviewView({
         setSaving(false);
       }
     },
-    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastIssue],
+    [mode, onStateChange, runIndex, imageReady, currentFastIssue, selectedItem, side, transDraft, nextFastIssue,
+      fastOrder, scope.key, activeBatch],
   );
 
   const handleUndo = useCallback(async () => {
@@ -385,11 +438,7 @@ export function Step4ReviewView({
 
   function stageNorm(e: MouseEvent<HTMLDivElement>): { x: number; y: number } | null {
     const rect = stageRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    return {
-      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
-    };
+    return rect ? sheetPoint(rect, e.clientX, e.clientY) : null;
   }
 
   function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
@@ -479,10 +528,10 @@ export function Step4ReviewView({
 
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className={`flex h-full flex-col ${mode === 'whole' ? 'overflow-y-auto' : 'overflow-hidden'}`}>
       {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-2.5">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <div className={`flex flex-wrap items-center justify-between border-b border-slate-200 bg-white ${mode === 'fast' ? 'gap-2 px-3 py-2' : 'shrink-0 gap-1.5 px-2 py-1.5 max-xl:justify-start xl:gap-3 xl:px-5 xl:py-2.5'}`}>
+        <div className={`flex flex-wrap items-center gap-2.5 ${mode === 'whole' ? 'max-xl:contents' : ''}`}>
           <h1 className="text-base font-bold text-slate-900">4 · 核对疑点与批注</h1>
           {scope.options.length > 0 && <label className="flex items-center gap-1 text-xs text-slate-600">
             班级
@@ -527,6 +576,18 @@ export function Step4ReviewView({
             </button>
           </div>
 
+          {mode === 'fast' && (
+            <div role="group" aria-label="疑点快刷顺序" className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+              {(['paper', 'question'] as const).map(order => (
+                <button key={order} type="button" disabled={saving} aria-pressed={fastOrder === order}
+                  title={order === 'paper' ? '按原纸逐份核对' : '按整卷题目顺序，先核对同一题的不同作答'}
+                  onClick={() => { setFastFocus(shownFastKey); setFastOrder(order); }}
+                  className="rounded-md px-2.5 py-1 font-medium text-slate-600 hover:text-slate-900 aria-pressed:bg-teal-700 aria-pressed:text-white disabled:opacity-60">
+                  {order === 'paper' ? '原纸顺序' : '同题优先'}
+                </button>
+              ))}
+            </div>
+          )}
           {mode === 'fast' && batchNames.size > 1 && (
             <select aria-label="快刷批次" value={activeBatch} disabled={saving}
               className="max-w-52 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs"
@@ -574,7 +635,7 @@ export function Step4ReviewView({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className={`flex flex-wrap items-center gap-2 ${mode === 'fast' ? 'max-lg:[&>button]:px-2' : 'max-xl:contents max-xl:[&>button]:px-2'}`}>
           <button type="button" disabled={saving || !!dragState || !!working || textDraft || !displayedRun}
             title={textDraft ? '请先保存转录' : '设置分值、分数或等级，拖动成绩可调整打印位置'}
             className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-xs font-medium text-teal-800 disabled:opacity-50"
@@ -665,7 +726,9 @@ export function Step4ReviewView({
                 <Check className="h-7 w-7" />
               </div>
               <h2 className="text-lg font-bold text-slate-900">{working ? '当前结果已核对，正在等待后续试卷' : '所选批次暂无待核对疑点'}</h2>
-              <p className="text-sm text-slate-500">{working ? '新疑点会自动加入。' : scope.issues.length ? '本班其他批次仍有疑点，请在上方切换批次。' : '可以切回整卷抽查，或进入第 5 步导出 PDF。'}</p>
+              <p className="text-sm text-slate-500">{scope.issues.length ? '本班其他批次仍有疑点，请在上方切换批次。'
+                : scope.options.some(room => room.pending) ? '其他班级仍有疑点，请在上方切换班级。'
+                : working ? '新疑点会自动加入。' : '可以切回整卷抽查，或进入第 5 步导出 PDF。'}</p>
               <div className="mt-2 flex gap-2.5">
                 <button
                   type="button"
@@ -689,8 +752,8 @@ export function Step4ReviewView({
               {/* Left: Focused Local Crop Preview */}
               <div className="col-span-7 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
                 <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-xs">
-                  <span className="line-clamp-2 break-all font-semibold text-slate-800">
-                    {displayedRun && batchNames.get(displayedRun.batch_id)} · 原纸 {String(currentFastIssue.sheet_no).padStart(3, '0')} · {currentFastIssue.student_name || currentFastIssue.paper_name} · {questionTitle(currentFastIssue)}（第 {currentFastIssue.page} 面）
+                  <span className="line-clamp-2 break-all font-semibold text-slate-800" title={fastHeading}>
+                    {fastHeading}
                   </span>
                   <button
                     type="button"
@@ -720,15 +783,15 @@ export function Step4ReviewView({
               </div>
 
               {/* Right: Fast Verdict Decision Card */}
-              <div className="col-span-5 flex min-h-0 min-w-0 flex-col justify-between overflow-y-auto rounded-2xl border border-slate-200 bg-white p-3 shadow-xs lg:p-4">
-                <div className="min-h-24 space-y-3 overflow-y-auto">
-                  <div className="sticky top-0 flex flex-wrap items-center justify-between gap-1 bg-white pb-1">
+              <div className="col-span-5 flex min-h-0 min-w-0 flex-col justify-between overflow-y-auto rounded-2xl border border-slate-200 bg-white p-2 shadow-xs lg:p-4">
+                <div className="min-h-16 space-y-3 overflow-y-auto lg:min-h-24">
+                  <div className="top-0 flex flex-wrap items-center justify-between gap-1 bg-white pb-1 lg:sticky">
                     <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
-                      剩余 {issues.length} 道疑点
+                      {fastOrder === 'question' ? `本题剩 ${sameCount} 份 · 共 ${issues.length} 道疑点` : `剩余 ${issues.length} 道疑点`}
                     </span>
                     <button type="button" disabled={saving || !nextFastIssue}
-                      onClick={advanceFast}
-                      className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 disabled:opacity-40">跳过（空格）</button>
+                      onClick={advanceFast} title="按空格跳过，仍保留在疑点队列"
+                      className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 disabled:opacity-40">跳过<span className="hidden lg:inline">（空格）</span></button>
                   </div>
 
                   <div>
@@ -754,7 +817,7 @@ export function Step4ReviewView({
                   )}
                 </div>
 
-                <fieldset disabled={saving || !imageReady} className="mt-3 grid shrink-0 grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 disabled:opacity-50">
+                <fieldset disabled={saving || !imageReady} className="mt-2 grid shrink-0 grid-cols-2 gap-2 border-t border-slate-100 pt-2 disabled:opacity-50 max-lg:[&>button]:py-2">
                   <button
                     type="button"
                     disabled={saving}
@@ -839,32 +902,26 @@ export function Step4ReviewView({
         </div>
       ) : (
         /* ── Whole-Sheet Interactive Annotation Canvas Mode ── */
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-h-56 flex-1 overflow-hidden">
           {/* Left: Questions on current face */}
-          <div className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-white">
-            <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2.5 text-xs">
-              <div className="flex gap-1">
+          <div className="hidden w-40 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex xl:w-52 2xl:w-60">
+            <div className="flex items-center justify-between gap-1 border-b border-slate-100 px-2 py-2.5 text-xs">
+              <div className="flex gap-1 overflow-x-auto whitespace-nowrap">
                 {(runDetail?.sides ?? [1]).map((s) => (
                   <button
                     key={s}
                     type="button"
                     disabled={saving}
-                    onClick={() => {
-                      const items = runDetail?.items.filter(it => it.page === s) ?? [];
-                      setSelectedQid((items.find(it => it.issue) ?? items[0])?.id ?? '');
-                      setSide(s);
-                      setPlaceMode(false);
-                      setDragState(null);
-                    }}
+                    onClick={() => selectSide(s)}
                     className={`rounded-md px-2.5 py-1 font-medium ${
                       side === s ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    {s === 1 ? '正面' : s === 2 ? '背面' : `第 ${s} 面`}
+                    {faceName(s)}
                   </button>
                 ))}
               </div>
-              <span className="text-[11px] text-slate-400">{sideItems.length} 题</span>
+              <span className="shrink-0 text-[11px] text-slate-400">{sideItems.length} 题</span>
             </div>
 
             <div className="flex-1 space-y-1 overflow-y-auto p-2">
@@ -910,16 +967,20 @@ export function Step4ReviewView({
 
           {/* Center: Draggable Annotation Canvas */}
           <div className="flex min-w-0 flex-1 flex-col bg-[#DCE3E8]/70">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-xs">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b border-slate-200 bg-slate-50 px-2 py-1.5 text-xs xl:px-4">
               <div className="flex items-center gap-2 text-slate-600">
-                <span>{hasMultipleMarks(selectedItem) ? multiMarkNotice : '可直接拖动批注调整位置'}</span>
+                <span className={hasMultipleMarks(selectedItem) ? '' : 'hidden xl:inline'}>
+                  {hasMultipleMarks(selectedItem) ? multiMarkNotice : '可直接拖动批注调整位置'}
+                </span>
                 <button
                   type="button"
-                  disabled={!selectedItem || hasMultipleMarks(selectedItem)}
-                  onClick={() => setPlaceMode((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
                     placeMode ? 'bg-[#0D9488] text-white' : 'bg-white text-slate-700 hover:bg-slate-100'
                   }`}
+                  title="可直接拖动批注，或点选试卷上的新位置"
+                  aria-pressed={placeMode}
+                  disabled={!selectedItem || hasMultipleMarks(selectedItem)}
+                  onClick={() => setPlaceMode((v) => !v)}
                 >
                   <Crosshair className="h-3.5 w-3.5" />
                   {placeMode ? '点击试卷落点…' : '点选重定位'}
@@ -929,7 +990,8 @@ export function Step4ReviewView({
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}
+                  title="缩小" aria-label="缩小" disabled={zoom <= .5 || dragging}
+                  onClick={() => zoomBy(-.15)}
                   className="rounded bg-white p-1 text-slate-600 hover:bg-slate-100"
                 >
                   <ZoomOut className="h-3.5 w-3.5" />
@@ -937,14 +999,16 @@ export function Step4ReviewView({
                 <span className="w-11 text-center font-mono text-[11px]">{Math.round(zoom * 100)}%</span>
                 <button
                   type="button"
-                  onClick={() => setZoom((z) => Math.min(2.6, +(z + 0.15).toFixed(2)))}
+                  title="放大" aria-label="放大" disabled={zoom >= 2.6 || dragging}
+                  onClick={() => zoomBy(.15)}
                   className="rounded bg-white p-1 text-slate-600 hover:bg-slate-100"
                 >
                   <ZoomIn className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => setZoom(1)}
+                  title="重置缩放" aria-label="重置缩放" disabled={dragging}
+                  onClick={() => zoomBy(null)}
                   className="rounded bg-white p-1 text-slate-600 hover:bg-slate-100"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
@@ -953,16 +1017,10 @@ export function Step4ReviewView({
             </div>
 
             <div
-              className="flex-1 overflow-auto p-5"
-              onWheel={(e) => {
-                if (e.ctrlKey || e.metaKey) {
-                  e.preventDefault();
-                  setZoom((z) => Math.max(0.5, Math.min(2.6, +(z + (e.deltaY < 0 ? 0.12 : -0.12)).toFixed(2))));
-                }
-              }}
+              ref={viewportRef}
+              className="min-h-0 flex-1 overflow-auto p-2 [overflow-anchor:none] xl:p-5"
             >
               {runIndex !== null && (
-                <div className="mx-auto flex justify-center">
                   <div
                     ref={stageRef}
                     onMouseDown={handleCanvasMouseDown}
@@ -971,8 +1029,8 @@ export function Step4ReviewView({
                     onMouseLeave={() => {
                       if (dragState) void handleCanvasMouseUp();
                     }}
-                    style={{ width: `${Math.round(690 * zoom)}px` }}
-                    className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
+                    style={sheetSize(zoom)}
+                    className={`relative mx-auto select-none overflow-hidden rounded-lg bg-white shadow-lg ${
                       placeMode ? 'cursor-crosshair' : dragState ? 'cursor-grabbing' : 'cursor-grab'
                     }`}
                   >
@@ -1000,27 +1058,41 @@ export function Step4ReviewView({
                         disabled={saving || !!working || !!dragState || placeMode || textDraft}
                         onMove={position=>void movePaperScore(position)}/>}
                   </div>
-                </div>
               )}
             </div>
           </div>
 
           {/* Right: Selected Item Inspector & Quick Verdict */}
-          <div className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white p-4">
+          <div className="flex w-56 shrink-0 flex-col border-l border-slate-200 bg-white p-2 lg:w-64 xl:w-80 xl:p-4">
+            <div className="mb-2 flex shrink-0 items-center gap-1 text-xs lg:hidden">
+              <select aria-label="查看卷面" value={side} disabled={saving || dragging}
+                className="max-w-20 rounded-md border border-slate-200 p-1.5"
+                onChange={e => selectSide(Number(e.target.value))}>
+                {(runDetail?.sides ?? [1]).map(s => <option key={s} value={s}>{faceName(s)}</option>)}
+              </select>
+              <select aria-label="查看本面题目" value={selectedQid} disabled={saving || dragging || !sideItems.length}
+                className="min-w-0 flex-1 rounded-md border border-teal-300 bg-teal-50 p-1.5 text-teal-900"
+                onChange={e => { setPlaceMode(false); setSelectedQid(e.target.value); }}>
+                {!sideItems.length && <option value="">本面暂无题目</option>}
+                {sideItems.map(it => <option key={it.id} value={it.id}>
+                  {questionTitle(it)} · {it.issue ? '疑点' : it.verdict === 'correct' ? '对' : it.verdict === 'partial' ? '半对' : '错'}
+                </option>)}
+              </select>
+            </div>
             {!selectedItem || selectedItem.page !== side || runIndex === null || !imageReady ? (
               <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
-                {imageReady ? '点击左侧或画布中的题目查看详情与判分' : '等待原卷加载'}
+                {imageReady ? '请选择题目查看详情与判分' : '等待原卷加载'}
               </div>
             ) : (
-              <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto">
+              <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto break-words xl:gap-3.5 [&>*]:shrink-0">
                 <div className="flex items-center justify-between">
                   <span className="break-words text-sm font-bold text-slate-900">{questionTitle(selectedItem)}</span>
                   <span className="text-xs text-slate-500">得分 {selectedItem.score}/{selectedItem.points}</span>
                 </div>
 
-                <div className="rounded-xl bg-teal-50/70 p-3 text-xs">
-                  <div className="text-slate-500">参考答案</div>
-                  <div className="mt-0.5 text-sm font-semibold text-teal-950">{selectedItem.expected || '—'}</div>
+                <div className="rounded-xl bg-teal-50/70 p-3 text-xs max-lg:flex max-lg:items-baseline max-lg:gap-2 max-lg:p-2">
+                  <div className="shrink-0 text-slate-500">参考答案</div>
+                  <div className="min-w-0 text-sm font-semibold text-teal-950 lg:mt-0.5">{selectedItem.expected || '—'}</div>
                 </div>
 
                 <div>
@@ -1044,12 +1116,14 @@ export function Step4ReviewView({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] whitespace-pre-wrap break-words max-h-56 overflow-auto text-slate-700">
-                  {wholeMark?.risk ? <button type="button" disabled={saving || hasMultipleMarks(selectedItem)} onClick={() => setPlaceMode(true)}
-                    className="mb-2 block text-left font-bold text-amber-800 underline">{wholeMark.note}</button>
-                    : wholeMark?.note && <p className="mb-2 text-sky-800">{wholeMark.note}</p>}
-                  {selectedItem.reading_summary}
-                </div>
+                {(wholeMark?.note || selectedItem.reading_summary) && (
+                  <div className="max-h-56 space-y-2 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] whitespace-pre-wrap break-words text-slate-700 lg:p-3">
+                    {wholeMark?.risk ? <button type="button" disabled={saving || hasMultipleMarks(selectedItem)} onClick={() => setPlaceMode(true)}
+                      className="block text-left font-bold text-amber-800 underline">{wholeMark.note}</button>
+                      : wholeMark?.note && <p className="text-sky-800">{wholeMark.note}</p>}
+                    {selectedItem.reading_summary && <p>{selectedItem.reading_summary}</p>}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -1113,14 +1187,14 @@ export function Step4ReviewView({
                 )}
 
                 {/* Batch Offset Micro-adjustment */}
-                <div className="mt-auto rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
-                  <div className="flex items-center justify-between font-medium text-slate-700">
+                <div className="mt-auto rounded-xl border border-slate-200 bg-slate-50/80 p-2 text-xs xl:p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-1 font-medium text-slate-700">
                     <span>微调整批当前面偏移</span>
                     <span className="font-mono text-[11px] text-slate-500">
                       X {runDetail?.offsets[String(side)]?.[0] ?? 0} / Y {runDetail?.offsets[String(side)]?.[1] ?? 0} mm
                     </span>
                   </div>
-                  <div className="mt-2 grid grid-cols-4 gap-1.5">
+                  <div className="mt-2 grid grid-cols-4 gap-1 xl:gap-1.5">
                     {[
                       ['←', -0.5, 0],
                       ['→', 0.5, 0],

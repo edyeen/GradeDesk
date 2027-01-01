@@ -75,7 +75,7 @@ def atom_evidence(question, row, spelling=False):
         error=''
         if credit<1:
             if credit==.5:
-                error=row.get('error_tag') or '书写规范（分词/空格）'
+                error=row.get('error_tag') or '部分得分'
             elif row.get('is_blank'):
                 error='空白未写'
             elif key and (letter:=single_letter(actual)):

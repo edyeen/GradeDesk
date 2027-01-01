@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from core.geometry import decode, print_gray
-from core.marks import valid_box
+from core.marks import CHECK_VERDICTS, DECIDED, padded, valid_box
 from core.model_response import mark_request_failed, request_failure_reason
 from core.spending import SpendingStop
 
@@ -284,25 +284,33 @@ def keep_comparison_tick(row, q, paper, frame):
     """Only an unchanged, verified tick can bypass the classic corner placement."""
     from core.print_geometry import physical_box
     evidence = row.get('comparison_tick')
-    if (not isinstance(evidence, dict) or row.get('verdict') != 'correct'
+    if not isinstance(evidence, dict):
+        return False
+    teacher = row.get('teacher_verdict') and evidence.get('teacher') in CHECK_VERDICTS
+    if (row.get('verdict') not in CHECK_VERDICTS
             or not is_comparison(q) or not q.get('confirmed') or q.get('needs_context')
-            or sign(row.get('transcription')) != sign(q['answer'])
-            or any(row.get(k) for k in ('is_blank', 'uncertain', 'comparison_hold', 'geometry_review',
+            or (not teacher and (row['verdict'] != 'correct' or row.get('comparison_hold')
+                                 or sign(row.get('transcription')) != sign(q['answer'])))
+            or any(row.get(k) for k in ('is_blank', 'uncertain', 'geometry_review',
                                         'position_pending', 'region_stale', 'answer_stale', 'model_request_failed'))):
         return False
     mark, read = row.get('mark_box'), row.get('read_box')
     if not valid_box(mark) or not valid_box(read):
         return False
     ring = physical_box(read, frame) if frame else read
-    return (valid_box(ring) and ring == row.get('answer_bbox')
-            and evidence == _tick_evidence(row, q, paper)
+    if not valid_box(ring) or ring != row.get('answer_bbox'):
+        return False
+    expected = _tick_evidence(row, q, paper)
+    if teacher:
+        expected['teacher'] = row['verdict']
+    return (evidence == expected
             and (mark[3] < ring[1] or mark[1] > ring[3]))
 
 
-def _place_tick(row, scan, paper, frame, matches):
+def _place_tick(row, scan, paper, frame, matches, *, paper_scan=False):
     """Keep the full check stroke off the student's sign, including in monochrome."""
     from core.print_geometry import physical_box
-    l, t, r, b = row['read_box']
+    l, t, r, b = row['answer_bbox'] if paper_scan else row['read_box']
     left, top, right, bottom = row['answer_bbox']
     # Measure the available scan pixels in the same millimetres as the printed ring.
     sx = (r-l) / ((right-left)*paper[0])
@@ -333,6 +341,95 @@ def _place_tick(row, scan, paper, frame, matches):
     row.update(mark_box=None, position_pending=True, geometry_review=True,
                geometry_note='圆圈上下留白不足，请指定勾的位置')
     return False
+
+
+def _place_from_review(row, q, run, paper, peers):
+    """Review images are already on paper. Project each saved template box only once."""
+    from core.print_geometry import physical_box
+    side = str(row['page'])
+    reg = (run.get('registrations') or {}).get(side) or {}
+    frame = reg.get('print_frame')
+    if (not reg.get('accepted') or not reg.get('alignment_checked') or reg.get('ok') is False
+            or reg.get('mode') == 'ai_local' or (frame is not None and not isinstance(frame, dict))
+            or reg.get('paper_frame_warning') or reg.get('reframed_saved_results')
+            or (frame and frame.get('paper_mm', list(paper)) != list(paper))):
+        return
+    read = row.get('read_box')
+    area = q.get('write_box') or q.get('bbox')
+    if not valid_box(area):
+        return
+    # A teacher may have explicitly synchronised a redrawn or translated writing
+    # area without regrading. The old read box cannot override that new ellipse.
+    if (row['verdict'] == 'incorrect' and q.get('layout_source') == 'manual'
+            and q.get('region_version') and row.get('mark_region_version') == q['region_version']):
+        box = physical_box(area, frame) if frame else area
+        if not valid_box(box):
+            return
+        row.update(mark_box=box[:], geometry_note='错圈贴合教师同步的书写框',
+                   position_pending=False, geometry_review=False)
+        return True
+    if not valid_box(read):
+        return
+    x, y = (read[0]+read[2])/2, (read[1]+read[3])/2
+    if not (area[0] <= x <= area[2] and area[1] <= y <= area[3]):
+        return
+    ring = physical_box(read, frame) if frame else read
+    if not valid_box(ring) or (row.get('answer_bbox') is not None and row['answer_bbox'] != ring):
+        return
+    page = (run.get('review_pages') or {}).get(side)
+    if not isinstance(page, dict) or not page:
+        return
+    scan = decode(page)
+    h, w = scan.shape[:2]
+    l, t, r, b = [round(v*n) for v, n in zip(ring, (w, h, w, h))]
+    if r <= l or b <= t or not inspect(scan, ((l+r)/2, (t+b)/2, r-l, b-t), ()):
+        return
+    if row['verdict'] == 'incorrect':
+        row.update(mark_box=padded(ring, .004, .003), geometry_note='错圈贴合本题比较圆圈',
+                   position_pending=False, geometry_review=False)
+        return True
+    # Same nearest-ring rule as the initial grade, including a single-question regrade.
+    boxes = {p['id']: p.get('write_box') or p.get('bbox') for p in peers
+             if p.get('page') == row['page'] and is_comparison(p)}
+    for other in run.get('results', ()):
+        if other.get('page') != row['page'] or not valid_box(other.get('read_box')):
+            continue
+        if (other['id'] in boxes or not peers) and not other.get('region_stale'):
+            boxes[other['id']] = other['read_box']
+    boxes[row['id']] = read
+    matches = {}
+    for key, box in boxes.items():
+        box = physical_box(box, frame) if frame else box
+        if valid_box(box):
+            matches[key] = (((box[0]+box[2])*w/2, (box[1]+box[3])*h/2), None)
+    row.update(answer_bbox=ring, position_pending=False, geometry_review=False)
+    if _place_tick(row, scan, paper, None, matches, paper_scan=True):
+        row['comparison_tick'] = dict(_tick_evidence(row, q, paper), teacher=row['verdict'])
+    return True
+
+
+def place_review_mark(row, old_verdict, q, paper, run, peers):
+    """Changing a decision exchanges an outside check and an on-ring ellipse."""
+    if (not run or run.get('coordinate_space') != 'template' or not is_comparison(q)
+            or not row.get('teacher_verdict') or row.get('verdict') not in DECIDED or old_verdict == row['verdict']
+            or row.get('manual_mark') or row.get('teacher_position') or row.get('final_source_conflict')):
+        return False
+    row.pop('comparison_tick', None)
+    row.pop('corner_target', None)
+    row.pop('template_mark_fallback', None)
+    if (row.get('id') == q.get('id') and row.get('page') == q.get('page') and q.get('confirmed')
+            and not any(q.get(k) for k in ('needs_context', 'native_binding_conflict', 'native_multi_review'))
+            and not any(row.get(k) for k in ('region_stale', 'answer_stale', 'source_location_conflict', 'crop_suspect'))
+            and all(row[k] == q.get('region_version', 0)
+                    for k in ('region_version', 'mark_region_version', 'verdict_region_version') if k in row)):
+        try:
+            if _place_from_review(row, q, run, paper, peers):
+                return True
+        except (KeyError, TypeError, ValueError, OSError, ArithmeticError, IndexError, cv2.error):
+            pass  # Missing or invalid saved geometry must not silently authorize a mark.
+    row.update(mark_box=None, position_pending=True, geometry_review=True,
+               geometry_note='无法核实原圈位置，请指定批注位置')
+    return True
 
 
 def grade_symbols(config, questions, peers, template, scan, paper, record, frame=None):

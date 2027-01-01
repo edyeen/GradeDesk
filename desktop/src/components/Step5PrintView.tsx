@@ -15,6 +15,9 @@ import {
 import { api, pickFolder, pickOpenFile, pickSaveFile } from '../api';
 import type { PrintState, TaskSnapshot, WorkspaceState } from '../types';
 import { Modal } from './Modal';
+import { LessonFocus } from './LessonFocus';
+import { LearningSourceModal } from './LearningSourceModal';
+import { questionTitle } from '../cardNumbers';
 import { ReportPreviewModal } from './ReportPreviewModal';
 import { choiceNotice, readReportPage, type ReportPage } from '../reportPreview';
 import { readChoicePreference, saveChoicePreference } from '../reportChoices';
@@ -52,6 +55,7 @@ export function Step5PrintView({
   onOpenLearning,
 }: Step5PrintViewProps) {
   const [data, setData] = useState<PrintState | null>(null);
+  const [lessonId, setLessonId] = useState<string | null>(null);
   const batchId = activeBatchId, setBatchId = setActiveBatchId;
   const [numbers, setNumbers] = useState('');
   const [printNumbers, setPrintNumbers] = useState('');
@@ -112,28 +116,40 @@ export function Step5PrintView({
 
   const loadId = useRef(0);
   const [loading, setLoading] = useState(false);
-  const load = useCallback(async (targetBatch?: string) => {
+  const [requested, setRequested] = useState('');
+  const [loadedFor, setLoadedFor] = useState('');
+  const loadKey = JSON.stringify([state.project.id, state.project.revision, state.devices.printer_name,
+    state.devices.print_exe, state.devices.scanner_profile, state.marks]);
+  const load = useCallback(async (targetBatch?: string, explicit = false) => {
     const current = ++loadId.current;
+    setRequested(targetBatch ?? '');
+    setLoadedFor('');
+    setLessonId(null);
+    setReportPage(null);
     setLoading(true);
     setError(null);
     try {
       const res = await api.getPrintState(targetBatch || undefined);
       if (loadId.current !== current) return;
+      if (explicit && targetBatch && res.batch_id !== targetBatch) {
+        throw new Error('所选批次已变化，请重新选择。');
+      }
       setData(res);
+      setLoadedFor(loadKey);
+      setRequested('');
       setBatchId(res.batch_id);
       setCompensate(res.driver_reversed);
-      const activeBatch = res.batches.find((b) => b.id === res.batch_id);
-      if (activeBatch) setArchiveName(activeBatch.name);
     } catch (e) {
       if (loadId.current === current) setError((e as Error).message);
     } finally {
       if (loadId.current === current) setLoading(false);
     }
-  }, []);
+  }, [loadKey, setBatchId]);
 
   useEffect(() => {
     void load(batchId || undefined);
-  }, [load, state.project.id, state.project.revision, state.devices.printer_name, state.devices.print_exe, state.devices.scanner_profile, JSON.stringify(state.marks)]);
+    return () => { loadId.current++; };
+  }, [load]);
 
   useEffect(() => {
     setNumbers('');
@@ -144,9 +160,16 @@ export function Step5PrintView({
     setDuplexReverse(false);
     setProof(null);
     setCropSide(null);
+    setArchiveOpen(false);
+    setCalOpen(false);
+    setScoreAction(null);
   }, [batchId, state.project.id]);
 
+  const ready = !loading && loadedFor === loadKey && data?.batch_id === batchId;
+  const actionLoad = loadId.current;
   async function runAction(fn: () => Promise<void>) {
+    // 保存对话框关闭前若已切批或切项目，不能沿用旧页面的参数输出。
+    if (!ready || actionLoad !== loadId.current) return;
     setBusy(true);
     setError(null);
     try {
@@ -376,36 +399,30 @@ export function Step5PrintView({
     });
   }
 
-  async function handleArchiveLearning() {
-    if (!batchId) return;
-    await runAction(async () => {
-      const res = await api.archiveLearning(batchId, archiveName, archiveDate);
-      setArchiveOpen(false);
-      onNotify(
-        `已归档 ${res.saved_rows} 条做题记录到班级学情库${res.unbound ? `（跳过未配对 ${res.unbound} 份）` : ''}`,
-      );
-    });
-  }
-
-  const stats = data?.stats ?? null;
+  const stats = ready ? data?.stats : null;
   const activeBatch = data?.batches.find((b) => b.id === batchId);
+  const archiveVisible = archiveOpen && ready && !!activeBatch?.classroom;
+  const displayBatch = data?.batches.find(b => b.id === (requested || batchId));
+  const batchLabel = (b: PrintState['batches'][number]) => [b.classroom?.name, b.name].filter(Boolean).join(' · ');
 
-  return (
-    <div className="flex h-full flex-col overflow-hidden">
+  return (<>
+    <div inert={archiveVisible} className="flex h-full flex-col overflow-hidden">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
           <h1 className="text-base font-bold text-slate-900">5 · 打印与讲评</h1>
           {data && data.batches.length > 0 && (
             <select
-              value={batchId}
+              aria-label="选择打印与讲评批次"
+              title={displayBatch && batchLabel(displayBatch)}
+              value={requested || batchId}
               disabled={busy}
-              onChange={(e) => void load(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 outline-none focus:border-teal-500"
+              onChange={(e) => void load(e.target.value, true)}
+              className="min-w-0 max-w-full truncate rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 outline-none focus:border-teal-500 sm:max-w-sm"
             >
               {data.batches.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.name}{b.classroom ? ` · ${b.classroom.name}` : ''}
+                  {batchLabel(b)}
                 </option>
               ))}
             </select>
@@ -415,6 +432,7 @@ export function Step5PrintView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={!ready || busy}
             onClick={() => {setCalSide(1); setCalOpen(true);}}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
@@ -452,6 +470,12 @@ export function Step5PrintView({
         }}>取消导出</button>}
       </div>}
 
+      {!ready ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600" role="status">
+          {loading ? '正在加载批次…' : <button className="rounded-lg border border-teal-300 px-3 py-2 text-teal-800"
+            type="button" onClick={() => void load(requested || batchId || undefined, !!requested)}>重新加载批次</button>}
+        </div>
+      ) : <>
       {/* Class Statistics Overview */}
       {stats && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -485,6 +509,8 @@ export function Step5PrintView({
           </div>
         </div>
       )}
+
+      {stats && <LessonFocus stats={stats} className={activeBatch?.classroom?.name} selectedId={lessonId} onPick={setLessonId} />}
 
       {/* Main Cards Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -706,7 +732,7 @@ export function Step5PrintView({
             {data?.batches.map((b) => <label key={b.id} className="flex items-center gap-2">
               <input type="checkbox" checked={group.includes(b.id)} className="accent-teal-600"
                 onChange={(e) => setGroup(e.target.checked ? [...group, b.id] : group.filter((id) => id !== b.id))} />
-              {b.name}{b.classroom ? ' · ' + b.classroom.name : ''}
+              <span className="min-w-0 [overflow-wrap:anywhere]">{batchLabel(b)}</span>
             </label>)}
             {!group.length && <p className="text-amber-800">请选择至少一个批次。</p>}
           </fieldset>}
@@ -854,7 +880,7 @@ export function Step5PrintView({
               <button
                 type="button"
                 disabled={busy || !activeBatch?.classroom}
-                onClick={() => setArchiveOpen(true)}
+                onClick={() => { setArchiveName(activeBatch?.name ?? ''); setArchiveOpen(true); }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
               >
                 <Archive className="h-3.5 w-3.5" />
@@ -863,7 +889,7 @@ export function Step5PrintView({
             </div>
             <p className="mt-1 text-xs text-slate-500">
               {activeBatch?.classroom
-                ? `当前关联班级：${activeBatch.classroom.name}。核对名单与疑点后可一键归档，用于纵向追踪错因。`
+                ? `当前关联班级：${activeBatch.classroom.name}。归档前请核对名单与疑点。`
                 : '本批次尚未关联班级，请先在第 3 步关联班级后再归档或生成成绩单。'}
             </p>
 
@@ -928,7 +954,8 @@ export function Step5PrintView({
                 <tr>
                   <th className="border-b border-slate-200 px-4 py-2">题号</th>
                   <th className="border-b border-slate-200 px-3 py-2">题型</th>
-                  <th className="border-b border-slate-200 px-3 py-2 text-right">对 / 半对 / 错</th>
+                  <th className="border-b border-slate-200 px-3 py-2 text-right">对 / 半对 / 错（含未答）</th>
+                  <th className="border-b border-slate-200 px-3 py-2 text-right">待核</th>
                   <th className="border-b border-slate-200 px-4 py-2">正确率</th>
                 </tr>
               </thead>
@@ -937,13 +964,19 @@ export function Step5PrintView({
                   const pct = it.rate !== null ? Math.round(it.rate * 100) : null;
                   return (
                     <tr key={it.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-2 font-medium text-slate-800">{it.label}</td>
+                      <td className="px-4 py-2 font-medium text-slate-800">
+                        <button type="button" disabled={!stats.papers} onClick={() => setLessonId(it.id)}
+                          className="text-left text-teal-800 hover:underline" title="查看本题作答分布">
+                          {questionTitle(it)}{it.page && <span className="ml-1 text-slate-500">P{it.page}</span>}
+                        </button>
+                      </td>
                       <td className="px-3 py-2 text-slate-500">{it.type || '—'}</td>
                       <td className="px-3 py-2 text-right font-mono">
                         <span className="text-emerald-700">{it.correct}</span> /{' '}
                         <span className="text-amber-700">{it.partial}</span> /{' '}
                         <span className="text-red-600">{it.wrong}</span>
                       </td>
+                      <td className="px-3 py-2 text-right font-mono text-slate-600">{it.pending}</td>
                       <td className="w-56 px-4 py-2">
                         {pct !== null ? (
                           <div className="flex items-center gap-2">
@@ -1035,56 +1068,15 @@ export function Step5PrintView({
         </div>
       </Modal>
 
-      {/* Archive to Learning Modal */}
-      <Modal
-        open={archiveOpen}
-        title="归档到班级学情库"
-        subtitle="仅写入已审核且已配对学生的做题记录，支持重复归档自动更新本批次。"
-        widthClass="max-w-md"
-        onClose={() => setArchiveOpen(false)}
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setArchiveOpen(false)}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleArchiveLearning()}
-              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E]"
-            >
-              确认归档
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">作业名称</label>
-            <input
-              type="text"
-              value={archiveName}
-              onChange={(e) => setArchiveName(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-teal-500"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">作业日期（YYYY-MM-DD）</label>
-            <input
-              type="date"
-              value={archiveDate}
-              onChange={(e) => setArchiveDate(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-teal-500"
-            />
-          </div>
-        </div>
-      </Modal>
+      </>}
     </div>
       </div>
     </div>
-  );
+    {archiveVisible && (
+      <LearningSourceModal key={JSON.stringify([state.project.id, batchId])} batchId={batchId}
+        projectId={state.project.id} label={batchLabel(activeBatch)} name={archiveName} setName={setArchiveName}
+        day={archiveDate} setDay={setArchiveDate} onClose={() => setArchiveOpen(false)}
+        onNotify={onNotify} onStateChange={onStateChange} />
+    )}
+  </>);
 }

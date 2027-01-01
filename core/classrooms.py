@@ -273,6 +273,7 @@ class ClassRegister:
         return len(rows)
 
     def learning_records(self,class_id,student_id=None):
+        from core.learning import learning_row
         if not self.path.exists():return []
         sql="""SELECT r.*,a.name AS assignment_name,a.date,a.total_questions
              FROM student_records r JOIN assignments a USING(assignment_id) WHERE a.class_id=?"""
@@ -280,7 +281,7 @@ class ClassRegister:
         if student_id is not None:
             sql+=' AND r.student_id=?';args+=(student_id,)
         with closing(self.connect()) as conn:
-            return [dict(r) for r in conn.execute(sql+' ORDER BY a.date,a.name,r.student_name,r.ordinal',args)]
+            return [learning_row(r) for r in conn.execute(sql+' ORDER BY a.date,a.name,r.student_name,r.ordinal',args)]
 
     def atom_records(self,class_id,student_id=None):
         if not self.path.exists():return []
@@ -293,6 +294,20 @@ class ClassRegister:
             sql+=' AND r.student_id=?';args.append(student_id)
         with closing(self.connect()) as conn:
             return [dict(r) for r in conn.execute(sql+' ORDER BY a.date,r.recorded_at,s.ordinal,r.atom_key',args)]
+
+    def learning_vocabulary(self, class_id, subject):
+        """只供本班复用确认过的考点。查询不含学生身份、作答和成绩。"""
+        from core.learning_profile import target_labels
+        if not self.path.exists():
+            return []
+        with closing(self.connect()) as conn:
+            labels = (target_labels(dict(r)) for r in conn.execute("""
+                SELECT DISTINCT atom_key, atom_type, atom_label, skill_domain, sub_skill
+                FROM student_atom_records WHERE class_id=? AND atom_type='learning_target'
+                """, (class_id,)))
+            return [dict(domain=d, skill=s) for d,s in sorted({
+                row[1:] for row in labels if row and row[0] == subject
+            })]
 
     def set_error_tag(self,record,tag):
         from core.learning import ERROR_TAGS

@@ -26,6 +26,7 @@ from core.batching import (
 from core.dual_review import validate_connection
 from core.engine import ANSWER_PROMPT, load_pages, validate_questions
 from core.equipment import paper_mm, photo_order, read_photos
+from core.essay_evidence import essay_questions, hold_unsupported_essays
 from core.geometry import decode, encode, paper_ok
 from core.grading_modes import MODE_LABELS, OFFICIAL, RELAY_URL, connections as mode_connections
 from core.image_store import image_bytes
@@ -2009,6 +2010,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         if scan_batch is not None and migrate:
             raise ValueError('旧版布局需要迁移，请先备份作业并使用普通批改核对原批次，再边扫边批。')
         from core.subjects import apply_rules
+        essays = essay_questions(session.project, qs)
         qs = apply_rules(session.project, qs)
         if all(q.get('omr_boxes') for q in qs):
             grader = dict(model='本地 OMR', provider='本地色块识别', _grading_mode=mode,
@@ -2266,7 +2268,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                     merged_row['transcription'] = copy.deepcopy(live_row.get('transcription', ''))
                                     merged_row['teacher_transcription'] = True
                                     merged_row['transcription_region_version'] = live_q_versions.get(qid, 0)
-                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper, run=run_obj)
+                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper,
+                                                         run=run_obj, questions=live_qs_by_id.values())
                                 merged_row['reviewed'] = bool(
                                     merged_row.get('verdict') in DECIDED
                                     and valid_box(merged_row.get('mark_box'))
@@ -2433,6 +2436,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             try:
                 prepared = None
                 local_fixed = 0
+                local_held = 0
                 stale_ids: set[str] = set()
                 if question_id:
                     side=next(q['page'] for q in qs if q['id']==question_id)
@@ -2446,12 +2450,13 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     replayed = replay_scores(old, qs, replayable, paper) if replayable else set()
                     targets = targets - replayed
                     if replayed and not targets:
+                        local_held = hold_unsupported_essays(old, essays, replayed, replayed=True)
                         saved, final_summary = save_partial_run(old, touched_ids=set(replayed))
                         if not saved:
                             return idx, None, RuntimeError('项目已切换、修订已变更或题框在批改期间已调整，本份结果未写入。')
                         return idx, {
                             'attempted': len(replayed),
-                            'resolved': len(replayed),
+                            'resolved': len(replayed) - local_held,
                             'remaining': final_summary['remaining'],
                             'partial_run': _run_has_unfinished_requests(old),
                         }, None
@@ -2480,6 +2485,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     final_summary = None
                     if local_fixed or historical:
                         targets = retry_ids(old, qs, subs[idx].get('mapping', ())) - replayed
+                        local_held = hold_unsupported_essays(old, essays, replayed, replayed=True)
                         saved, final_summary = save_partial_run(
                             {**old, 'revision': rev, 'submission': idx},
                             touched_ids=local_touched,
@@ -2494,7 +2500,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                         )
                         return idx, {
                             'attempted': local_fixed,
-                            'resolved': local_fixed,
+                            'resolved': local_fixed - local_held,
                             'remaining': rem_count,
                             'partial_run': _run_has_unfinished_requests(old),
                         }, None
@@ -2569,7 +2575,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                             r['region_version'] = q_versions[r['id']]
                 if targets is not None and old:
                     result['auto_review_summary']['attempted'] += local_fixed
-                    result['auto_review_summary']['resolved'] += local_fixed
+                    result['auto_review_summary']['resolved'] += local_fixed - local_held
+                hold_unsupported_essays(result, essays, refreshed_ids)
                 dual_items = ((result.get('dual_review') or {}).get('items')) or {}
                 prec_items = ((result.get('precision_review') or {}).get('items')) or {}
                 for r in result.get('results', []):

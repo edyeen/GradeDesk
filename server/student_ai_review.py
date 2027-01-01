@@ -25,6 +25,8 @@ _SYSTEM = ('你是独立阅卷教师。只依据本题作答图和评分依据�
            '仅返回 JSON 对象，字段为 transcription（实际作答字符串，涂卡仅列大写字母）、'
            'is_blank（布尔值，明确空白时为 true，转录空串，判 incorrect）、'
            'verdict（correct、incorrect、partial 半对或 needs_review）、reason（中文简短理由）。'
+           '半对须有本题评分依据，英语语法半对还须给出 meaning_correct=true 和 grammar_error'
+           '（逐字引用 transcription 中的完整错误单词或片段）。'
            '无法看清、疑似裁切或缺少必要信息时返回 needs_review，禁止猜答案。')
 
 
@@ -165,11 +167,14 @@ def _crop(project, run, q, config, images):
     return encode(image[int(y*h):ceil(v*h), int(x*w):ceil(u*w)], '匿名作答')
 
 
-def _criteria(q, config):
+def _criteria(q, config, project=None):
     values = [q.get('type'), q.get('prompt'), q.get('answer'), effective_rubric(q)]
     if q.get('omr_boxes'):
         values.append('依次为 ' + 'ABCDEFGH'[:len(q['omr_boxes'])])
     text = '\n'.join(f'{k}：{v}' for k, v in zip(('题型', '题干', '参考答案', '评分要求', '填涂顺序'), values) if v)
+    from core.subjects import SUBJECT_PRESETS, hint
+    if project and project.get('subject_pack') in SUBJECT_PRESETS:
+        text += hint(project)
     pattern = config.get('_privacy_names')
     return pattern.sub('［姓名已遮蔽］', text) if pattern else text
 
@@ -185,7 +190,7 @@ def preview(session, body):
                 images.clear()
                 last = idx
             image = _crop(session.project, run, q, config, images)
-            text = _criteria(q, config)
+            text = _criteria(q, config, session.project)
             key = uuid4().hex
             # 旧版 reviewed 也用于本地涂卡自动判定；人工判分和手动转录始终只对照。
             local = q.get('omr_boxes') and row.get('read_model') == '本地 OMR'
@@ -217,6 +222,33 @@ def _check(session, entry, hashes):
     return q
 
 
+def _check_partial(q, text, data):
+    """采纳会写为教师判分，先按常规批改的本题授权、分值和语法证据核对建议。"""
+    from core.card_judge import _matches_spelling
+    from core.card_layout import default_card_rubric
+    from core.choices import has_choice_rubric
+    from core.spelling import spelling_spec
+
+    rubric = (q.get('rubric') or '').strip()
+    if q.get('omr_boxes'):
+        from core.choice_stats import reference_choices
+        if _kind(q) != '多选' or not set(text) < set(reference_choices(q)):
+            return dict(verdict='needs_review', reason='涂卡半对须为多选漏选且无错选，请核对原卷。')
+        if q.get('strict_multi') and '漏选' not in rubric:
+            return dict(verdict='needs_review', reason='本题要求多选全对，未允许漏选给半对，请核对。')
+        if not rubric or rubric == default_card_rubric(q, q.get('answer')):
+            # 已按集合核实“无错选”，避免默认题规中的“无”被当成禁止半对。保留所有自定义题规。
+            q = dict(q, rubric='漏选得半分。')
+    elif has_choice_rubric(q):
+        return dict(verdict='needs_review', reason='单选题不能按半对采纳，请核对选项。')
+    elif spec := spelling_spec(q):
+        if not _matches_spelling(q, text, 'partial', spec):
+            return dict(verdict='needs_review', reason='原答不符合单词内部断开的半对规则，请核对拼写。')
+        if not rubric or rubric == default_card_rubric(q, q.get('answer')):
+            q = dict(q, rubric='单词内部断开给半对。')
+    return engine.apply_rubric(q, dict(transcription=text, is_blank=False, uncertain=False), data)
+
+
 def _prediction(raw, q):
     try:
         data = read_model_json(raw)
@@ -238,7 +270,11 @@ def _prediction(raw, q):
         if (any(c not in 'ABCDEFGH'[:len(q['omr_boxes'])] for c in text) or len(set(text)) != len(text)
                 or (_kind(q) != '多选' and len(text) != 1)):
             verdict = 'needs_review'
-    return dict(verdict=verdict, transcription=text, is_blank=blank, reason=data['reason'][:500])
+    reason = data['reason']
+    if verdict == 'partial':
+        checked = _check_partial(q, text, data)
+        verdict, reason = checked['verdict'], checked['reason']
+    return dict(verdict=verdict, transcription=text, is_blank=blank, reason=reason[:500])
 
 
 def start(session, tasks, body):
@@ -259,7 +295,7 @@ def start(session, tasks, body):
         hashes = {}
         for entry in entries.values():
             q = _check(session, entry, hashes)
-            if _criteria(q, config) != entry['text']:
+            if _criteria(q, config, session.project) != entry['text']:
                 raise ValueError(_STALE)
         session._student_ai = None
         project = session.project
@@ -302,8 +338,9 @@ def start(session, tasks, body):
                 if not cancel.begin_save():
                     return
                 uid = uuid4().hex
-                for entry in entries.values():
+                for key, entry in entries.items():
                     entry.pop('image')
+                    entry['prediction_stamp'] = _digest(results[key])
                 session._student_ai = dict(id=uid, targets=entries, predictions=results, model=config['model'])
                 return dict(proposal_id=uid, results=results)
 
@@ -321,6 +358,8 @@ def apply(session, body):
         entry = saved['targets'][key]
         _check(session, entry, {})
         result = saved['predictions'][key]
+        if entry.get('prediction_stamp') != _digest(result):
+            raise ValueError(_STALE)
         if entry['locked'] or result['verdict'] == 'needs_review':
             raise ValueError('手工判分、手工转录和不确定建议仅供对照，请核对原卷。')
         patch = {k: result[k] for k in ('verdict', 'transcription', 'is_blank')}

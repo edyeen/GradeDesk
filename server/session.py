@@ -146,6 +146,8 @@ class WorkspaceSession:
         self.path: Path | None = None
         self.dirty = False
         self.project_generation = 0
+        self._learning_source = None
+        self._practice_draft = None
         self._review_file_baseline = None
         self._review_sidecar_baseline = None
         self._active_project_tasks: set[str] = set()
@@ -535,6 +537,8 @@ class WorkspaceSession:
             self._review_sidecar_baseline = None
             self.dirty = False
             self.project_generation += 1
+            self._learning_source = None
+            self._practice_draft = None
             return self.state_summary()
 
     def _load_project_consistent(self, target: Path):
@@ -615,6 +619,8 @@ class WorkspaceSession:
             self._review_sidecar_baseline = sidecar_sig if merged_sidecar else None
             self.dirty = bool(has_sidecar)
             self.project_generation += 1
+            self._learning_source = None
+            self._practice_draft = None
             if self.path is not None:
                 try:
                     remember_project(self.recent_path, self.path)
@@ -1178,18 +1184,10 @@ class WorkspaceSession:
             return []
 
     def _subjects(self):
-        from core.subjects import BUILTINS, title, validate
+        from core.subjects import available_packs
         from core.local_preferences import _read_dict
         prefs = _read_dict(self.local_preferences.path)
-        packs = {title(p): p for p in BUILTINS}
-        custom = prefs.get('subject_packs')
-        for item in custom if isinstance(custom, list) else []:
-            try:
-                pack = validate(item)
-                packs.setdefault(title(pack), pack)
-            except ValueError:
-                continue
-        return prefs, packs
+        return prefs, available_packs(prefs)
 
     def _new_with_subject(self):
         prefs, packs = self._subjects()
@@ -1199,15 +1197,17 @@ class WorkspaceSession:
         return project
 
     def get_subject_settings(self):
-        from core.subjects import title
+        from core.subjects import LEGACY_PRESETS, title
         with self._lock:
             prefs, packs = self._subjects()
             default = prefs.get('default_subject')
             current = self.project.get('subject_pack')
             return {
-                'packs': [dict(title=key, name=p['name'], version=p['version'], rule=p['rule']) for key,p in packs.items()],
+                'packs': [dict(title=key, name=p['name'], version=p['version'], rule=p['rule'],
+                               legacy=p in LEGACY_PRESETS) for key,p in packs.items()],
                 'default': default if isinstance(default,str) and default in packs else next(iter(packs)),
                 'current': title(current) if isinstance(current,dict) and current.get('version') and current.get('name') else None,
+                'current_rule': current.get('rule','') if isinstance(current,dict) and isinstance(current.get('rule'),str) else '',
             }
 
     def import_subject_pack(self, path: str):

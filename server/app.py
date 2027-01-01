@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from core.app_log import (
     build_diagnostic_report,
@@ -29,6 +29,7 @@ from server.session import ProjectConflictError, WorkspaceSession
 from server.tasks import TaskManager
 from server import review_print_ops as rp
 from server import workflow_ops as wf
+from server import learning_ops as learn
 
 
 class OpenProjectBody(BaseModel):
@@ -327,6 +328,47 @@ class ArchiveLearningBody(BaseModel):
     batch_id: str
     name: str | None = None
     day: str | None = None
+    source_token: str | None = None
+
+
+class PrepareSourceBody(BaseModel):
+    batch_id: str
+    paths: list[str] | None = None
+    token: str | None = None
+
+
+class SuggestSourceBody(BaseModel):
+    token: str
+    consent: StrictBool
+    prompts: list[dict] | None = None
+
+
+class ConfirmSourceBody(BaseModel):
+    token: str
+    rows: list[dict]
+    confirmed: StrictBool
+
+
+class PracticeTarget(BaseModel):
+    class_id: str
+    student_id: str
+    key: str
+
+
+class GeneratePracticeBody(PracticeTarget):
+    count: StrictInt
+    level: str = ''
+    consent: StrictBool
+    local: StrictBool = False
+
+
+class ExportPracticeBody(PracticeTarget):
+    token: str
+    items: list[dict]
+    paper: Literal['A4', '16K']
+    kind: Literal['student', 'teacher', 'project']
+    path: str
+    confirmed: StrictBool
 
 
 class ExportLearningCsvBody(BaseModel):
@@ -334,6 +376,14 @@ class ExportLearningCsvBody(BaseModel):
     student_id: str | None = None
     path: str
     scope: str = '当前选择'
+
+
+class ExportCorrectionsBody(BaseModel):
+    class_id: str
+    student_id: str
+    keys: list[str]
+    paper: Literal['A4','16K']
+    path: str
 
 
 def create_app(
@@ -1121,20 +1171,51 @@ def create_app(
 
     # ── Learning & Archive ──
 
+    @app.post('/api/learning/source/prepare')
+    def prepare_learning_source(body: PrepareSourceBody):
+        return _run(lambda: learn.prepare_source(session, body.batch_id, body.paths, body.token))
+
+    @app.get('/api/learning/source/page')
+    def learning_source_page(token: str, page: int):
+        return _run(lambda: learn.source_page(session, token, page))
+
+    @app.post('/api/learning/source/suggest')
+    def suggest_learning_source(body: SuggestSourceBody):
+        return _run(lambda: learn.suggest_source(session, body.token, body.consent, body.prompts))
+
+    @app.post('/api/learning/source/confirm')
+    def confirm_learning_source(body: ConfirmSourceBody):
+        return _run(lambda: learn.confirm_source(session, body.token, body.rows, body.confirmed))
+
     @app.post('/api/learning/archive')
     def learning_archive(body: ArchiveLearningBody):
         return _run(lambda: rp.archive_batch_to_learning(
-            session, batch_id=body.batch_id, name=body.name, day=body.day,
+            session, batch_id=body.batch_id, name=body.name, day=body.day, source_token=body.source_token,
         ))
 
     @app.get('/api/learning/classes/{class_id}')
     def learning_class_summary(class_id: str, student_id: str | None = Query(default=None)):
         return _run(lambda: rp.get_class_learning(session, class_id, student_id))
 
+    @app.post('/api/learning/practice/generate')
+    def create_learning_practice(body: GeneratePracticeBody):
+        return _run(lambda: learn.generate_practice(session, **body.model_dump()))
+
+    @app.post('/api/learning/practice/export')
+    def export_learning_practice(body: ExportPracticeBody):
+        return _run(lambda: learn.export_practice(session, **body.model_dump()))
+
     @app.post('/api/learning/export-csv')
     def learning_export_csv(body: ExportLearningCsvBody):
         return _run(lambda: rp.export_learning_csv(
             session, class_id=body.class_id, student_id=body.student_id, path=body.path, scope=body.scope,
+        ))
+
+    @app.post('/api/learning/corrections')
+    def learning_corrections(body: ExportCorrectionsBody):
+        return _run(lambda: rp.export_corrections(
+            session, class_id=body.class_id, student_id=body.student_id,
+            keys=body.keys, paper=body.paper, path=body.path,
         ))
 
     if static_dir is not None:

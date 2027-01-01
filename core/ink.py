@@ -35,6 +35,20 @@ def _areas(boxes,x,y):
     return (x>=boxes[0]) & (x<boxes[2]) & (y>=boxes[1]) & (y<boxes[3])
 
 
+def _crosses_bracket(q,box,core_fraction,tolerance):
+    """只对扫描单选题检查横向偏写，字母向上、向下伸出不据此拦截。"""
+    slot=q.get('choice_slot_box')
+    if (q.get('layout_source')!='ocr_parentheses_v096' or not valid_box(slot)
+            or q.get('layout_confirmed') or q.get('answer_slot') or q.get('omr_boxes')
+            or core_fraction>=.68):
+        return False
+    # 除了格内笔墨不足，还须有至少三分之一字宽跨过同一侧括号，且排除配准误差。
+    overhang=max(slot[0]-box[0],box[2]-slot[2])
+    if overhang<=tolerance or 3*overhang<box[2]-box[0]:return False
+    from core.choices import choice_key
+    return bool(choice_key(q))
+
+
 def _supported(reference,registration):
     """Mask scan coverage in reference pixels, including inverse-warp margins."""
     h,w=reference.shape[:2]
@@ -249,6 +263,10 @@ def analyze_ink(reference,student,questions,registration=None,*,capture_ids=()):
             core_fraction=sum(b[5] for b in components)/total
             if contested[qid]>=max(min_area, total*.32):reason='ownership'
             elif missing>.04 or error>5.0*scale or density>.48:reason='scan_quality'
+            elif _crosses_bracket(q,box,core_fraction,max(radius,error)/w):
+                reason='bracket_edge'
+                # 印刷格与书写落点有冲突，不能用题框居中自动解除位置核对。
+                evidence[qid]['source_location_conflict']=True
             elif qid in overlaps and core_fraction<.68:reason='minor_overlap'
             else:reason=None
             evidence[qid].update(ink_bbox=box,ink_state='uncertain' if reason else 'ink',

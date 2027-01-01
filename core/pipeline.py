@@ -88,7 +88,12 @@ def read_group(config,prompt,images,ids,stage,record,*,grading=False):
             if key in failed:continue
             if not grading and (not isinstance(rows[0].get('transcription'),str) or type(rows[0].get('uncertain')) is not bool):
                 failed.add(key);continue
-            try:result.extend(engine.validate_items({'items':rows},[key],grading))
+            try:
+                checked=engine.validate_items({'items':rows},[key],grading)
+                if grading and checked[0].get('model_request_failed'):
+                    failed.add(key)
+                    continue
+                result.extend(checked)
             except ValueError:failed.add(key)
         if failed and rec.get('cache_key'):
             from core.spending import forget_response
@@ -540,6 +545,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 coord+=' 仲裁图绿色框和 target_box_in_crop 标出本题原答题位。若绿框内有划掉或涂改的旧字，默认划掉的不算答案，在绿框紧邻的左、右、上、下寻找属于本题且未划掉的新答案（勿把邻题答案算作本题），并给出新答案的 final_answer_bbox。'
             slot_rule='每个独立表格格子只读该格内的手写，不得包含同一行其他格或印刷原形词。单格空白只影响本格。' if any(q.get('answer_slot') for q in group) else ''
             read_prompt=READ_LITERAL if strict else (engine.INK_READ_PROMPT if physical else engine.READ_PROMPT)
+            from core.subjects import reading_hint, grading_prompt
+            read_prompt+=reading_hint(group)
             if strict and any(
                 printed_initial_suffix(q, key)
                 for q in group
@@ -780,7 +787,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     grade_client=shared_reviewer(config,config['_text_grader'])
                 stage='自动复判' if review_modes is not None else '判分'
                 reason=request_failure_reason(stage)
-                try:found,failed=read_group(grade_client,grading+engine.GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[],ids,
+                try:found,failed=read_group(grade_client,grading_prompt(grading+engine.GRADE_PROMPT,group,data),[],ids,
                                             stage,record,grading=True)
                 except (ValueError,OSError,SpendingStop) as exc:
                     if not guided:raise
@@ -845,7 +852,19 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                         r['geometry_review'] or not reliable_question(q))):
                     r['geometry_review']=True
                     r['mapping_note']=(r.get('mapping_note','')+'；'+q.get('auto_layout_note','印刷稿有多个作答位，需核对')).strip('；')
-                if physical and not q.get('native_multi_review') and not revision_state(t) and r['verdict'] in DECIDED:
+                # 合成底图也有差分证据，但不能把整页当实物空白卷，或用模板坐标覆盖纸面落点。
+                local_ink=ink.get(q['id'],{})
+                consensus=template.get('student_consensus') and not student_card
+                bracket_edge=((physical or consensus) and local_ink.get('ink_review_reason')=='bracket_edge'
+                              and not revision_state(t))
+                if bracket_edge:
+                    # 同一处偏写被读成了字母，不能独立证明它的落点正确。
+                    r.update(geometry_review=True,source_location_conflict=True,ink_review_reason='bracket_edge')
+                elif (consensus and not physical and r['is_blank'] and local_ink.get('ink_state')=='no_ink'
+                      and q.get('layout_source')=='ocr_parentheses_v096' and valid_box(q.get('number_bbox'))):
+                    # 双方均确认空答时，圈实测题号，避免单字母错圈的额外留边带入正文。
+                    r.update(ink_state='no_ink',print_number_bbox=q['number_bbox'])
+                elif physical and not q.get('native_multi_review') and not revision_state(t) and r['verdict'] in DECIDED:
                     b=choice_location(q,t,ink.get(q['id'],{}),peers,ink,a,ref,to_page(bb,rects.get(q['id'],[0,0,1,1])))
                     if (guided and not strict and q['id'] not in competing and has_choice_rubric(q)
                         and not t.get('uncertain') and (review_modes or (not b and r.get('geometry_review')))):
@@ -928,6 +947,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     r.update(verdict='incorrect',card_spelling_evidence='split',
                              reason='逐字母与整词转录一致，两段分别核对及连写均与可接受拼写不符')
                 place_mark(r,mark_q,paper)
+                if bracket_edge and r.get('geometry_review') and not r.get('position_pending'):
+                    r['geometry_note']='笔迹明显偏出印刷括号，请核对本题作答位置'
                 if config.get("model"):r["read_model"]=config["model"]
                 group_results.append(r)
             return group_results

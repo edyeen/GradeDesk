@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
 interface ModalProps {
@@ -6,6 +6,7 @@ interface ModalProps {
   title: string;
   subtitle?: string;
   widthClass?: string;
+  scrollResetKey?: string;
   onClose: () => void;
   footer?: ReactNode;
   children: ReactNode;
@@ -16,10 +17,15 @@ export function Modal({
   title,
   subtitle,
   widthClass = 'max-w-2xl',
+  scrollResetKey,
   onClose,
   footer,
   children,
 }: ModalProps) {
+  const body = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scrollResetKey !== undefined && body.current) body.current.scrollTop = 0;
+  }, [scrollResetKey]);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -42,9 +48,9 @@ export function Modal({
         className={`flex max-h-[86vh] w-full ${widthClass} flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl`}
       >
         <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
-            {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+            {subtitle && <p title={subtitle} className="mt-0.5 text-xs text-slate-500 [overflow-wrap:anywhere]">{subtitle}</p>}
           </div>
           <button
             type="button"
@@ -56,7 +62,7 @@ export function Modal({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        <div ref={body} className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
 
         {footer && (
           <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-slate-50/80 px-6 py-3.5">

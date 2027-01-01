@@ -10,6 +10,7 @@ from core.auto_review import (_certain, _text as _normalized_text, review_plan, 
                              deduction_requires_review, final_locations_disagree)
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
+from core.partial_credit import hold_for_score
 from core.review_position import hold_disputed_readings, hold_final_position
 from core.spending import SpendingStop
 from core.model_response import request_failure_reason
@@ -119,7 +120,7 @@ def compact(row, *, default_model=None):
           'read_box','review_read_box','ink_bbox','answer_bbox','final_answer_bbox','source_answer_bbox','source_location_conflict',
           'final_source_conflict','inserted_text','single_choice',
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
-          'spelling_checked','card_spelling_evidence','score_ratio','revision','literal_chars','possible_reading','fallback_model')
+          'spelling_checked','card_spelling_evidence','score_ratio','partial_score_hold','revision','literal_chars','possible_reading','fallback_model')
     out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
     if row.get('verdict')=='partial':
         from core.engine import has_grammar_evidence
@@ -411,6 +412,7 @@ def _merge_answers(first,new,q,*,recovery,review_model,initial_model,precise):
     r=deepcopy(first)
     if not new:return r,'missing'
     if new.get('model_request_failed'):return r,'missing'
+    if pending:=hold_for_score(q,r,new,recovery):return pending,'uncertain'
     def hold(reason,state='uncertain'):
         r.update(verdict='needs_review',reviewed=False,reason=reason)
         r.pop('auto_approved',None)
@@ -550,7 +552,7 @@ def pending_ties(run,questions,breaker):
     held=locked_choice_conflicts(run,questions)
     return {r['id']:'arbiter' for r in run['results'] if r['id'] not in completed|held
             and not byid.get(r['id'],{}).get('omr_boxes')
-            and not r.get('comparison_hold')
+            and not r.get('comparison_hold') and not r.get('partial_score_hold')
             and review_issue(r) and not any(r.get(k) for k in ('tf_status','revision_expert','glyph_expert','reviewed','teacher_verdict','manual_mark'))
             and valid_box(byid.get(r['id'],{}).get('write_box'))
             and audits.get(r['id'],{}).get('state') in ('conflict','uncertain')
@@ -578,6 +580,7 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
 
 def _reconcile_answers(current,first,second,third,q,*,arbiter_model,initial_model):
     if not third or third.get('model_request_failed'):return current,'missing'
+    if pending:=hold_for_score(q,current,first,second,third):return pending,'uncertain'
     if _unsupported_grammar_half(q,third):return current,'uncertain'
     if third.get('source_location_conflict') or third.get('final_source_conflict'):
         return current,'uncertain'

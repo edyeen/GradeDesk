@@ -198,6 +198,8 @@ def adjacent_printed_word_issue(q, raw, keys, case_sensitive):
 
 def spelling_spec(q):
     """Decide from the grading task, not just from a short reference answer."""
+    if q.get('_grading_preset')=='语文 v1.2':
+        return None
     if not q.get('confirmed') or q.get('needs_context') or choice_key(q):
         return None
     kind=q.get('type','')

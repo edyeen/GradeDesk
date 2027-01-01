@@ -251,6 +251,16 @@ def check_response(record):
         raise ValueError(f'模型未正常完成（finish_reason={reason}），结果不用于批改；请查看调用记录。')
 
 
+def unfinished_grade_reason(text):
+    """合法 JSON 也可能只有开场词。保留有内容的短理由，例如“漏项”“未答”。"""
+    if not isinstance(text, str):
+        return True
+    value = re.sub(r'\s+', '', text).strip('。.…：:，,；;“”「」')
+    return not value or bool(re.fullmatch(
+        r'(?:学生(?:的)?(?:回答|作答|答案|答复|答|填写|写|选择)|原答|该生(?:回答|作答|答案|答))'
+        r'(?:是|为|写了|了|的是|内容为)?', value))
+
+
 def request_failure_reason(stage, exc=None):
     from core.app_log import redact_text
     if isinstance(exc, TimeoutError):

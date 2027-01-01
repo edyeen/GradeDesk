@@ -11,6 +11,7 @@ import type {
   CardLayoutPreview,
   DemoPreview,
   ClassLearningSummary,
+  CorrectionPaper,
   Classroom,
   DeviceDetection,
   DraftInfo,
@@ -665,6 +666,15 @@ export const api = {
     request<ClassLearningSummary>(
       `/api/learning/classes/${classId}${studentId ? `?student_id=${encodeURIComponent(studentId)}` : ''}`,
     ),
+  exportCorrections: async (class_id: string, student_id: string, keys: string[], paper: CorrectionPaper, path: string) => {
+    if (!class_id || !student_id || !keys.length || keys.some(key => typeof key !== 'string' || !key.trim())) {
+      throw new Error('请先选择一名学生并勾选订正题目。');
+    }
+    return request<{ path: string; count: number; pages: number }>('/api/learning/corrections', {
+      method: 'POST',
+      body: JSON.stringify({ class_id, student_id, keys, paper, path }),
+    });
+  },
   exportLearningCsv: (class_id: string, path: string, student_id?: string, scope?: string) =>
     request<{ path: string }>('/api/learning/export-csv', {
       method: 'POST',

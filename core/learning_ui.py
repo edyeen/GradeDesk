@@ -310,7 +310,7 @@ class LearningWindow(tk.Toplevel):
         tags=Counter(r['error_tag'] for r in self.wrong);kinds=Counter(r['question_type'] for r in self.wrong)
         text=' · '.join(f'{tag} {tags[tag]}' for tag in ERROR_TAGS)
         partial=sum(r['reviewed'] and r['verdict']=='partial' for r in self.rows)
-        if partial:text+=f' · 书写规范半对 {partial} 题'
+        if partial:text+=f' · 半对 {partial} 题'
         self.summary.set(text+'\n题型  '+(' · '.join(f'{k} {n}' for k,n in kinds.most_common()) or '暂无错题')+
                          '\n错因率按已审核题次计算，相对首份降幅在首份错因率为零时留空。')
         self.populate_profile(c,s)
