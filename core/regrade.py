@@ -6,7 +6,10 @@ from core.layout import place_mark, review_issue, row_incomplete_review_reason
 from core.marks import DECIDED, paper_mark_inputs
 
 
-def _clean_transcription(value) -> str:
+def _clean_transcription(value, question=None) -> str:
+    from core.math_grading import is_math, transcription_key
+    if is_math(question):
+        return transcription_key(value)
     return ' '.join(unicodedata.normalize('NFKC', str(value or '')).split())
 
 
@@ -27,6 +30,14 @@ def _valid_for_region(saved_row, version_key, question):
     if version_key in saved_row:
         return int(saved_row.get(version_key, 0)) == q_ver
     return not saved_row.get('region_stale')
+
+
+def math_audit_exclusions(old, questions):
+    """与合并阶段使用相同的保护条件，不付费重读会被教师判定覆盖的末行。"""
+    by_id = {q['id']: q for q in questions}
+    return frozenset(r['id'] for r in old.get('results', ()) if r.get('id') in by_id
+                     and hand_checked(r) and r.get('verdict') in DECIDED
+                     and _valid_for_region(r, 'verdict_region_version', by_id[r['id']]))
 
 
 def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None, questions=()):
@@ -85,6 +96,13 @@ def reshape_mark_for_verdict(row, old_verdict, question, paper, *, run=None, que
             hw, hh = max((b[2] - b[0]) / 2, 0.0125), max((b[3] - b[1]) / 2, 0.009)
         row['mark_box'] = [max(0.003, cx - hw), max(0.003, cy - hh), min(0.997, cx + hw), min(0.997, cy + hh)]
     row.pop('corner_target', None)
+    # 应用题由待核/错圈改成勾时，旧圈的中心恰好是算式。与首次落笔共用纸面避让。
+    if (mark_q.get('layout_source') == 'math_problem' and has_ink and not short
+            and not valid_box(row.get('slot_box'))):
+        from core.math_problem_marks import adjust_mark
+        side = str(row.get('page', mark_q.get('page', 1)))
+        page = (run or {}).get('review_pages', {}).get(side)
+        adjust_mark(row, mark_q, paper, page, paper_ink=ink)
 
 
 def _place_teacher_mark(row, question, paper, run):
@@ -106,7 +124,7 @@ def reconcile_teacher_transcription(row, question, paper, *, run=None, model_tra
 
     q = question or {}
     raw = str(row.get('transcription') or '')
-    cleaned = _clean_transcription(raw)
+    cleaned = _clean_transcription(raw, q)
     old_verdict = row.get('verdict')
     row['teacher_transcription'] = True
     row.pop('teacher_verdict', None)
@@ -140,7 +158,7 @@ def reconcile_teacher_transcription(row, question, paper, *, run=None, model_tra
     if (not has_choice_rubric(q)
             and model_transcription is not None
             and cleaned
-            and _clean_transcription(model_transcription) == cleaned
+            and _clean_transcription(model_transcription, q) == cleaned
             and not model_is_blank
             and row.get('verdict') in DECIDED):
         row['is_blank'] = False
@@ -233,7 +251,7 @@ def resume_review_input(old, ids, grader, signatures):
         row = current.get(qid)
         # An older project may have no signature or have been partially regraded
         # with different models. Rebuild through the exact request cache then.
-        if (not row or first.get('initial_signature') != first_key or first.get('model_request_failed')
+        if (not row or row.get('math_read_conflict') or first.get('initial_signature') != first_key or first.get('model_request_failed')
                 or row.get('model_request_failed') or row.get('region_stale') or row.get('teacher_transcription')):
             return None
         state = items.get(qid, {}).get('state')
@@ -405,6 +423,9 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                         row['check_style'] = saved['check_style']
                     if saved.get('verdict') != row.get('verdict'):
                         row.pop('corner_target', None)
+    if any(r.get('math_read_conflict') for r in old['results']):
+        from core.math_reading import preserve_conflicts
+        preserve_conflicts(old['results'],[r for r in new['results'] if ids is None or r['id'] in ids])
     new['auto_review_summary']['remaining']=sum(bool(review_issue(r)) for r in new['results'])
     return new
 
@@ -423,7 +444,8 @@ def replay_spelling(run,questions,targets,paper):
     resolved=set()
     for index,row in enumerate(run['results']):
         key=row['id']
-        if key not in targets or hand_checked(row) or row.get('teacher_transcription') or not review_issue(row) or row.get('revision_expert'):
+        if (key not in targets or hand_checked(row) or row.get('teacher_transcription') or not review_issue(row)
+                or row.get('revision_expert') or row.get('math_read_conflict')):
             continue
         q=byid[key]
         spec=spelling_spec(q)
@@ -483,6 +505,7 @@ def replay_scores(run,questions,targets,paper):
         key=row['id']
         entry=items.get(key,{})
         if (key not in targets or key not in byid or hand_checked(row) or row.get('teacher_transcription') or not review_issue(row)
+            or row.get('math_read_conflict')
             or any(row.get(k) for k in ('manual_mark','tf_status','glyph_expert','revision_expert','other_choice_box'))
             or key in run.get('precision_review',{}).get('items',{}) or entry.get('recovery')
             or not entry.get('first') or not entry.get('second')):continue

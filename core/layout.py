@@ -78,6 +78,7 @@ def verdict_contradicts_reading(r):
 
 def answer_needs_review(r):
     if r.get('verdict')=='needs_review':return True
+    if r.get('math_read_conflict') and not r.get('teacher_verdict'):return True
     if verdict_contradicts_reading(r):return True
     if r.get('teacher_verdict') and r.get('reviewed'):return False
     if r.get('revision_state')=='ambiguous' and not valid_box(r.get('final_answer_bbox')):
@@ -128,12 +129,18 @@ def place_safe_mark(r,q,paper):
 
 
 def center_write_mark(r,area,paper):
-    """area 已是纸面坐标。宽答题行与窄格都用实际答题框正中心，不借用其他锚点。"""
+    """area 已是纸面坐标。普通答题框居中，整道应用题可保留已核验的留白。"""
     from math import isfinite
     if (not valid_box(area) or not isinstance(paper,(tuple,list)) or len(paper)!=2
             or not all(type(n) in (int,float) and isfinite(n) and n>0 for n in paper)):
         return False
     x,y,u,v=area
+    # 复核重开仍须经过原有的配准、复判检查。题框、纸型或判分变更后不复用。
+    if (r.get('template_mark_fallback') and r.get('math_clearance') == [area,list(paper),r['verdict']]
+            and valid_box(r.get('mark_box')) and not r.get('geometry_review') and not r.get('position_pending')):
+        l,t,a,b=r['mark_box']
+        if x<=l<a<=u and y<=t<b<=v:return True
+    r.pop('math_clearance',None)
     cx,cy=(x+u)/2,(y+v)/2
     if r['verdict'] in CHECK_VERDICTS:
         size=.94*min(6,(u-x)*paper[0],(v-y)*paper[1]/.72)
@@ -151,21 +158,30 @@ def center_write_mark(r,area,paper):
     return True
 
 
-def place_mark(r,q,paper):
+def place_mark(r,q,paper,*,page_image=None):
     """Input answer_bbox is always canonical; never add scanner translation to print."""
+    problem=q.get('layout_source')=='math_problem'
+    if problem and (r.get('manual_mark') or r.get('teacher_position')) and valid_box(r.get('mark_box')):
+        return r
     final=r.get('final_answer_bbox')
     b=final if valid_box(final) else r.get('ink_bbox') if 'ink_bbox' in r else r.get('answer_bbox')
     was_reviewed=r.get('reviewed',False)
     r['coordinate_space']='template';r['reviewed']=False
     r.pop('template_mark_fallback',None)
+    r.pop('math_clearance',None)
     r.setdefault('check_style',variant(r['id']))
+    def finish():
+        if problem and not valid_box(r.get('slot_box')) and not q.get('omr_boxes') and not choice_key(q):
+            from core.math_problem_marks import adjust_mark
+            adjust_mark(r,q,paper,page_image)
+        return r
     if r.get('revision_state') in ('replaced','ambiguous') and not valid_box(final):
         # If the answer is clearly decided (not ambiguous) and has no conflicting evidence,
         # place a safe mark inside the question box instead of forcing pointless position confirmation.
         if (r.get('revision_state')=='replaced' and r.get('verdict') in DECIDED
                 and r.get('uncertain') is False and (r.get('transcription') or '').strip()
                 and place_safe_mark(r,q,paper)):
-            return r
+            return finish()
         r.update(mark_box=None,position_pending=True,geometry_review=True,
                  geometry_note='请选择这题，再点击改写后保留的答案')
         return r
@@ -244,7 +260,7 @@ def place_mark(r,q,paper):
                  geometry_note='此题没有可用的印刷锚点，请在卷面点作答位置')
     if not was_reviewed and (r.get('geometry_review') or r.get('position_pending')) and not valid_box(final):
         place_safe_mark(r,q,paper)
-    return r
+    return finish()
 
 
 def ink_location_needs_review(r,q):
@@ -274,6 +290,8 @@ def row_incomplete_review_reason(run, r):
         return None
     if r.get('teacher_verdict'):
         return None
+    if r.get('math_read_conflict'):
+        return r['math_read_conflict']
     if r.get('model_request_failed'):
         return '模型请求未完成，请继续批改或由教师人工核对'
     qid = r.get('id')
@@ -357,6 +375,7 @@ def enforce_run_review_holds(run):
 def output_issue(r):
     if r.get('answer_stale'):return '参考答案已改，请到第2步重批此题'
     if r.get('region_stale'):return '题框已调整，待重批'
+    if r.get('math_read_conflict') and not r.get('teacher_verdict'):return '请到第4步核对数学作答与判分'
     if r.get('incomplete_review_hold'):return '独立复判未完成或存在分歧'
     if (r.get('position_pending') or r.get('geometry_review') or
             ('mark_box' in r and not valid_box(r['mark_box']))):return '位置待确认'

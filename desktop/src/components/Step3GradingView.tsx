@@ -68,9 +68,12 @@ export function Step3GradingView({
   const selectedBatchId = activeBatchId, setSelectedBatchId = setActiveBatchId;
   const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(null);
   const [gradeMode, setGradeMode] = useState<'fast' | 'precise'>('fast');
+  const [mathAudit, setMathAudit] = useState(false);
+  const checkMath = !!data?.math_work && gradeMode === 'precise' && mathAudit;
+  useEffect(() => { setMathAudit(false); }, [state.project.id]);
   // Bind the estimate to the exact post-task workspace. Saves, rescans and model edits replace it.
   const [trial, setTrial] = useState<{ workspace: WorkspaceState; sample: GradeTrial } | null>(null);
-  useEffect(() => { setTrial(null); }, [selectedBatchId, gradeMode, visible]);
+  useEffect(() => { setTrial(null); }, [selectedBatchId, gradeMode, visible, checkMath]);
 
   // Pairing drafts for active batch
   const [assignments, setAssignments] = useState<Record<string, string>>({});
@@ -96,7 +99,7 @@ export function Step3GradingView({
     (pendingClassId && !pendingClass ? '关联班级不可用，请重新选择班级或选择不关联。' : '');
   const streamDevice = scanGradeDevice(info, state);
   const streamLabel = streamDevice.startsWith('NAPS2') ? '扫描并批改' : '边扫边批';
-  useEffect(() => { setConfirmScanGrade(false); }, [visible, state.project.revision, gradeMode, scanGradeReason, streamDevice,
+  useEffect(() => { setConfirmScanGrade(false); }, [visible, state.project.revision, gradeMode, checkMath, scanGradeReason, streamDevice,
     state.devices?.scanner_exe, state.project.paper[0], state.project.paper[1]]);
   const [bookletPages, setBookletPages] = useState('');
   const {scanning, setScanning, scanMessage, stopScan, stopping} = useScanProgress();
@@ -412,6 +415,7 @@ export function Step3GradingView({
     try {
       const started = await api.startScanGrade({
         mode: gradeMode, name: pendingName, class_id: pendingClassId, confirmed: true,
+        ...(checkMath ? { math_audit: true } : {}),
       });
       if (!mounted.current) return;
       setTask(started);
@@ -474,6 +478,7 @@ export function Step3GradingView({
     try {
       const started = await api.startGradeBatch(activeBatch.id, {
         mode: gradeMode,
+        ...(checkMath ? { math_audit: true } : {}),
         submission_index: singleOnly ? selectedSubIdx : null,
       });
       if (!mounted.current) return;
@@ -720,6 +725,13 @@ export function Step3GradingView({
               </button>
             ))}
           </div>
+          {data?.math_work && gradeMode === 'precise' && (
+            <label className="inline-flex items-center gap-1 text-xs text-slate-600" title="另发应用题末行局部给初读模型核对，读数冲突交给老师确认。">
+              <input type="checkbox" checked={mathAudit} disabled={locked}
+                onChange={event => setMathAudit(event.target.checked)} />
+              核读末行（每面最多加 1 次调用）
+            </label>
+          )}
 
           <button
             type="button"
@@ -1088,6 +1100,7 @@ export function Step3GradingView({
       >
         <div className="space-y-3 break-words text-sm leading-6 text-slate-700">
           <p>{streamDevice} · 输稿器单面 · {state.project.paper.join(' × ')} mm · {data?.local_omr ? '本机涂卡' : info.mode_labels[gradeMode]}</p>
+          {checkMath && <p>已勾选核读末行，每面最多增加 1 次模型调用。</p>}
           <p>每批最多 200 面。{scanGradeHint(streamDevice)}扫描结束后核对页序并统一保存。</p>
           <p>直接新建批次「{pendingName.trim() || '自动命名'}」，
             {pendingClass ? `关联「${pendingClass.name}」` : '不关联班级'}。

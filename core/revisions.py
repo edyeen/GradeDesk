@@ -49,6 +49,8 @@ def revision_state(t):
     # Older providers sometimes describe the correction but omit its box.
     note=' '.join(t.get(k) or '' for k in ('note','reason') if isinstance(t.get(k),str))
     if '教师' in note and not re.search(r'(?:学生|原答|旧答|最终|保留)',note):return None
+    # “无划改作废内容”是模型确认没改写，不能据此清空已读到的答案和坐标。
+    note=re.sub(r'(?:未见|未发现|没有|无)(?:明显的?)?(?:划改|涂改)?(?:或|、)?作废(?:内容|痕迹|标记|部分)(?=$|[，。；,;\s])', '',note)
     if re.search(r'(?<!未)(?<!非)(?<!没有)作废|插入位置不明|补写归属不明',note):return 'ambiguous'
     note=re.sub(r'(?:未|没有|没|无)(?:被|发现|见|有)?(?:明显)?(?:划|擦|涂|修)?(?:划|擦|涂|改)[掉去除改]?', '', note)
     note=re.sub(r'\b(?:no|not|without)\s+(?:crossed|struck|erased|corrected|correction|revision)\b', '', note, flags=re.I)

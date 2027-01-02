@@ -86,6 +86,35 @@ def neighbor_owns(b,q,peers,evidence):
     return False
 
 
+def math_neighbor_owns(b, q, peers):
+    """没有实物空白底图时，仅处理读数完全落在另一个已确认小格的情况。"""
+    from core.math_grading import is_math
+    import re
+
+    def slot(item):
+        kind = item.get('type') or ''
+        box = item.get('write_box')
+        if (item.get('confirmed') and item.get('layout_confirmed') and not item.get('needs_context')
+                and not item.get('omr_boxes') and not item.get('native_multi_review')
+                and re.search(r'填空|填数|填单位|计算|口算', kind)
+                and not re.search(r'应用|解决问题|简答|解答|列式|竖式|脱式|过程', kind)
+                and valid_box(box) and box[2]-box[0] <= .30 and box[3]-box[1] <= .08):
+            return box
+
+    if not is_math(q) or not valid_box(b):
+        return False
+    own = slot(q)
+    if not own or intersects(b, own):
+        return False
+    for other in peers:
+        if other.get('page') != q.get('page') or other.get('id') == q.get('id'):
+            continue
+        peer = slot(other)
+        if peer and not intersects(own, peer) and fraction(b, peer) >= .95:
+            return True
+    return False
+
+
 def focused_window(q,b,peers,evidence,*,keep_rewrite_margin=False):
     """Cap the routine crop at the midpoint between neighboring answer rows."""
     slot=anchor(q)

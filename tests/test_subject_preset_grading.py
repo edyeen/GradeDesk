@@ -27,6 +27,33 @@ def item(key='q',**kw):
 
 
 class SubjectPresetTests(unittest.TestCase):
+    def test_math_upgrade_preserves_custom_11_and_previous_recheck_rules(self):
+        old=next(p for p in LEGACY_PRESETS if title(p)=='数学 v1.1')
+        custom=dict(old,rule='按老师保存的等价式要求核对')
+        prefs=dict(default_subject=title(old),subject_packs=[custom])
+        with tempfile.TemporaryDirectory() as folder:
+            session=WorkspaceSession(folder)
+            path=Path(session.local_preferences.path)
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(json.dumps(prefs),encoding='utf8')
+            self.assertEqual(session._new_with_subject()['subject_pack'],custom)
+            self.assertFalse(is_preset(session._new_with_subject(),'数学','1.1'))
+            current=session.select_subject('数学 v1.2')
+            self.assertEqual(current['current_rule'],project('数学')['subject_pack']['rule'])
+            self.assertEqual(session.select_subject(title(custom))['current_rule'],custom['rule'])
+        legacy={'subject_pack':old.copy()}
+        self.assertEqual(_criteria(item(),{},legacy).count(old['rule']),1)
+        self.assertNotIn(old['rule'],_criteria(item(),{},{'subject_pack':custom}))
+        self.assertNotIn('数学 v1.2',_criteria(item(),{},legacy))
+
+    def test_math_pack_imported_before_upgrade_remains_available(self):
+        pack=project('数学')['subject_pack']
+        prefs={'subject_packs':[pack.copy()]}
+        packs=available_packs(prefs)
+        self.assertEqual(packs['数学 v1.2'],pack)
+        self.assertEqual(sum(key=='数学 v1.2' for key in packs),1)
+        self.assertTrue(is_preset({'subject_pack':packs['数学 v1.2']},'数学','1.2'))
+
     def test_independent_snapshot_and_legacy_default(self):
         self.assertEqual(len({title(p) for p in BUILTINS}),len(BUILTINS))
         for pack in BUILTINS:self.assertEqual(validate(pack),pack)

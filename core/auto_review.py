@@ -7,6 +7,7 @@ from core.choices import has_choice_rubric,single_letter,choice_letters
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
 from core.partial_credit import hold_for_score
+from core.math_grading import is_math, transcription_key
 from core.review_position import hold_disputed_readings
 from core.spelling import spelling_spec
 from core.spending import SpendingStop
@@ -78,6 +79,7 @@ def _text(r,q=None):
     import re
     if re.fullmatch(r'[①-⑳㉑-㉟㊱-㊿\s]+',raw):return ''.join(raw.split())
     if q and has_choice_rubric(q):return single_letter(raw) or raw.strip().casefold()
+    if is_math(q):return transcription_key(raw)
     norm=' '.join(unicodedata.normalize('NFKC',raw).split())
     spec=spelling_spec(q) if q else None
     if spec and spec[0]:
@@ -357,8 +359,9 @@ def _grade_run(config,questions,templates,submission,paper,record,progress,*,rev
             from core.spending import init_request_runtime
             init_request_runtime(config)
             config={**config,'_tf_reviewer':reviewer}
-        return recheck_completed(config,resume_initial,planned,templates,submission,paper,record,progress,
+        result=recheck_completed(config,resume_initial,planned,templates,submission,paper,record,progress,
                                  prepared=prepared,reviewer=reviewer,scope=scope,evidence_cache={})
+        return _check_math(config,result,planned,prepared,record,progress,paper)
     if config.get('_parallel_grade_groups') and len(prepared)>1:
         # Page workers never join the group/expert pools from within those
         # pools. A completed page can immediately start its expert requests.
@@ -416,6 +419,54 @@ def _combine_page_runs(runs,questions):
 
 
 def _grade_prepared_sheet(config,planned,templates,submission,paper,record,progress,prepared,reviewer,scope,only_ids):
+    result=_grade_prepared_core(config,planned,templates,submission,paper,record,progress,
+                                prepared,reviewer,scope,only_ids)
+    return _check_math(config,result,planned,prepared,record,progress,paper)
+
+
+def _check_math(config,result,planned,prepared,record,progress,paper):
+    if any(q.get('_grading_preset')=='数学 v1.2' for q in planned):
+        from core.math_check import written_issue
+        from core.math_reading import audit_results,preserve_conflicts,hold
+        preserve_conflicts(result.get('original_results',()),result['results'])
+        audit_results(config,result,planned,prepared,record,progress)
+        by_id={q['id']:q for q in planned}
+        images={}
+        for row in result['results']:
+            if note:=written_issue(by_id.get(row['id'],{}),row):
+                hold(row,note)
+            elif (row.get('math_read_verified') and row.get('verdict')=='incorrect'
+                  and not review_issue(row) and config.get('_math_audit') is True
+                  and config.get('_grading_mode')=='precise'):
+                _refresh_math_circle(row,by_id.get(row['id'],{}),result,paper,images)
+        if 'auto_review_summary' in result:
+            result['auto_review_summary']['remaining']=sum(bool(review_issue(row)) for row in result['results'])
+    return result
+
+
+def _refresh_math_circle(row,q,run,paper,images):
+    """初判落笔早于独立核读。仅用核实后的证据细化自动错圈，保持纸面坐标。"""
+    from core.choices import choice_key
+    from core.geometry import decode
+    from core.marks import paper_mark_inputs
+    from core.math_problem_marks import adjust_mark
+    if (q.get('_grading_preset')!='数学 v1.2' or q.get('layout_source')!='math_problem'
+            or q.get('omr_boxes') or choice_key(q) or valid_box(row.get('slot_box'))
+            or not valid_box(row.get('mark_box')) or any(row.get(k) for k in
+                ('teacher_verdict','teacher_transcription','teacher_position','manual_mark',
+                 'revision_state','math_read_conflict','template_mark_fallback'))):
+        return
+    side=str(q['page'])
+    page=run.get('review_pages',{}).get(side)
+    if page is None:
+        return
+    if side not in images:
+        images[side]=decode(page) if isinstance(page,dict) else page
+    mark,ink=paper_mark_inputs(row,q,run)
+    adjust_mark(row,mark,paper,images[side],paper_ink=ink)
+
+
+def _grade_prepared_core(config,planned,templates,submission,paper,record,progress,prepared,reviewer,scope,only_ids):
     from core.pipeline import grade_template
     logs=[]
     def first_log(rec):

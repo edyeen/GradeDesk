@@ -363,7 +363,7 @@ ROUTING_PRESETS: tuple[dict, ...] = (
     {
         'id': 'single_direct',
         'name': '单模型极简直通（省费用 / 本地适用）',
-        'description': '全程仅用主模型单轮直通完成，不发起额外独立复读或仲裁调用，存疑题直接交教师快刷。',
+        'description': '只用主模型，不自动交叉复判或仲裁。数学精批可另选核读末行，每面最多增加一次调用。',
     },
     {
         'id': 'custom_stages',

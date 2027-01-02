@@ -98,6 +98,8 @@ def adjudicate(row,q,reply,paper):
         or row.get('final_source_conflict') or row.get('is_blank') or row.get('rejected_read')
         or row.get('crop_suspect') or row.get('revision_expert')=='ambiguous'
         or not q.get('confirmed') or q.get('needs_context')):return False
+    from core.math_grading import missing_steps
+    if missing_steps(q,dict(transcription=answer),reply):return False
     if has_choice_rubric(q):
         letter=answer.strip().upper()
         if (letter not in choice_letters(q) or row.get('revision_state')

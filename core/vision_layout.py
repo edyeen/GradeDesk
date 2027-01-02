@@ -194,7 +194,27 @@ def reconcile(questions,work,record,progress,pages=(),*,refresh_auto=False):
     return '；'.join(summary)
 
 
-def primary_layout(qs,pages,work,progress,teacher=False,samples=None):
+def primary_layout(qs,pages,work,progress,teacher=False,samples=None,*,math_work=False):
+    if math_work and not teacher:
+        from core.math_grid import native_pages
+        pages=native_pages(pages)
+    result,report,summary=_primary_layout(qs,pages,work,progress,teacher,samples)
+    if math_work:
+        from core.math_layout import refine
+        from core.math_check import flag_discrepancies
+        conflicts=flag_discrepancies(result)
+        if conflicts:
+            summary='；'.join(filter(None,[summary,f'{conflicts} 道题的答案与验算或评分规则不一致，请核对']))
+        if refine(result,qs,pages):
+            for row in report:
+                items=[q for q in result if q.get('page')==row.get('page')]
+                row['local']=sum(reliable_question(q) for q in items)
+                if 'max_direct' in row:
+                    row['max_direct']=sum(q.get('layout_source')=='qwen4_direct' for q in items)
+    return result,report,summary
+
+
+def _primary_layout(qs,pages,work,progress,teacher=False,samples=None):
     from core.auto_layout import auto_layout
     from core.teacher_layout import prepare_page
     import copy

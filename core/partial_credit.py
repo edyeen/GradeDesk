@@ -58,6 +58,10 @@ def blocks_partial_award(text, half, *, reference, explicit_only=False):
 
 _NUM = r'\d{1,4}(?:\.\d{1,4})?'
 _POINT = r'分(?!钟|之|米|贝|秒|析|数|\d)'
+_HALF_POINT = re.compile(rf'(?<!1)半(?={_POINT})')
+_DEDUCTION = re.compile(rf'(?P<sum>共|总计|合计|一共|本题)?扣(?:除)?(?P<n>{_NUM}){_POINT}(?=$|[。,;])')
+_SINGLE_ERROR = re.compile(rf'(?:^|[。,;])(?:(?:只有|仅有|仅|只)[^。,;]{{0,14}}(?:错误|有误|错|漏写|缺失)'
+                           rf'|(?:只|仅)?(?:漏写|未写|缺少|缺)(?:单位|答句|算式)|满分{_NUM}分),$')
 _TOTAL = re.compile(rf'(?:满分|总分|本题共|(?:^|[。,;(])共)(?:为|是|:)?({_NUM})(?:{_POINT}|(?=$|[。,;)]))')
 _SERIES = re.compile(rf'(?:依次|分别)(?:为|是|计|占|:)?((?:{_NUM}分?[、,]){{1,15}}{_NUM}){_POINT}')
 _WEIGHT = re.compile(rf'(?<![\d./⁄时])({_NUM}){_POINT}(?=$|[、,。;)])')
@@ -132,24 +136,81 @@ def _wrong_ratio(ratio):
     return total <= 0 or Decimal(value[1]) * 2 != total
 
 
+_CREDIT = r'(?:部分分(?:数)?|过程分|步骤分|部分得分)'
+_STEP = r'(?:列式|算式|过程|步骤|计算|结果|答案|答句|单位|第\d+问)'
+_PAIR = (rf'(?:(?<!\d)2(?:个)?(?:小问|问|项|步|部分|评分点)|'
+         rf'(?<![与和、及]){_STEP}[与和、及]{_STEP})')
+
+
+def _unclear_problem_credit(rule, verified, totals):
+    """通用判分兼容“给部分分”，数学应用题还要从本题细则核实比例。"""
+    from core.engine import _ZH_AWARD
+    points = [Decimal(n) for n in re.findall(rf'{_CREDIT}[(为按即占:]?({_NUM}){_POINT}', rule)]
+    half_point = re.search(rf'{_ZH_AWARD}0\.5{_POINT}', rule)
+    if half_point and totals and totals != {1}:
+        return True
+    if points:
+        return len(totals) != 1 or any(n <= 0 or n * 2 not in totals for n in points)
+    if half_point or re.search(rf'半对|1半{_POINT}', rule):
+        return False
+    if re.search(rf'(?:{_CREDIT}[(为按即占:]?|{_PAIR}各占)(?:总分的?|满分的?)?'
+                 r'(?:1半|50%|1[/⁄]2)(?![\d./])', rule):
+        return False
+    if re.search(_PAIR + r'(?:等权|分值相同|分值相等|各占相同比例)', rule):
+        return False
+    if ratio := _RATIO_LIST.search(rule):
+        weights = [Decimal(n) for n in re.findall(_NUM, ratio[1])]
+        return not (len(weights) == 2 and weights[0] == weights[1] > 0)
+
+    pair = re.search(rf'{_PAIR}各(?:占|得|计)?({_NUM}){_POINT}', rule)
+    steps = re.findall(rf'{_STEP}(?:正确)?(?:占|得|计|:)?({_NUM}){_POINT}', rule)
+    if pair:
+        steps = [pair[1], pair[1]]
+    elif series := _SERIES.search(rule):
+        steps = re.findall(_NUM, series[1])
+    weights = list(map(Decimal, steps))
+    total = sum(weights)
+    if not weights or min(weights) <= 0 or (totals and totals != {total}):
+        return True
+    # 两项等权可直接核实；多项须同时有实得一半的证据和对应的评分点。
+    if len(weights) == 2 and weights[0] == weights[1]:
+        return False
+    return not (verified and total / 2 in weights)
+
+
 def half_problem(q, score):
     """核对模型的分值证据与教师授权，返回需要人工复核的理由。"""
     if not score or score.get('verdict') != 'partial':
         return ''
     reason = _text(score.get('reason'))
     rule = _text(teacher_rubric(q))
+    from core.math_grading import is_math, is_v12_problem
+    problem = is_v12_problem(q)
+    if problem:
+        # _text 已将“一半分值”转为“1半分值”。只将绝对分值“半分”按 0.5 分核算。
+        rule = _HALF_POINT.sub('0.5', rule)
+        reason = _HALF_POINT.sub('0.5', reason)
     unequal, inferred = _weights(rule, reason)
     unequal = unequal or bool(_UNEQUAL.search(rule) or _UNEQUAL.search(reason))
-    totals = {Decimal(n) for n in _TOTAL.findall(rule)}
-    if not totals and inferred is not None:
-        totals.add(inferred)
+    # 不能用模型自报的满分和得分率互相证明。
+    rule_totals = {Decimal(n) for n in _TOTAL.findall(rule)}
+    if not rule_totals and inferred is not None:
+        rule_totals.add(inferred)
     reported_totals = {Decimal(n) for n in _TOTAL.findall(reason)}
-    conflict = bool(totals and reported_totals and totals.isdisjoint(reported_totals))
-    totals = totals or reported_totals
+    conflict = bool(rule_totals and reported_totals and rule_totals.isdisjoint(reported_totals))
+    totals = rule_totals or reported_totals
 
     ratio = score.get('score_ratio')
     if _wrong_ratio(ratio):
         return f'模型给出得分比例 {ratio}，不能直接记半对，请教师核对。'
+    math_task = is_math(q)
+    if math_task and len(totals) == 1:
+        # 只核对明确的总扣分，或说明仅有一处错误时给出的唯一扣分。不能自行累加分步扣分。
+        deductions = list(_DEDUCTION.finditer(reason))
+        for deduction in deductions:
+            if deduction['sum'] or (len(deductions) == 1 and _SINGLE_ERROR.search(reason[:deduction.start()])):
+                if Decimal(deduction['n']) * 2 != next(iter(totals)):
+                    return '模型说明的扣分与半对不一致，请教师核对。'
     # 合计优先于各小项，不能把两个各得 1 分当成两次总得分。
     # 只复述“得 2 分判半对”没有说明这份作答实际得了几分。
     awards = [m for m in _EARNED.finditer(reason)
@@ -158,10 +219,14 @@ def half_problem(q, score):
     final = [m for m in awards if m['label'].startswith(('合计', '总', '最终', '本题', '共得', '实得', '实际'))]
     verified = False
     for match in final or awards:
-        # “通分后，得 1/4”是计算结果，不能据此否决教师对步骤的给分。
-        if (not unequal and match['label'].strip('。,;(') in ('得', '合计', '总计')
-                and (match['total'] or match['percent']) and '分' not in match[0]):
-            continue
+        if (match['total'] or match['percent']) and '分' not in match[0]:
+            # “通分后，得1/2”既不能否决步骤分，也不能证明不等权的题恰得一半。
+            label = match['label'].strip('。,;(')
+            if (not unequal or math_task) and label in ('得', '合计', '总计'):
+                continue
+            if math_task and label == '学生得' and (unequal or re.match(
+                    r'[,;。](?:而|但)?正确(?:结果|答案)', reason[match.end():])):
+                continue
         if conflict:
             return '模型给出的满分与本题评分规则不一致，请教师核对。'
         earned = Decimal(match['earned'])
@@ -187,6 +252,8 @@ def half_problem(q, score):
     from core.engine import allows_partial
     if not allows_partial(q, spelling_vote=score):
         return '本题评分规则未允许半对，请教师核对。'
+    if problem and _unclear_problem_credit(rule, verified, rule_totals):
+        return '本题评分细则无法确认部分分恰好占总分一半，请教师核对。'
     return ''
 
 

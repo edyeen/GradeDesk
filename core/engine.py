@@ -172,6 +172,12 @@ def pdf_pages(data,name):
   from core.pdf_reference import extract_fields
   fields=extract_fields(pg)
   result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pdf_page_bytes(pg,raster=pix)).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
+  if fields:
+   from core.math_grid import extract_grid
+   from core.math_judgments import measure
+   measure(pg, fields)
+   grid=extract_grid(pg,fields)
+   if grid:result[-1]['native_math_grid']=grid
  return result
 
 def _open_image_bytes(data, path):
@@ -413,6 +419,11 @@ def allows_partial(q, *, spelling_vote=None):
   if spec:=spelling_spec(q):
    return spelling_verdict(q,spelling_vote,spec,isolated=True)['verdict']=='partial'
  rubric, answer = (_scoring_text(q, field) for field in ('rubric', 'answer'))
+ from core.math_grading import is_math
+ if is_math(q):
+  # “未写单位给半对”的否定只修饰作答，不去掉任何对给分本身的否定。
+  rubric=re.sub(r'未写(?:出)?(?:单位|答句|算式|列式|竖式)(?=(?:时|者)?(?:给|判|计)(?:为)?半[对分])',
+                '缺项',rubric.replace(' ',''))
  if _blocks_partial(rubric,answer):
   return False
  # Older projects store the explicit conditional grammar rule beside the key.
@@ -445,11 +456,27 @@ def has_grammar_evidence(reading,score):
  quote=error.strip()
  return quote in text and bool(re.search(r'(?<![A-Za-z])'+re.escape(quote)+r'(?![A-Za-z])',text))
 
+def grading_fields(reading,score):
+ """文字判分只能补充判分依据，不能改写读图证据、落点或教师状态。"""
+ fields=('id','verdict','reason','suggested_answer','score_ratio','meaning_correct','grammar_error',
+         'model_request_failed','fallback_model')
+ result={k:score[k] for k in fields if k in score}
+ if ('transcription' in score and score['transcription']!=reading.get('transcription')
+     or 'is_blank' in score and score['is_blank']!=reading.get('is_blank',False)):
+  result.update(verdict='needs_review',reason='文字判分与原始转录不一致，请核对作答。')
+  result.pop('score_ratio',None)
+ return result
+
 def apply_rubric(q,reading,score):
  """先检查半对的分值依据和本题授权，再核对英语语法证据。"""
  verdict=score['verdict']
  if verdict not in DECIDED:
   return score
+ from core.math_grading import missing_steps
+ if missing_steps(q,reading,score):
+  pending=dict(score,verdict='needs_review',reason='题目要求列式，判分理由却指明未列式，请核对原卷。')
+  pending.pop('score_ratio',None)
+  return pending
  if verdict=='partial':
   from core.partial_credit import hold_for_score
   if pending:=hold_for_score(q,score):return pending
@@ -491,7 +518,8 @@ def grade(config,questions,pages,record_callback=lambda r:None):
    from core.dual_review import shared_reviewer
    text_cfg=shared_reviewer(config,config['_text_grader'])
   raw,rec=call_model(text_cfg,grading_prompt(GRADE_PROMPT,questions,data),[]);rec['stage']='grading';record_callback(rec)
-  verdicts.update((v['id'],v) for v in validate_items(parse_json(raw,rec),[x['id'] for x in data],True))
+  verdicts.update((v['id'],grading_fields(by_read[v['id']],v))
+                  for v in validate_items(parse_json(raw,rec),[x['id'] for x in data],True))
  results=[]
  for q in questions:
   t=by_read[q['id']];v=apply_rubric(q,t,verdicts[q['id']])

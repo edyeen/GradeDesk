@@ -422,9 +422,11 @@ def restore_saved_safe_marks(run,questions,templates,paper):
 
 def repair_saved_review(project):
     from core.layout import seed_layout
-    byid={q['id']:q for q in project['questions']}
-    for q in byid.values():normalize_question(q)
+    from core.math_grading import math_questions
+    for q in project['questions']:normalize_question(q)
     seed_layout(project['questions'])
+    scoring=math_questions(project,project['questions'])
+    byid={q['id']:q for q in scoring}
     paper=project.get('settings',{}).get('paper',[195,270])
     fixed=styles=0
     from core.auto_review import clear_deduction
@@ -469,7 +471,7 @@ def repair_saved_review(project):
             if reconcile_saved_precision(r,q,entry,precs.get(r['id']),run=run):fixed+=1
         fixed+=restore_saved_empty_answers(run,project['questions'],project.get('blank',[]),paper)
         fixed+=restore_saved_rewrite_locations(run,project['questions'],project.get('blank',[]),paper)
-        fixed+=restore_saved_safe_marks(run,project['questions'],project.get('blank',[]),paper)
+        fixed+=restore_saved_safe_marks(run,scoring,project.get('blank',[]),paper)
         from core.layout import place_mark
         for r in run.get('results',[]):
             q=byid.get(r['id'],{})

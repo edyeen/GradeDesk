@@ -207,7 +207,7 @@ def summary_box(corner,bounds,row=0):
     return fitz.Rect(x,top,x+width,top+63)
 
 
-def summary_positions(c, corner, count, avoid):
+def summary_positions(c, corner, count, avoid, *, compact=()):
     """卷头有文字时在同侧找连续留白。多班汇总一起移动，保持顺序及原卷大小。"""
     cards=[summary_box(corner,c.bounds,i) for i in range(count)]
     if not cards or c.frame.y0>0:
@@ -218,21 +218,41 @@ def summary_positions(c, corner, count, avoid):
         positions=[r+(0,dy,0,dy) for r in cards]
         if all(c.open(r,avoid) for r in positions):
             return positions
+    if compact:
+        # 整题框之前常有教师的方法框。同侧收窄至实际文字宽度，保留原卷大小。
+        required=0
+        for stats in compact[:count]:
+            title,average,progress,bands=_summary_labels(stats)
+            required=max(required,c.font.text_length(title,10),c.font.text_length(average,9),
+                         c.font.text_length(progress,8),*(4*c.font.text_length(s,8) for s in bands))
+        width=required+14
+        if width<cards[0].width:
+            inset=cards[0].width-width
+            shift=(inset,0,0,0) if corner=='right' else (0,0,-inset,0)
+            narrow=[r+shift for r in cards]
+            if all(c.fits(r,avoid) for r in narrow):
+                return narrow
     return cards
 
 
-def summary_card(c,r,stats,color):
+def _summary_labels(stats):
     title=stats.get('name','全部批次')
     title='全卷汇总' if title=='全部批次' else title+'汇总'
-    while c.font.text_length(title,10)>r.width-12:title=title[:-2]+'…'
-    c.text(r.x0+3,r.y0+9,title,10,color)
     n=stats.get('max_score',len(stats['items']))
     avg='—' if stats['average'] is None else f'{stats["average"]:.2f}/{n:g}'
-    c.text(r.x0+3,r.y0+20,f'平均正确率 {percentage(stats["mean_rate"])}    平均分 {avg}',9,color)
-    c.text(r.x0+3,r.y0+30,f'整卷已审核 {stats["complete"]}/{stats["papers"]} 人    正确率分段（半对计 ½ 题）',8,color)
-    for i,(key,count) in enumerate(stats['bands']):
-        c.text(r.x0+3+(i%4)*(r.width-12)/4,r.y0+41+(i//4)*9,
-               f'{band_name(key)}: {count}',8,color)
+    return (title, f'平均正确率 {percentage(stats["mean_rate"])}    平均分 {avg}',
+            f'整卷已审核 {stats["complete"]}/{stats["papers"]} 人    正确率分段（半对计 ½ 题）',
+            [f'{band_name(key)}: {count}' for key,count in stats['bands']])
+
+
+def summary_card(c,r,stats,color):
+    title,average,progress,bands=_summary_labels(stats)
+    while c.font.text_length(title,10)>r.width-12:title=title[:-2]+'…'
+    c.text(r.x0+3,r.y0+9,title,10,color)
+    c.text(r.x0+3,r.y0+20,average,9,color)
+    c.text(r.x0+3,r.y0+30,progress,8,color)
+    for i,band in enumerate(bands):
+        c.text(r.x0+3+(i%4)*(r.width-12)/4,r.y0+41+(i//4)*9,band,8,color)
     c.reserved.append(r)
 
 
@@ -330,6 +350,99 @@ def place_answer(c,text,box,q,color,avoid=()):
     return False
 
 
+def _math_lines(text,font,size,width):
+    """中文列式不依赖空格断行。小数、分数和连续数字保持完整。"""
+    lines=[]
+    while text:
+        end=stop=0
+        length=0
+        for token in re.finditer(r'\d+(?:[./]\d+)*|.',text):
+            length+=font.text_length(token[0],size)
+            if length>width:break
+            end=token.end()
+            if token[0] in '；。，; =）)' and length>=width*.60:
+                stop=end
+        else:
+            lines.append(text)
+            break
+        end=stop or end
+        if not end:return []
+        lines.append(text[:end].rstrip())
+        text=text[end:].lstrip()
+    return lines
+
+
+def _problem_space(c,slot,w,h,avoid):
+    """在整题区域按约 2 pt 步长找最少遮墨的位置，留白相同时优先题目右下方。"""
+    if slot.width<w or slot.height<h:return None
+    def positions(start,end,ideal):
+        values=np.linspace(start,end,int(np.ceil((end-start)/2))+1)
+        return values[np.argsort(abs(values-ideal))]
+    x=positions(slot.x0,slot.x1-w,slot.x1-w-14)
+    y=positions(slot.y0,slot.y1-h,slot.y0+.70*slot.height-h/2)
+    height,width=c.mask.shape
+    f=c.frame
+    xx=(x-f.x0)*width/f.width
+    yy=(y-f.y0)*height/f.height
+    x0=xx.astype(int)
+    x1=np.minimum(width,np.ceil(xx+w*width/f.width).astype(int))
+    y0=yy.astype(int)[:,None]
+    y1=np.minimum(height,np.ceil(yy+h*height/f.height).astype(int))[:,None]
+    k=c.integral
+    ink=k[y1,x1]-k[y0,x1]-k[y1,x0]+k[y0,x0]
+    blocked=np.iinfo(ink.dtype).max
+    for rect in avoid:
+        ink[np.ix_((y<rect.y1)&(y+h>rect.y0),(x<rect.x1)&(x+w>rect.x0))]=blocked
+    i,j=np.unravel_index(ink.argmin(),ink.shape)
+    if ink[i,j]==blocked:return None
+    return int(ink[i,j]),float(x[j]),float(y[i])
+
+
+def place_problem(c,box,answer,rate,answer_color,rate_color,numbers):
+    """应用题框含题干和示范步骤，答案与正确率共用一处留白，避免落入相邻方法框。"""
+    slot=box & c.bounds & c.frame
+    if slot.is_empty:return False
+    avoid=[r for r in (*numbers,*c.reserved) if slot.intersects(r)]
+    best=None
+    for size in (10,9,8,7,6):
+        if size<7 and best:break
+        # 数学减号等字符可能使用更高的后备字形。
+        pitch=size*max(1.5,c.font.ascender-c.font.descender)+1
+        rate_size=min(size,9)
+        rw=c.font.text_length(rate,rate_size) if rate else 0
+        seen=set()
+        for fraction in ((1,.8,.65,.52,.42,.33,.25) if answer else (1,)):
+            width=slot.width*fraction-4
+            lines=_math_lines(answer,c.font,size,width) if answer else []
+            if answer and not lines:continue
+            lengths=[c.font.text_length(s,size) for s in lines]
+            # 同行排不下时允许正确率另起一行，答案不截短。
+            for inline in ((True,False) if answer and rate else (False,)):
+                w=max([rw,*lengths]+([lengths[-1]+8+rw] if inline else []))+4
+                h=(len(lines)+int(bool(rate) and not inline))*pitch+2
+                if (w,h) in seen:continue
+                seen.add((w,h))
+                pos=_problem_space(c,slot,w,h,avoid)
+                if not pos:continue
+                ink,x,y=pos
+                if best is None or ink<best[0]:
+                    best=(ink,x,y,w,h,lines,size,pitch,rw,rate_size)
+                if not ink:break
+            if best and not best[0]:break
+        if best and not best[0]:break
+    if not best:return False
+    _,x,y,w,h,lines,size,pitch,rw,rate_size=best
+    for i,line in enumerate(lines):
+        top=y+1+i*pitch
+        r=fitz.Rect(x+1,top,x+3+c.font.text_length(line,size),top+pitch)
+        c.annotation(r,x+2,top+size*c.font.ascender,line,size,answer_color)
+    if rate:
+        top=y+h-1-pitch
+        r=fitz.Rect(x+w-rw-3,top,x+w-1,top+pitch)
+        c.annotation(r,r.x0+1,top+rate_size*c.font.ascender,rate,rate_size,rate_color)
+    return True
+
+
 def fill_card_answer(c,q,solution,color):
     import re
     boxes=q.get('omr_boxes') or []
@@ -373,6 +486,11 @@ def item_name(q):
     return label+(' · '+slot if slot else '')
 
 
+def _rate_label(item):
+    if item['rate'] is None:return '待统计'
+    return percentage(item['rate'])+('*' if item['pending'] else '')
+
+
 def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
     if not templates:raise ValueError('当前项目没有试题底图。')
     answer_color,rate_color,summary_color=rgb(opts.answer_color),rgb(opts.rate_color),rgb(opts.summary_color)
@@ -402,6 +520,8 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                      for i in stats['items'] if i['question']['page']==side]
             slots={i['ordinal']:report_slot(c,i['question']) for i in samples}
             numbers=[c.rect(i['question']['number_bbox']) for i in samples if valid_box(i['question'].get('number_bbox'))]
+            problems={i['ordinal'] for i in samples if i['question'].get('layout_source')=='math_problem'
+                      and not i['question'].get('omr_boxes')}
             if opts.summary and side==1:
                 max_rows=max(1,int(h*.26)//68)
                 avoid=numbers+[r for r in slots.values() if r]
@@ -413,20 +533,32 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                         avoid.extend(c.rect(b) for b in q['option_boxes'].values() if valid_box(b))
                 for corner in ('left','right'):
                     groups=summaries.get(corner,[])
-                    positions=summary_positions(c,corner,min(len(groups),max_rows),avoid)
+                    positions=summary_positions(c,corner,min(len(groups),max_rows),avoid,
+                                                compact=groups if problems else ())
                     for pos,group in zip(positions,groups):
                         summary_card(c,pos,group,summary_color)
                     extra[corner]=groups[max_rows:]
             left={}
+            solved=set()
             # Reserve answers before rates so a percentage never displaces a solution.
             for kind,enabled in (('answer',opts.answers),('rate',opts.rates)):
                 if not enabled:continue
                 for i in samples:
                     q=i['question']; key=i['ordinal']; box=slots[key]
+                    if key in solved:continue
                     target=box or anchor(c,q,('number_bbox','prompt_bbox'))
                     exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
+                    eligible=kind=='answer' and q.get('confirmed') and not q.get('needs_context') and (q.get('answer') or '').strip()
+                    if box and key in problems and (kind=='answer' or not opts.answers):
+                        answer=(' '.join(q['answer'].split()) if eligible else '未确认') if opts.answers else ''
+                        rate=_rate_label(i) if opts.rates else ''
+                        # 极长参考先试本框，确实放不下才借上下各一行，不能侵入相邻题框。
+                        if (place_problem(c,box,answer,rate,answer_color,rate_color,numbers)
+                                or place_problem(c,box+(0,-15,0,15),answer,rate,answer_color,rate_color,numbers+exclude)):
+                            solved.add(key)
+                            total_inline+=int(opts.answers)+int(opts.rates)
+                            continue
                     if kind=='answer':
-                        eligible=q.get('confirmed') and not q.get('needs_context') and (q.get('answer') or '').strip()
                         value='未确认'
                         if eligible:
                             from core.spelling import printed_initial_suffix
@@ -437,11 +569,12 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                         if not placed:
                             placed=c.place_near(value,target,answer_color,exclude,numbers,answer=True)
                     else:
-                        value=percentage(i['rate']) if i['rate'] is not None else '待统计'
-                        if i['pending'] and i['rate'] is not None:value+='*'
+                        value=_rate_label(i)
                         placed=c.place_near(value,target,rate_color,exclude,numbers,
                                             inside=bool(box and not q.get('omr_boxes') and valid_box(q.get('write_box'))))
                     if placed:total_inline+=1
+                    elif key in problems:
+                        raise ValueError(f'第 {side} 页第 {q.get("label") or key} 题在原页无法完整排下，请核对题框或分开导出答案和正确率。')
                     else:left.setdefault(key,{})[kind]=value
             overflow.extend((i,left[i['ordinal']]) for i in samples if i['ordinal'] in left)
             if opts.choices:

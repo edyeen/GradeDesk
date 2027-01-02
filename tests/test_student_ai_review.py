@@ -81,6 +81,23 @@ class StudentReviewTests(unittest.TestCase):
         done = self.finish(self.send(p))
         return dict(proposal_id=done['proposal_id'], id=p['items'][0]['id'])
 
+    def test_数学重判与仅改转录都使用本次规则副本(self):
+        from core.subjects import SUBJECT_PRESETS
+        self.p['subject_pack'] = next(p for p in SUBJECT_PRESETS if p['name'] == '数学')
+        q = self.p['questions'][1]
+        q.update(type='应用题', answer='1/2米', rubric='满分4分，列式3分，单位1分。得2分判半对。')
+        self.answer.update(verdict='partial', transcription='1/3+1/6=1/2', reason='未写单位，通分后，得1/2。')
+        with self.assertRaisesRegex(ValueError, '仅供对照'):
+            ai.apply(self.s, self.suggestion(target=1))
+        row = self.run['results'][1]
+        self.assertEqual(row['transcription'], '3')
+        q.update(type='单位选择填空', answer='A', rubric='填入单位符号，区分大小写。')
+        rp.update_review_item(self.s, 0, 't', dict(transcription='a', review_token=self.body(target=1)['review_token']))
+        self.assertEqual(row['transcription'], 'a')
+        self.assertEqual(row['verdict'], 'needs_review')
+        self.assertFalse(row.get('auto_approved'))
+        self.assertNotIn('_grading_preset', q)
+
     def test_教师禁止半对时从预览到采纳都不改原判(self):
         q = self.p['questions'][1]
         q.update(type='材料题', prompt='概括两点', answer='甲和乙', rubric='禁止给半对。')
@@ -180,6 +197,46 @@ class StudentReviewTests(unittest.TestCase):
         self.assertEqual(ai._prediction(raw, q)['verdict'], 'needs_review')
         q['rubric'] = '必须写出首字母，单词断开给半对。'
         self.assertEqual(ai._prediction(raw, q)['verdict'], 'partial')
+
+    def test_math_final_step_contradiction_cannot_be_adopted(self):
+        from core.subjects import SUBJECT_PRESETS
+        self.p['subject_pack'] = next(p for p in SUBJECT_PRESETS if p['name'] == '数学')
+        q = self.p['questions'][1]
+        q.update(type='应用题', layout_source='math_problem', prompt='每份3元，4份多少元？', answer='12元')
+        before = copy.deepcopy(self.run['results'][1])
+        self.answer.update(verdict='correct', transcription='3×4=13元', reason='答案正确')
+        preview = ai.preview(self.s, self.body(target=1))
+        item = preview['items'][0]
+        self.assertFalse(item['locked'])
+        done = self.finish(self.send(preview))
+        result = done['results'][item['id']]
+        self.assertEqual(result['verdict'], 'needs_review')
+        self.assertIn('验算', result['reason'])
+        with self.assertRaisesRegex(ValueError, '仅供对照'):
+            ai.apply(self.s, dict(proposal_id=done['proposal_id'], id=item['id']))
+        self.assertEqual(self.run['results'][1], before)
+        self.assertNotIn('_grading_preset', q)
+
+    def test_math_review_checks_written_step_without_trusting_model_flags(self):
+        question = dict(type='应用题', layout_source='math_problem', _grading_preset='数学 v1.2')
+        def predict(text, q=question, **other):
+            data = dict(verdict='correct', transcription=text, is_blank=False, reason='正确')
+            return ai._prediction(json.dumps(dict(data, **other)), q)
+        for flags in ({}, {'teacher_verdict':'correct'}, {'revision_state':'replaced'}):
+            row = predict('3×4=13元', **flags)
+            self.assertEqual(row['verdict'], 'needs_review')
+            self.assertIn('验算', row['reason'])
+            self.assertEqual(row['transcription'], '3×4=13元')
+        self.assertEqual(predict('3×4=12元')['verdict'], 'correct')
+        self.assertEqual(predict('3×4=13元\n答：13元。')['verdict'], 'needs_review')
+        two = dict(question, prompt='（1）4份多少钱？（2）找回多少元？', answer='12元和8元')
+        self.assertEqual(predict('3×4=12元', two, reason='第一问正确，第二问未作答。')['verdict'],
+                         'needs_review')
+        self.assertEqual(predict('3×4=12元，20-12=8元', two, reason='两问合并作答。')['verdict'],
+                         'correct')
+        self.assertEqual(predict('3×4=13元', verdict='incorrect')['verdict'], 'incorrect')
+        for preset in (None, '数学 v1.1', '语文 v1.2'):
+            self.assertEqual(predict('3×4=13元', dict(question, _grading_preset=preset))['verdict'], 'correct')
 
     def test_涂卡半对只接受按规则漏选且不绕过禁令(self):
         from core.card_layout import default_card_rubric

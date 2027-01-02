@@ -706,7 +706,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         use_teacher = teacher
         if student or mode or any(x.get('reference_kind') == STUDENT_REFERENCE for x in pages):
             use_teacher = False
-        elif not use_teacher:
+        elif 'teacher_answer_source' not in project_snapshot:
+            # 旧项目可能没有记录来源。已选空白卷时，彩色插图不能改变解题方式。
             use_teacher = detects_coloured_answers(pages)
 
         source = answer_source_pages(pages)
@@ -716,8 +717,18 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             pg['tag'] = f'电子参考答案{i}（仅供匹配）' if pg.get('answer_key') else f'补充资料{i}（不是题目）'
             source.append(pg)
 
-        from core.subjects import hint as subject_hint
+        from core.subjects import hint as subject_hint, math_work_enabled
+        math_work = math_work_enabled(project_snapshot)
+        if math_work:
+            config['_math_work'] = True
         prompt = ANSWER_PROMPT + '\n教师要求：' + note_text + subject_hint(project_snapshot)
+        if math_work:
+            prompt += ('\n数学参考答案：先核实印刷分数的上下两行、分数线、括号及相邻数。'
+                       '看不全的分子或分母不得按手写过程或常见题型补猜，答案留空并用 needs_context 标明缺失处。'
+                       '应用题按印刷主编号留完整书写区，同题各问分别列出结果。'
+                       '题面或教师未明确要求给过程分时，不得在 rubric 中自行增设半分、步骤分或扣分比例。'
+                       '单问应用题有明确数值结果时，列式正确但最终结果算错，默认按结果错误判。'
+                       '提出问题并解答的任务单独检查提问和解答。教师已明确的评分要求优先。')
         if student:
             prompt += ('\n最高优先级：标为“空白卷”的试题实际是学生已作答卷。所有手写、填涂、勾画、批改和涂改均不可信，'
                        '不得抄录、推断或据此修正参考答案，也不要转录姓名学号。只按印刷题干、图示、跨页材料和另附的正式答案独立解题。'
@@ -760,7 +771,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 report('正在映射题目坐标与书写框…', 0.72)
                 obj['questions'] = map_answer_geometry(obj['questions'], pages)
                 if not use_teacher:
-                    obj['questions'] = apply_native_pages(obj['questions'], pages)
+                    from core.math_grid import native_pages
+                    obj['questions'] = apply_native_pages(obj['questions'], native_pages(pages) if math_work else pages)
                     obj['questions'], _ = split_comparison_rows(obj['questions'], pages[:n], lambda msg: report(msg, 0.8))
                 samples = aligned_samples(project_snapshot, cancel=cancel) if use_teacher else None
                 if cancel.is_set():
@@ -771,6 +783,7 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                     report(message, 0.9)
                 obj['questions'], obj['layout_report'], summary = primary_layout(
                     obj['questions'], pages, work_data, layout_progress, use_teacher, samples,
+                    **({'math_work': True} if math_work else {}),
                 )
                 if cancel.is_set():
                     return None
@@ -1376,6 +1389,7 @@ def _pending_snapshot(session):
 
 def get_batches_state(session):
     from core.paper_view import PaperViews
+    from core.subjects import math_work_enabled
     with session._lock:
         paper = ((session.project.get('settings') or {}).get('paper')
                  or (getattr(session, 'equipment', None) or {}).get('paper') or [210,297])
@@ -1431,6 +1445,8 @@ def get_batches_state(session):
         return {
             'blank_count': len(session.project.get('blank', [])),
             'local_omr': bool(session.project.get('questions')) and all(q.get('omr_boxes') for q in session.project['questions']),
+            'math_work': math_work_enabled(session.project) and any(
+                q.get('layout_source') == 'math_problem' for q in session.project.get('questions', [])),
             'questions_ready': bool(session.project.get('questions')) and all(q.get('confirmed') for q in session.project.get('questions', [])),
             'layout_approved': layout_is_approved(session.project, session.project.get('questions', [])) if session.project.get('questions') and session.project.get('blank') else False,
             'pending': _pending_snapshot(session),
@@ -1973,7 +1989,7 @@ def _can_adopt_scan_layout(project, approved):
 
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                      submission_index: int | None = None, full: bool = False, preserve_teacher: bool = True,
-                     question_id: str | None = None, scan_batch=None):
+                     question_id: str | None = None, scan_batch=None, math_audit: bool = False):
     if mode not in MODE_LABELS:
         raise ValueError('无效的批改模式。')
     with session._lock:
@@ -2019,6 +2035,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             reviewer, scope = None, 'issues'
         else:
             grader, reviewer, scope = _build_grade_connections(session, mode)
+        if math_audit is True and mode == 'precise' and any(
+                q.get('_grading_preset') == '数学 v1.2' and q.get('layout_source') == 'math_problem' for q in qs):
+            grader = dict(grader, _math_audit=True)
         if scan_batch is None and needs_version:
             if migrate:
                 _invalidate(session)
@@ -2434,6 +2453,9 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 announce = lambda msg: scan_batch.progress(report, ordinal, msg)
             local = {**grader}
             try:
+                if local.get('_math_audit') and preserve_teacher and old:
+                    from core.regrade import math_audit_exclusions
+                    local['_math_audit_skip'] = math_audit_exclusions(old, qs)
                 prepared = None
                 local_fixed = 0
                 local_held = 0
