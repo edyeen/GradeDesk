@@ -34,6 +34,21 @@ class MathGuard(unittest.TestCase):
         self.assertTrue(hold_for_score(q, row, dict(row, reason='本题实得半分。')))
         self.assertEqual(row['score_ratio'], .5)
 
+    def test_question_total_wordings_are_not_half_credit(self):
+        row = dict(full('3×4=13元', '列式正确。'), verdict='partial', score_ratio=.5)
+        for heading in ('本题4分', '每题四分', '（每小题 4 分）', '这道题计4分',
+                        '该题分值为４分', '本小题总计4分', '此题：4分', '每道题各4分'):
+            for award in ('半分', '0.5分', '一半分值'):
+                q = dict(SINGLE, rubric=heading + '，列式正确给' + award + '。')
+                with self.subTest(rule=q['rubric']):
+                    expected = 'partial' if award == '一半分值' else 'needs_review'
+                    self.assertEqual(engine.apply_rubric(q, row, row)['verdict'], expected)
+                    self.assertEqual(bool(hold_for_score(q, row, row)), expected == 'needs_review')
+        for text in ('每题4分钟', '本题4分米', '每题4分之1', '本题得4分', '“本题4分”', '本题1分'):
+            with self.subTest(text=text):
+                q = dict(SINGLE, rubric=text + '，列式正确给半分。')
+                self.assertEqual(engine.apply_rubric(q, row, row)['verdict'], 'partial')
+
     def test_half_credit_and_legacy_rules(self):
         row = dict(full('3×4=13元', '仅列式正确。'), verdict='partial', score_ratio=.5)
         for rule in ('满分四分，列式正确得一半分值。', '满分4分，列式正确给半对。',

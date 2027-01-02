@@ -59,6 +59,8 @@ def blocks_partial_award(text, half, *, reference, explicit_only=False):
 _NUM = r'\d{1,4}(?:\.\d{1,4})?'
 _POINT = r'分(?!钟|之|米|贝|秒|析|数|\d)'
 _HALF_POINT = re.compile(rf'(?<!1)半(?={_POINT})')
+_QUESTION_TOTAL = re.compile(rf'(?:本|此|该|每|这)(?:道|小)?题(?:分值|总计|共计|计|共|各占|各)?'
+                             rf'(?:为|是|:|=)?({_NUM}){_POINT}')
 _DEDUCTION = re.compile(rf'(?P<sum>共|总计|合计|一共|本题)?扣(?:除)?(?P<n>{_NUM}){_POINT}(?=$|[。,;])')
 _SINGLE_ERROR = re.compile(rf'(?:^|[。,;])(?:(?:只有|仅有|仅|只)[^。,;]{{0,14}}(?:错误|有误|错|漏写|缺失)'
                            rf'|(?:只|仅)?(?:漏写|未写|缺少|缺)(?:单位|答句|算式)|满分{_NUM}分),$')
@@ -188,7 +190,9 @@ def half_problem(q, score):
     problem = is_v12_problem(q)
     if problem:
         # _text 已将“一半分值”转为“1半分值”。只将绝对分值“半分”按 0.5 分核算。
-        rule = _HALF_POINT.sub('0.5', rule)
+        # 只规范细则中的题目满分。“本题得4分”是实得分，“每题4分钟”是时间。
+        # 在提取分项权重之前处理，避免把题目满分也计入分项。
+        rule = _QUESTION_TOTAL.sub(r'满分\1分', _HALF_POINT.sub('0.5', rule))
         reason = _HALF_POINT.sub('0.5', reason)
     unequal, inferred = _weights(rule, reason)
     unequal = unequal or bool(_UNEQUAL.search(rule) or _UNEQUAL.search(reason))
