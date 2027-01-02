@@ -18,6 +18,10 @@ def is_preset(project, name, version):
     return any(p['name']==name and p['version']==version and p==pack for p in BUILTINS)
 
 
+def math_work_enabled(project):
+    return not project.get('card_mode') and is_preset(project, '数学', '1.2')
+
+
 def available_packs(prefs):
     """已安装的自定义包与新增预设重名时，保留原包及原默认选项。"""
     packs={title(p):p for p in BUILTINS}
@@ -26,7 +30,7 @@ def available_packs(prefs):
         try:pack=validate(raw)
         except ValueError:continue
         key=title(pack)
-        if key not in packs or packs[key] in SUBJECT_PRESETS:
+        if key not in packs or packs[key] in _SHARED:
             packs[key]=pack
     return packs
 
@@ -50,7 +54,7 @@ def load(path):
 # 只加载随程序交付的指定文件，用户自定义包仍通过显式导入处理。
 def _bundled_presets():
     folder=Path(__file__).resolve().parent.parent/'subjects'
-    for stem,name,version in (('chinese','语文','1.2'),('math','数学','1.1'),
+    for stem,name,version in (('chinese','语文','1.2'),('math','数学','1.2'),
                               ('history','历史','1.2'),('civics','道德与法治','1.0')):
         pack=load(folder/(stem+'.gradedesk-subject.json'))
         if pack['name']!=name or pack['version']!=version:
@@ -59,6 +63,10 @@ def _bundled_presets():
 
 
 SUBJECT_PRESETS=list(_bundled_presets())
+# 旧项目按原快照发送一次共享规则，仍保留原有的比较符号转录提示。
+_MATH_11=load(Path(__file__).resolve().parent.parent/'subjects/math-v1.1.gradedesk-subject.json')
+LEGACY_PRESETS.append(_MATH_11)
+_SHARED=SUBJECT_PRESETS+[_MATH_11]
 BUILTINS=[preset('英语',''),preset('通用','按题干要求和教师标准判分，不额外要求英文拼写。'),
           *SUBJECT_PRESETS,*LEGACY_PRESETS]
 
@@ -69,6 +77,10 @@ def hint(project):
     obj=validate(pack)
     return ('\n学科规则（服从本题教师要求）：'+obj['name']+' · '+obj['rule']) if obj['rule'] else ''
 
+def uses_shared_rules(project):
+    """单题复核与批改按项目快照使用同一规则，包含旧版内置数学。"""
+    return project.get('subject_pack') in _SHARED
+
 def apply_rules(project,questions):
     extra=hint(project)
     # 项目文件中的同名字段一律不作为指令。标记只在本次批改的题目副本间传递。
@@ -76,7 +88,7 @@ def apply_rules(project,questions):
     if any(any(k in q for k in metadata) for q in questions):
         questions=[{k:v for k,v in q.items() if k not in metadata} for q in questions]
     pack=project.get('subject_pack')
-    if pack in SUBJECT_PRESETS:
+    if uses_shared_rules(project):
         return [dict(q,_grading_preset=title(pack)) for q in questions]
     if not extra:return questions
     out=[]
@@ -94,7 +106,7 @@ def title(pack):
 def question_hint(q):
     key=q.get('_grading_preset')
     if not key:return ''
-    pack=next((p for p in SUBJECT_PRESETS if title(p)==key),None)
+    pack=next((p for p in _SHARED if title(p)==key),None)
     return hint({'subject_pack':pack}) if pack else ''
 
 
@@ -104,8 +116,14 @@ def reading_hint(questions):
     for q in questions:
         key=q.get('_grading_preset')
         kind=q.get('type') or ''
-        if key=='数学 v1.1' and re.search('比较|大小|填符号|比一比|关系符号|不等号',kind):
+        if key in ('数学 v1.1','数学 v1.2') and re.search('比较|大小|填符号|比一比|关系符号|不等号',kind):
             hints.append('比较题按本空手写的尖端方向和横线条数转录 <、>、=，不可根据算式推测。笔画不全或涂改难辨时标 uncertain。')
+        if key=='数学 v1.2' and re.search('应用|解决问题|解答|计算|列式|简算|竖式|口算|填空',kind):
+            hints.append('数学只转录本题手写。先看末行，按笔画逐位辨认答案末位、符号和单位，再从上到下原样记录，算错也照抄，不可用算式推测结果。分数线只表示分数。留意右侧、下方另写的答句及第二问。排除印刷题干、旁题、明确作废的过程。写过有效步骤就不算空白。关键量、末位、必需步骤、作答归属不清或可能截断时标 uncertain，说明具体位置。仅重复的非关键叙述字迹潦草、工整度或靠近图边，不影响明确的有效作答时无需标疑。')
+        if key=='数学 v1.2' and q.get('layout_source')=='math_problem':
+            if '开放' in kind or '自拟' in kind or '提出一个' in str(q.get('prompt','')):
+                hints.append('自拟问题要同时转录手写问题和解答，留意开头的汉字二、三与符号的区别。问句与答句冲突时重新看笔画，不能确定时标 uncertain。')
+            hints.append('本题从印刷主编号开始。图边可能带上前题末笔或下一题印刷行，勿计入。只在本题明确另写了整份新答案时标 replaced，约分、取消某个中间步骤、单位描粗不是整题改写。')
         if key=='语文 v1.2':
             if re.search('作文|习作|写话|写作',kind):
                 hints.append('按书写顺序逐字转录保留的正文，保留标点，不补写，不抄作废文字。明显缺页、关键涂改难辨时在 note 注明。')

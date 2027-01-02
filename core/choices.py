@@ -1,6 +1,7 @@
 """Local grading for a confirmed single-letter choice, without style scoring."""
 import re
 import unicodedata
+from core.math_grading import symbol_answer
 
 _KIND=re.compile(r'选择|单选|判断|正误|对错|词汇匹配|字母匹配|multiple[ -]choice|^choice$|true\s*(?:/|or|and)\s*false|^tf$',re.I)
 _DOUBT=re.compile(r'无法辨认|无法确认字母|看不清|辨不清|难以辨认|不确定是|还是|多个|两[个种]|两个答案|并列|(?:illegib|ambiguous|multiple|unclear)',re.I)
@@ -45,7 +46,7 @@ def choice_key(q):
     if re.search(r'多选|不定项|多项|选出所有|选择所有|可多选|select all|multiple answers',kind+' '+group+' '+q.get('prompt','')+' '+rubric,re.I):
         return None
     key=single_letter(q.get('answer',''))
-    if not key:return None
+    if not key or symbol_answer(q,key):return None
     if _KIND.search(kind):return key
     open_cues=re.compile(r'也可|或可|允许|不选|非选|写出|拼写|解释|说明理由|多种|连线')
     if re.search(r'单项选择|单选题|选择题',group) and not open_cues.search(rubric):
@@ -92,6 +93,8 @@ _TF_INSTRUCTION = re.compile(
 def is_tf_question(q, peers=None):
     """A T/F key alone is insufficient if the rest of the group uses other options."""
     if single_letter(q.get('answer')) not in ('T', 'F'):
+        return False
+    if symbol_answer(q,single_letter(q.get('answer'))):
         return False
     options = q.get('option_letters')
     if options and (set(map(single_letter, options)) - {None, 'T', 'F'}):

@@ -172,8 +172,8 @@ def _criteria(q, config, project=None):
     if q.get('omr_boxes'):
         values.append('依次为 ' + 'ABCDEFGH'[:len(q['omr_boxes'])])
     text = '\n'.join(f'{k}：{v}' for k, v in zip(('题型', '题干', '参考答案', '评分要求', '填涂顺序'), values) if v)
-    from core.subjects import SUBJECT_PRESETS, hint
-    if project and project.get('subject_pack') in SUBJECT_PRESETS:
+    from core.subjects import uses_shared_rules, hint
+    if project and uses_shared_rules(project):
         text += hint(project)
     pattern = config.get('_privacy_names')
     return pattern.sub('［姓名已遮蔽］', text) if pattern else text
@@ -274,7 +274,18 @@ def _prediction(raw, q):
     if verdict == 'partial':
         checked = _check_partial(q, text, data)
         verdict, reason = checked['verdict'], checked['reason']
-    return dict(verdict=verdict, transcription=text, is_blank=blank, reason=reason[:500])
+    elif verdict == 'correct':
+        from core.math_grading import missing_steps
+        if missing_steps(q, data, data):
+            verdict, reason = 'needs_review', '题目要求列式，判分理由却指明未列式，请核对原卷。'
+    result = dict(verdict=verdict, transcription=text, is_blank=blank, reason=reason)
+    if q.get('_grading_preset') == '数学 v1.2':
+        # 仅把验证过的字段交给批量判分的验算器，不采信模型给出的教师改判标记。
+        from core.math_check import written_issue
+        if note := written_issue(q, result):
+            result.update(verdict='needs_review', reason=note)
+    result['reason'] = result['reason'][:500]
+    return result
 
 
 def start(session, tasks, body):
@@ -325,7 +336,8 @@ def start(session, tasks, body):
                     check_response(record)
                     if not raw or (status is not None and (type(status) is not int or not 200 <= status < 300)):
                         raise ValueError('模型请求未完成，原判保留。请检查调用记录。')
-                    results[key] = _prediction(raw, q)
+                    from core.math_grading import math_questions
+                    results[key] = _prediction(raw, math_questions(project, [q])[0])
             finally:
                 with session._lock:
                     if records and session.project is project and session.project_generation == generation:

@@ -587,6 +587,7 @@ export interface BatchSummary {
 
 export interface BatchesState {
   local_omr?: boolean;
+  math_work?: boolean;
   blank_count: number;
   questions_ready: boolean;
   layout_approved: boolean;

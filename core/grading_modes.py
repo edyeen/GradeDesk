@@ -4,7 +4,7 @@ from core.marks import valid_box
 MODE_LABELS={'fast':'快速批改','precise':'精确批改'}
 MODE_HELP={
     'fast':'初判 → 疑点复读。判断题独立选用强模型。',
-    'precise':'初判 → 全面复读 → 疑难仲裁。耗时和费用较高。',
+    'precise':'初判 → 全面复读 → 疑难仲裁。耗时和费用较高。另勾选数学末行核读时，每面最多增加 1 次调用。',
 }
 FLASH_URL='https://dashscope.aliyuncs.com/compatible-mode/v1'
 RELAY_URL='https://api.lingsuan.si/v1'

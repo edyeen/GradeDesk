@@ -1014,9 +1014,12 @@ class App(Workflow):
   from core.teacher_layout import aligned_samples, detects_coloured_answers
   c=self.config();p=copy.deepcopy(self.project['blank']);n=len(p);teacher=self.teacher_answers.get()
   if mode or any(x.get('reference_kind')==STUDENT_REFERENCE for x in p):teacher=False
-  elif not teacher:teacher=detects_coloured_answers(p)
+  elif not teacher and 'teacher_answer_source' not in self.project:teacher=detects_coloured_answers(p)
   project={**self.project,'blank':p}
   answer_pages=self.answer_pages(p)
+  from core.subjects import math_work_enabled
+  math_work=math_work_enabled(project)
+  if math_work:c=dict(c,_math_work=True)
   prompt=ANSWER_PROMPT+'\n教师要求：'+self.instructions.get('1.0','end').strip()+subject_hint(self.project)
   if mode:
    from core.answer_sources import preview,instructions
@@ -1047,10 +1050,11 @@ class App(Workflow):
    obj['questions']=map_answer_geometry(obj['questions'],p)
    progress=lambda msg:self.events.put(('progress',msg))
    if not teacher:
-    obj['questions']=apply_native_pages(obj['questions'],p)
+    from core.math_grid import native_pages
+    obj['questions']=apply_native_pages(obj['questions'],native_pages(p) if math_work else p)
     obj['questions'],_=split_comparison_rows(obj['questions'],p[:n],progress)
    obj['questions'],obj['layout_report'],summary=primary_layout(obj['questions'],p,work,progress,
-    teacher,aligned_samples(project) if teacher else None)
+    teacher,aligned_samples(project) if teacher else None,**({'math_work':True} if math_work else {}))
    if summary:obj['notes']=(obj.get('notes') or '')+'\n'+summary
    if card:
     from core.card_layout import locate,merge_answers
@@ -1152,6 +1156,8 @@ class App(Workflow):
    messagebox.showinfo('缺少参考材料','请先点「追加参考材料」，上传这几题缺少的资料。');return
   if not messagebox.askyesno('仅补选中题',f'会发送题目与补充资料，为选中的 {len(targets)} 道待处理题补答案和评分规则。请确认所有发送页均已去除学生个人信息。此次请求可能计费。继续？'):return
   c=self.config();pages=self.answer_pages(copy.deepcopy(self.project['blank']))
+  from core.subjects import math_work_enabled
+  if math_work_enabled(self.project):c=dict(c,_math_work=True)
   instructions=self.instructions.get('1.0','end').strip()+subject_hint(self.project);targets=copy.deepcopy(targets)
   if mode:=self.project['blank'][0].get('answer_mode'):
    from core.answer_sources import preview,instructions as source_rules
@@ -1224,7 +1230,8 @@ class App(Workflow):
       for k in ('layout_source','write_box','bbox','number_bbox','prompt_bbox',
                 'read_region','choice_slot_box','auto_layout_note','anchor','ink_row_y'):
        q.pop(k,None)
-   teacher=not pages[0].get('answer_mode') and bool(project.get('teacher_answer_source') or any(map(is_teacher_page,pages)) or detects_coloured_answers(pages))
+   teacher=not pages[0].get('answer_mode') and bool(project.get('teacher_answer_source') or any(map(is_teacher_page,pages)) or
+                                                  ('teacher_answer_source' not in project and detects_coloured_answers(pages)))
    result=auto_layout(qs,pages,progress,
                       teacher_answer_source=teacher,teacher_samples=aligned_samples(project) if teacher else None)
    return (*result,teacher,rebuilt)

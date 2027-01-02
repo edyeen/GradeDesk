@@ -10,6 +10,36 @@ from server.session import WorkspaceSession
 
 
 class StudentSheetTests(unittest.TestCase):
+    def test_explicit_blank_overrides_coloured_print_while_legacy_can_detect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = WorkspaceSession(Path(directory)/'data')
+            p = Path(directory)/'blank.png'
+            printed = Image.new('RGB', (300, 410), 'white')
+            for top in (98, 201, 309):
+                printed.paste((0, 40, 240), (60, top, 105, top + 12))
+            printed.save(p)
+            wf.import_setup_files(session, kind='blank', paths=[str(p)], teacher_reference=False)
+            self.assertTrue(wf.detects_coloured_answers(session.project['blank']))
+            with (
+                patch.object(wf, '_answer_config', return_value={'url': '', 'model': 'dummy'}),
+                patch.object(wf, 'validate_connection'),
+                patch.object(wf, 'detects_coloured_answers', wraps=wf.detects_coloured_answers) as colour,
+                patch.object(wf, '_submit_project_task', side_effect=lambda s,t,k,w: w(lambda *args:None,None)),
+                patch('core.vision_layout.generate', side_effect=ValueError('offline')) as generate,
+            ):
+                for kwargs in ({}, {'teacher_answers':False, 'student_answer_source':False},
+                               {'teacher_answers':True}, {'teacher_answers':False}):
+                    with self.subTest(options=kwargs), self.assertRaisesRegex(ValueError, 'offline'):
+                        wf.start_analyze_task(session, None, **kwargs)
+                    self.assertEqual('忠实提取教师' in generate.call_args.args[2],
+                                     kwargs.get('teacher_answers', False))
+                colour.assert_not_called()
+                session.project.pop('teacher_answer_source')
+                with self.assertRaisesRegex(ValueError,'offline'):
+                    wf.start_analyze_task(session, None)
+                colour.assert_called_once()
+                self.assertIn('忠实提取教师', generate.call_args.args[2])
+
     def test_stream_analysis_only(self):
         hub = default_hub_config()
         hub['vendors']['dashscope']['key'] = 'test'

@@ -16,7 +16,7 @@ from core.reference_pair import STUDENT_REFERENCE
 from core.spelling import READ_LITERAL,printed_initial_suffix,spelling_spec,spelling_verdict,spelling_window
 from core.revisions import (CHOICE_REVISION_RULE,READ_REVISIONS,checked_revision,revision_state,revision_window,
                             rewrite_search_window,should_recheck)
-from core.ownership import (focused_window,neighbor_owns,isolate_short_ink,choice_location,
+from core.ownership import (focused_window,neighbor_owns,math_neighbor_owns,isolate_short_ink,choice_location,
                             dense_spelling_rows,owns_transcription,clean_choice_ink,isolated_transcription_anchor)
 from core.revisions import to_page
 from core.grading_modes import crop_with_guard,ink_near_crop_edge
@@ -73,6 +73,10 @@ def read_group(config,prompt,images,ids,stage,record,*,grading=False):
     raw,rec=request_reading(config,prompt,images,stage,record)
     obj=engine.parse_json(raw,rec)
     def annotate(items):
+        # 末行核对状态只接受本机核验结果。
+        for item in items:
+            item.pop('math_read_verified',None)
+            item.pop('math_read_conflict',None)
         if model:=rec.get('fallback_model'):
             for item in items:item['fallback_model']=model
         return items
@@ -363,6 +367,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                          and not reliable_question(q) and q.get('auto_layout_note')]
             rects={};descs=[];images=[];recognized={};crop_risks=set();request_failures={}
             ink_only_ids=set()
+            math_details={}
             if guided:
                 context_ids=[]
                 if aligned is not None:
@@ -489,6 +494,11 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                         pixels,target=arbitration_target(pixels,rects[key],wb)
                         if target:desc['target_box_in_crop']=target
                     crop=encode(pixels,q['id'])
+                    if (not strict and not mode and not cropped_ink and not config.get('_ocr')
+                            and q.get('_grading_preset')=='数学 v1.2' and q.get('layout_source')=='math_problem'):
+                        from core.math_reading import last_line
+                        line=last_line(pixels)
+                        if line is not None:math_details[key]=line
                     crop['tag']=('绿色框标出本题目标区 ID ' if mode=='arbiter' else
                                  '已去掉印刷符号的本题手写图 ID ' if cropped_ink else '此题裁剪图 ID ')+q['id']
                     images.append(crop)
@@ -580,12 +590,21 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 progress(f'第{page_no}面：{"逐字母识别" if strict else "识别"} {start+1}—{start+len(group)}/{len(qs)}题（等待模型）')
                 stage='自动复读' if review_modes is not None else '拼写转录' if strict else '学生识别'
                 reason=request_failure_reason(stage)
-                try:found,failed=read_group(config,prompt,images,readable,stage,record)
+                read_images=images
+                detail_prompt=''
+                if math_details:
+                    from core.math_reading import append_details
+                    read_images,detail_prompt=append_details(images,math_details,readable)
+                try:found,failed=read_group(config,prompt+detail_prompt,read_images,readable,stage,record)
                 except (ValueError,OSError,SpendingStop) as exc:
                     if not guided:raise
                     reason=request_failure_reason(stage,exc)
                     found,failed=[],set(readable)
                 request_failures.update(dict.fromkeys(failed,reason))
+                if detail_prompt:
+                    from core.math_reading import compare_detail
+                    for item in found:
+                        if item['id'] in math_details:compare_detail(item)
                 recognized.update((t['id'],t) for t in found)
                 auto_rewrite_look=(
                     False if config.get('_disable_auto_review')
@@ -661,6 +680,13 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 normalize_choice_reading(q,t)
                 rect=rects.get(q['id'],[0,0,1,1])
                 candidate=to_page(t.get('answer_bbox'),rect)
+                if (not kind and not physical and not student_card and not t.get('is_blank')
+                        and (t.get('transcription') or '').strip() and math_neighbor_owns(candidate,q,peers)):
+                    t['rejected_read']=dict(text=t['transcription'],box=candidate)
+                    t.update(transcription='',uncertain=True,is_blank=False,answer_bbox=None,
+                             local_transcription_rejected=True,note='读数落在邻题已确认的书写格，请核对本题作答')
+                    byid[q['id']]=dict(id=q['id'],verdict='needs_review',reason=t['note'])
+                    continue
                 if not kind and (q['id'] in dense or (physical and (strict or guided))) and neighbor_owns(candidate,q,peers,ink):
                     t.update(transcription='',literal_chars=[],uncertain=True,is_blank=False,answer_bbox=None,local_transcription_rejected=True,
                              note='识别框落在邻题笔迹，未采用转录')
@@ -684,8 +710,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     choice=has_choice_rubric(q)
                     eligible=(choice and q['id'] not in competing and single_letter(t.get('transcription')) in choice_letters(q)
                               and clean_choice_ink(q,e,a,ref,peers,ink))
+                    from core.math_grading import is_math
                     byid[q['id']]={'id':q['id'],'verdict':'needs_review','spelling_checked':strict,
                                   'reason':('选项疑似叠写，需独立确认保留字母' if choice else
+                                            '数字或符号有涂改，请核对保留的算式和结果' if is_math(q) else
                                             '同一个单词内有字母涂改，请核对本题原行笔迹')}
                     if eligible:byid[q['id']]['choice_in_place_candidate']=True
                     continue
@@ -794,7 +822,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     reason=request_failure_reason(stage,exc)
                     found,failed=[],set(ids)
                 request_failures.update(dict.fromkeys(failed,reason))
-                byid.update((v['id'],v) for v in found)
+                readings={t['id']:t for t in trans}
+                byid.update((v['id'],engine.grading_fields(readings[v['id']],v)) for v in found)
                 for key in failed:byid[key]={'id':key,'verdict':'needs_review','reason':'判分请求未完成，可单独继续'}
             for q,t in zip(group,trans):
                 v=byid[q['id']]
@@ -946,7 +975,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 elif q['id'] in card_words and card_spelling.clearly_wrong(q,r,spelling[q['id']]):
                     r.update(verdict='incorrect',card_spelling_evidence='split',
                              reason='逐字母与整词转录一致，两段分别核对及连写均与可接受拼写不符')
-                place_mark(r,mark_q,paper)
+                if mark_q.get('layout_source')=='math_problem':
+                    place_mark(r,mark_q,paper,page_image=a if frame is None else review_pages[str(page_no)])
+                else:
+                    place_mark(r,mark_q,paper)
                 if bracket_edge and r.get('geometry_review') and not r.get('position_pending'):
                     r['geometry_note']='笔迹明显偏出印刷括号，请核对本题作答位置'
                 if config.get("model"):r["read_model"]=config["model"]

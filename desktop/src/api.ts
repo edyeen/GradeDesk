@@ -530,11 +530,11 @@ export const api = {
     }),
   startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
     request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
-  startScanGrade: (body: { mode: 'fast' | 'precise'; name: string; class_id: string; confirmed: true }) =>
+  startScanGrade: (body: { mode: 'fast' | 'precise'; name: string; class_id: string; confirmed: true; math_audit?: boolean }) =>
     request<TaskSnapshot>('/api/batches/scan-grade', { method: 'POST', body: JSON.stringify(body) }),
   startGradeBatch: (
     batchId: string,
-    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string },
+    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean; question_id?: string; math_audit?: boolean },
   ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
 
   // Step 4

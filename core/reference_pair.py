@@ -25,7 +25,7 @@ def physical_scan(page,paper):
     if min(h,w)<450:
         raise ValueError('实物扫描分辨率不足，建议按 300 dpi 扫描')
     out={k:copy.deepcopy(v) for k,v in page.items()
-         if k not in ('native_size','native_fields','local_ocr','clean_reference','paper_reference',
+         if k not in ('native_size','native_fields','native_math_grid','local_ocr','clean_reference','paper_reference',
                       'source_pdf_name','source_pdf_registration','native_coordinate_policy',
                       'reference_kind','answer_reference')}
     out.update(pdf_mm=list(paper),paper_reference='physical_blank_v093')

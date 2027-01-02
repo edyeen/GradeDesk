@@ -490,7 +490,8 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 place_review_mark(row, old_verdict, q, paper, run, session.project['questions'])
 
         if transcription_only_edit:
-            reconcile_teacher_transcription(row, q, paper, run=run)
+            from core.math_grading import math_questions
+            reconcile_teacher_transcription(row, math_questions(session.project, [q])[0], paper, run=run)
         if q.get('omr_boxes') and (teacher_decided or transcription_only_edit):
             from core.omr_marks import place
             place(row, q, paper, run=run, questions=session.project['questions'])

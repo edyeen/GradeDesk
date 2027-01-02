@@ -49,12 +49,12 @@ class _StopRequests:
         return self.is_set() or self.cancel.wait(seconds) or self.abort.is_set()
 
 
-def start(session, tasks, *, mode, name='', class_id='', confirmed=False):
+def start(session, tasks, *, mode, name='', class_id='', confirmed=False, math_audit=False):
     from server import workflow_ops as wf
     if confirmed is not True:
         raise ValueError('请先确认边扫边批会直接建立新批次，模型请求可能计费。')
     stream = ScanBatch(name,class_id)
-    return wf.start_grade_task(session,tasks,stream.batch['id'],mode=mode,scan_batch=stream)
+    return wf.start_grade_task(session,tasks,stream.batch['id'],mode=mode,scan_batch=stream,math_audit=math_audit)
 
 
 class ScanBatch:

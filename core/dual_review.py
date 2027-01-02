@@ -11,6 +11,7 @@ from core.auto_review import (_certain, _text as _normalized_text, review_plan, 
 from core.layout import review_issue
 from core.marks import DECIDED, valid_box
 from core.partial_credit import hold_for_score
+from core.math_grading import is_math
 from core.review_position import hold_disputed_readings, hold_final_position
 from core.spending import SpendingStop
 from core.model_response import request_failure_reason
@@ -186,7 +187,7 @@ def _ready(row):
 def _open_response(q):
     from core.choices import has_choice_rubric
     from core.spelling import spelling_spec
-    return (not has_choice_rubric(q) and spelling_spec(q) is None
+    return (not is_math(q) and not has_choice_rubric(q) and spelling_spec(q) is None
             and bool(re.search(r'开放|问答|简答|翻译|造句|作文|open.ended|translation',q.get('type',''),re.I)))
 
 
@@ -462,6 +463,12 @@ def _merge_answers(first,new,q,*,recovery,review_model,initial_model,precise):
                 return r,'agreed'
             if boundary is False:
                 return hold('单词首尾标点读数不同，尚不能确认两遍拼写和位置，请核对原卷','conflict')
+    # 两票都给错也不能据此把不同的数学读数当成相同答案。
+    if is_math(q) and not first.get('model_request_failed') and _legible(first) and _legible(new):
+        from core.choices import has_choice_rubric
+        left,right=_text(first,q),_text(new,q)
+        if left and right and left!=right and not has_choice_rubric(q):
+            return hold('两遍数学作答读数不同，请核对原卷中的数字、符号和单位。','conflict')
     agreement=both_wrong(first,new,q)
     if agreement:return agreement,'resolved'
     if first.get('other_choice_box') or new.get('other_choice_box'):

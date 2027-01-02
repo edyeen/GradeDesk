@@ -220,12 +220,14 @@ class AutoPairBody(BaseModel):
 
 class ScanGradeBody(BaseModel):
     mode: str
+    math_audit: StrictBool = False
     name: str = ''
     class_id: str = ''
     confirmed: StrictBool = False
 
 
 class GradeBatchBody(BaseModel):
+    math_audit: StrictBool = False
     question_id: str | None = None
     mode: str = 'fast'
     submission_index: int | None = None
@@ -1041,7 +1043,7 @@ def create_app(
     def scan_and_grade(body: ScanGradeBody):
         from server.scan_grade import start
         return _run(lambda: start(session,tasks,mode=body.mode,name=body.name,
-                                  class_id=body.class_id,confirmed=body.confirmed))
+                                  class_id=body.class_id,confirmed=body.confirmed,math_audit=body.math_audit))
 
     @app.post('/api/batches/{batch_id}/grade')
     def batches_grade(batch_id: str, body: GradeBatchBody):
@@ -1051,6 +1053,7 @@ def create_app(
             submission_index=body.submission_index,
             full=body.full,
             preserve_teacher=body.preserve_teacher,
+            math_audit=body.math_audit,
             question_id=body.question_id,
         ))
 
